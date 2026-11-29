@@ -1179,6 +1179,12 @@ class SmartDevicesHTTP(unittest.TestCase):
         off_rows, _ = self.browse(folder)
         self.assertNotEqual(off_rows[f'{folder}:mode']['view'], hc_token)
         self.assertEqual(list(off_rows), [f'{folder}:mode', f'{folder}:fan', f'{folder}:now'])
+        # Quick mode change directly from the parent climate row in the Devices list.
+        root_rows, _ = self.browse('SD:')
+        req = self.send('devices.climate.mode', {**self.token(root_rows, folder), 'mode': 'heat'})
+        self.assertTrue(self.finished(req))
+        self.assertEqual(self.fake.service_requests[-1],
+                         ('climate', 'set_hvac_mode', ['climate.lantern_thermostat'], {'hvac_mode': 'heat'}))
         # Celsius half-degree radiator valve (step 0.5°C, min 10°C, max 32°C).
         rad_folder = 'SD:t:climate.lantern_radiator'
         rad_rows, _ = self.browse(rad_folder)

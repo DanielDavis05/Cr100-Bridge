@@ -193,7 +193,7 @@ class Catalogue(unittest.TestCase):
         self.assertEqual(row.targets, ('light.ceiling', 'light.counter_a', 'light.counter_b'))
         self.assertTrue(row.on)
         self.assertEqual(row.level, 65)  # mean 128 and 204; off lamp excluded
-        self.assertEqual(row.title, 'All Lights: On · 65%')
+        self.assertEqual(row.title, 'All Lights · 65%')
         self.entry('light.counter_a')['hidden_by'] = 'user'
         self.assertEqual(self.model().rows('SD:', [self.room])[0].targets,
                          ('light.ceiling', 'light.counter_b'))
@@ -212,17 +212,17 @@ class Catalogue(unittest.TestCase):
 
     def test_on_brightness_never_zero_and_half_up_rounding(self):
         self.states['light.ceiling']['attributes']['brightness'] = 0
-        self.assertEqual(self.row('light.ceiling').title, 'Ceiling: On · 1%')
+        self.assertEqual(self.row('light.ceiling').title, 'Ceiling · 1%')
         self.states['light.ceiling']['attributes']['brightness'] = 1.275  # half percent
         self.assertEqual(self.row('light.ceiling').level, 1)
         self.states['light.ceiling']['attributes']['brightness'] = float('nan')
-        self.assertEqual(self.row('light.ceiling').title, 'Ceiling: On')
+        self.assertEqual(self.row('light.ceiling').title, 'Ceiling')
 
     def test_fan_state_percentage_and_percentage_capability(self):
         self.states['fan.extractor']['state'] = 'on'
         row = self.row('fan.extractor')
         self.assertEqual(row.level_kind, 'speed')
-        self.assertEqual(row.title, 'Extractor Fan: On · 40%')
+        self.assertEqual(row.title, 'Extractor Fan · 40%')
         self.assertEqual(row.upnp_class, 'object.item.sdOn.fan.40')
         self.states['fan.extractor']['attributes'] = {'friendly_name': 'Galley Basic Fan'}
         self.assertEqual(self.row('fan.extractor').upnp_class, 'object.item.sdOn.power.none')
@@ -246,26 +246,26 @@ class Catalogue(unittest.TestCase):
             self.assertEqual(self.row('light.ceiling').name, expected)
 
     def test_titles_preserve_unicode_are_one_line_and_keep_state_visible(self):
-        self.entry('light.ceiling')['name'] = 'Galley    Çok uzun\n bir lamba ismi burada'
+        self.entry('light.ceiling')['name'] = 'Galley    Çok uzun\n bir lamba ismi burada fazlasiyla'
         row = self.row('light.ceiling')
         self.assertIn('Çok', row.name)
         self.assertNotIn('\n', row.title)
-        self.assertLessEqual(len(row.title), 24)
-        self.assertTrue(row.title.endswith(': On · 50%'))
+        self.assertLessEqual(len(row.title), 34)
+        self.assertTrue(row.title.endswith(' · 50%'))
         self.states['light.ceiling']['state'] = 'unknown'
-        self.assertTrue(self.row('light.ceiling').title.endswith(': Unavailable'))
+        self.assertTrue(self.row('light.ceiling').title.endswith(' · Unavailable'))
 
     def test_wide_unicode_title_budget_and_combining_marks(self):
         self.entry('light.ceiling')['name'] = 'Galley ' + '電灯' * 20
         row = self.row('light.ceiling')
         width = sum(2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1 for char in row.title)
-        self.assertLessEqual(width, 24)
-        self.assertTrue(row.title.endswith(': On · 50%'))
-        self.entry('light.ceiling')['name'] = 'Galley ' + 'e\u0301' * 20
+        self.assertLessEqual(width, 34)
+        self.assertTrue(row.title.endswith(' · 50%'))
+        self.entry('light.ceiling')['name'] = 'Galley ' + 'e\u0301' * 35
         row = self.row('light.ceiling')
         self.assertIn('e\u0301', row.title)
         visible_width = sum(not unicodedata.combining(char) for char in row.title)
-        self.assertLessEqual(visible_width, 24)
+        self.assertLessEqual(visible_width, 34)
 
     def test_names_sort_case_insensitive_state_does_not_order_rows(self):
         before = [row.row_id for row in self.model().rows('SD:', [self.room])]
@@ -369,9 +369,9 @@ class Catalogue(unittest.TestCase):
         self.assertNotEqual(before, explicit.structural_signature(explicit.rows('SD:', [self.room])))
 
     def test_signature_uses_full_name_beyond_clipped_title(self):
-        self.entry('switch.plug')['name'] = 'Galley A very very very long name 1'
+        self.entry('switch.plug')['name'] = 'Galley A very very very very very long name 1'
         first = self.row('switch.plug')
-        self.entry('switch.plug')['name'] = 'Galley A very very very long name 2'
+        self.entry('switch.plug')['name'] = 'Galley A very very very very very long name 2'
         second = self.row('switch.plug')
         self.assertEqual(first.title, second.title)
         self.assertNotEqual(first.signature, second.signature)
@@ -551,18 +551,19 @@ class Catalogue(unittest.TestCase):
         self.assertNotIn('climate.hallway', all_lights.targets)
         row = self.row('SD:t:climate.hallway')
         self.assertEqual(row.name, 'Hallway')
-        self.assertEqual(row.title, 'Hallway: 71° -> 68°')
-        self.assertEqual(row.upnp_class, 'object.item.sdHeat.climate.none')
+        self.assertEqual(row.title, 'Hallway · 71° (68°)')
+        self.assertEqual(row.upnp_class, 'object.item.sdHeat.climate.heat:off,heat,cool,heat_cool,fan_only,dry')
         self.assertIn('SD:t:climate.hallway', model.containers([self.room]))
         # Icon follows hvac_action first, falling back to hvac_mode when absent.
         for action, expected in [('cooling', 'sdCool'), ('idle', 'sdIdle'), ('off', 'sdClimateOff'), ('fan', 'sdFan')]:
             self.states['climate.hallway']['attributes']['hvac_action'] = action
-            self.assertEqual(self.row('SD:t:climate.hallway').upnp_class, f'object.item.{expected}.climate.none')
+            self.assertEqual(self.row('SD:t:climate.hallway').upnp_class,
+                             f'object.item.{expected}.climate.heat:off,heat,cool,heat_cool,fan_only,dry')
         self.states['climate.hallway']['attributes'].pop('hvac_action')
         for mode, expected in [('heat', 'sdHeat'), ('cool', 'sdCool'), ('heat_cool', 'sdHeatCool'),
                                ('auto', 'sdHeatCool'), ('fan_only', 'sdFan'), ('dry', 'sdIdle'), ('off', 'sdClimateOff')]:
             self.states['climate.hallway']['state'] = mode
-            self.assertEqual(self.row('SD:t:climate.hallway').upnp_class, f'object.item.{expected}.climate.none')
+            self.assertTrue(self.row('SD:t:climate.hallway').upnp_class.startswith(f'object.item.{expected}.climate.{mode}:'))
 
     def test_climate_modes_heat_only_cool_only_heat_cool_auto_and_fan_mode(self):
         # Heat-only radiator valve in Celsius with 0.5 steps.
@@ -599,6 +600,7 @@ class Catalogue(unittest.TestCase):
         self.assertEqual(cool_rows[2].title, 'Fan: Low')
         self.assertEqual(cool_rows[2].upnp_class, 'object.item.sdFan.fanMode.low:auto,low,high')
         self.assertEqual(cool_rows[3].title, 'Now: 75° · Cooling · 50%')
+        self.assertEqual(cool_rows[3].upnp_class, 'object.item.sdCool.info.none')
 
         dual_rows = model.rows('SD:t:climate.dual', [self.room])
         self.assertEqual([r.name for r in dual_rows], ['Mode', 'Heat to', 'Cool to', 'Now'])
@@ -606,7 +608,7 @@ class Catalogue(unittest.TestCase):
         self.assertEqual(dual_rows[0].upnp_class, 'object.item.sdHeatCool.hvacMode.heat_cool:off,heat,cool,heat_cool,auto')
         self.assertEqual(dual_rows[1].row_id, 'SD:t:climate.dual:low')
         self.assertEqual(dual_rows[2].row_id, 'SD:t:climate.dual:high')
-        self.assertEqual(self.row('SD:t:climate.dual').title, 'Dual: 70° -> 68°-74°')
+        self.assertEqual(self.row('SD:t:climate.dual').title, 'Dual · 70° (68°–74°)')
 
         self.states['climate.dual']['state'] = 'auto'
         auto_rows = self.model().rows('SD:t:climate.dual', [self.room])

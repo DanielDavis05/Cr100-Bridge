@@ -39,7 +39,7 @@ CLIMATE_TARGET_RANGE = 2
 CLIMATE_FAN_MODE = 8
 CLIMATE_TURN_OFF = 128
 CLIMATE_TURN_ON = 256
-TITLE_WIDTH = 24
+TITLE_WIDTH = 34
 _NATIVE_ID = re.compile(r'RINCON_[A-Za-z0-9_]{1,100}\Z')
 _ENTITY_ID = re.compile(r'[a-z0-9_]+\.[a-z0-9_]+\Z')
 _FAN_MODE = re.compile(r'[a-z0-9_-]{1,24}\Z')
@@ -369,7 +369,7 @@ class SmartCatalogue:
 
     @staticmethod
     def _title(name, state):
-        suffix = ': ' + state if state else ''
+        suffix = ' · ' + state if state else ''
         return _fit(name, max(1, TITLE_WIDTH - _width(suffix))).rstrip() + suffix
 
     def has_entities(self, *, climate=True):
@@ -494,7 +494,7 @@ class SmartCatalogue:
         elif hvac_mode in ('heat', 'cool'):
             state_token = _climate_state_token(hvac_action, hvac_mode)
             if cur is not None and tgt is not None:
-                text = f'{format_tenths(cur)} -> {format_tenths(tgt)}'
+                text = f'{format_tenths(cur)} ({format_tenths(tgt)})'
             elif tgt is not None:
                 text = f'{HVAC_MODE_LABELS[hvac_mode]} {format_tenths(tgt)}'
             elif cur is not None:
@@ -504,10 +504,10 @@ class SmartCatalogue:
         elif hvac_mode in ('heat_cool', 'auto'):
             state_token = _climate_state_token(hvac_action, hvac_mode)
             if low is not None and high is not None:
-                span = f'{format_tenths(low)}-{format_tenths(high)}'
-                text = f'{format_tenths(cur)} -> {span}' if cur is not None else span
+                span = f'{format_tenths(low)}–{format_tenths(high)}'
+                text = f'{format_tenths(cur)} ({span})' if cur is not None else span
             elif tgt is not None:
-                text = f'{format_tenths(cur)} -> {format_tenths(tgt)}' if cur is not None else format_tenths(tgt)
+                text = f'{format_tenths(cur)} ({format_tenths(tgt)})' if cur is not None else format_tenths(tgt)
             elif cur is not None:
                 text = f'{format_tenths(cur)} · {HVAC_MODE_LABELS[hvac_mode]}'
             else:
@@ -516,9 +516,11 @@ class SmartCatalogue:
             state_token = _climate_state_token(hvac_action, hvac_mode)
             label = HVAC_MODE_LABELS.get(hvac_mode, 'Idle')
             text = f'{format_tenths(cur)} · {label}' if cur is not None else label
+        hvac_modes = entity['hvac_modes']
+        level_spec = f'{hvac_mode}:{",".join(hvac_modes)}' if hvac_modes else 'none'
         return DeviceRow('SD:t:' + entity_id, entity['name'], self._title(entity['name'], text),
                          (entity_id,), 'climate', available, available and hvac_mode != 'off',
-                         'climate', state_token=state_token)
+                         'climate', state_token=state_token, level_spec=level_spec)
 
     def _climate_folder_rows(self, entity_id):
         entity = self.entities[entity_id]
@@ -589,7 +591,7 @@ class SmartCatalogue:
             now_text = ' · '.join(parts)
         rows.append(DeviceRow(f'SD:t:{entity_id}:now', 'Now', f'Now: {now_text}',
                               (entity_id,), 'climate', available, hvac_mode != 'off', 'info',
-                              state_token='sdIdle'))
+                              state_token=_climate_state_token(entity['hvac_action'], hvac_mode)))
         return tuple(rows)
 
     def _entity_row(self, entity_id):
@@ -607,10 +609,9 @@ class SmartCatalogue:
         elif kind == 'speed': level = _percentage(attrs.get('percentage'))
         if domain in ONE_SHOT: text = ''
         elif not available: text = 'Unavailable'
-        elif not on: text = 'Off'
+        elif not on: text = ''
         else:
-            text = 'On'
-            if level is not None: text += ' · %d%%' % level
+            text = '%d%%' % level if level is not None else ''
         return DeviceRow(entity_id, entity['name'], self._title(entity['name'], text),
             (entity_id,), domain, available, on, kind, level, members=entity['members'],
             member_closure=self._member_closure(entity_id))
@@ -623,8 +624,7 @@ class SmartCatalogue:
             if row.on and _number(self.entities[row.row_id]['state']['attributes'].get('brightness'))]
         level = max(1, min(100, _rounded(sum(reporting) / len(reporting) / 255 * 100))) if reporting else 0
         kind = 'brightness' if any(row.level_kind == 'brightness' for row in entries) else ''
-        text = 'Unavailable' if not available else 'Off' if not on else 'On'
-        if available and on and reporting: text += ' · %d%%' % level
+        text = 'Unavailable' if not available else ('%d%%' % level if on and reporting else '')
         return DeviceRow(row_id, 'All Lights', self._title('All Lights', text), tuple(lights),
                          'light', available, on, kind, level if kind else None,
                          members=tuple(lights), member_closure=tuple(lights))

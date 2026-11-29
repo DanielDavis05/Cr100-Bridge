@@ -550,7 +550,7 @@ class SmartDeviceService:
             if row.domain not in ('scene', 'script'):
                 raise UIEventError('unsupported_action', 'Device cannot be started')
         elif action == 'climate.mode':
-            if row.domain != 'climate' or row.level_kind != 'hvacMode':
+            if row.domain != 'climate' or row.level_kind not in ('hvacMode', 'climate'):
                 raise UIEventError('unsupported_action', 'Device cannot change mode')
             entity = self.catalogue.entities.get(row.targets[0]) if row.targets else None
             if not entity or params['mode'] not in entity.get('hvac_modes', ()):
