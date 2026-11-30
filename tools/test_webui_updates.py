@@ -263,6 +263,19 @@ class FirmwareHttp(unittest.TestCase):
         self.assertTrue(result['firmware']['armed'])
         self.assertIsNotNone(self.bridge.updates().selection(CR1, '25.2-50130'))
 
+    def test_show_prompt_dispatches_only_for_the_armed_reviewed_package(self):
+        code, uploaded = self.upload()
+        self.assertEqual(code, 200, uploaded)
+        review = {'sha256': uploaded['firmware']['sha256']}
+        with patch.object(self.bridge.remote, 'show_update_prompt') as show:
+            self.assertEqual(self.call('POST', self.path + '/prompt', review)[0], 409)
+            self.assertEqual(self.call('POST', self.path + '/install', review)[0], 200)
+            self.assertEqual(self.call('POST', self.path + '/prompt', {'sha256': '0' * 64})[0], 409)
+            self.assertEqual(self.call('POST', self.path + '/prompt', review)[0], 200)
+            show.assert_called_once_with(CR1)
+        self.assertEqual(self.bridge.updates().floor(CR1), '1.0-00000')
+        self.assertTrue(self.bridge.updates().status(CR1)['armed'])
+
     def test_global_status_is_read_only_and_does_not_expose_package_paths_or_tokens(self):
         self.assertEqual(self.upload()[0], 200)
         code, result = self.call('GET', '/api/updates')

@@ -902,7 +902,7 @@ class UpdateServiceIntegration(unittest.TestCase):
     def test_recovery_available_software_gena_is_scoped_live_and_present_at_subscribe(self):
         marker = 'cfw3:' + 'ab' * 32
         package, _ = build_test_package(rootfs=build_test_cramfs(build_test_movie(marker)))
-        self.manager.stage_controller(A, package, current_version='25.2-50130')
+        self.manager.stage_controller(A, package, current_version='25.2-50130', arm=False)
         self.service.observe(IP_A, 'Sonos/25.2-50130 (CR100)')
         self.service.tick()
         events, initial = self.callback()
@@ -916,7 +916,11 @@ class UpdateServiceIntegration(unittest.TestCase):
         self.assertEqual(self.service.available_update(UNKNOWN), '')
         before = {p.config.udn: p.config.boot_sequence for p in self.house.devices()}
         generation = self.service.generation(IP_A)
+        self.manager.arm_controller(A, current_version='25.2-50130')
+        self.service.tick()
+        armed_hint = self.service.available_update(IP_A)
         token = self.manager.selection(A)['token']
+        self.assertIn(token, armed_hint)
         path = '/updates/controller/%s/25.2-50130/^25.2-50130' % token
         self.assertEqual(self.update_http(IP_A, path)[0], 200)
 
@@ -930,7 +934,7 @@ class UpdateServiceIntegration(unittest.TestCase):
             self.assertEqual(set(found), {'/a', '/b'})
 
         active = self.service.available_update(IP_A)
-        self.assertIn(token, active)
+        self.assertEqual(armed_hint, active)
         self.assertEqual(self.service.available_update(IP_B), '')
         wait_hints(active)
         self.manager.report_build(A, marker, '25.2-50130')

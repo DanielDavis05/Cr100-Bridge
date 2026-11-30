@@ -18,6 +18,7 @@ WIRE = struct.Struct('!4sc12sI8sB24s')
 TAG_SIZE = 32
 MAGIC = b'RCV1'
 EMPTY = bytes(8)
+UPDATE_PROMPT = 7
 ACTIONS = {'wake': 1, 'rooms': 2, 'music': 3, 'settings': 4, 'now_playing': 5, 'find': 6}
 MENUS = {'rooms': 'Rooms', 'music': 'Music', 'settings': 'System Settings'}
 RESULTS = {1: 'Command completed.', 2: 'The room is unavailable on this controller.',
@@ -49,6 +50,7 @@ class ControllerRemote:
         self.lock = threading.Lock()
         self.pending = {}
         self.seen = {}
+        self.update_prompt_seen = {}
 
     def start(self):
         threading.Thread(target=self.serve, name='controller-remote', daemon=True).start()
@@ -57,11 +59,24 @@ class ControllerRemote:
         with self.lock:
             return time.monotonic() - self.seen.get(mac, float('-inf')) < 8
 
+    def supports_update_prompt(self, mac):
+        with self.lock:
+            return time.monotonic() - self.update_prompt_seen.get(mac, float('-inf')) < 8
+
+    def show_update_prompt(self, mac):
+        if not self.supports_update_prompt(mac):
+            raise RemoteCommandError(409, 'update_prompt_unavailable',
+                                     'The controller is offline or its firmware cannot open this prompt.')
+        return self._execute(mac, UPDATE_PROMPT, '')
+
     def execute(self, mac, action, argument=''):
+        return self._execute(mac, ACTIONS[action], argument)
+
+    def _execute(self, mac, action, argument):
         paired = {row['mac']: bytes.fromhex(row['key']) for row in controller_records(self.state())}
         if mac not in paired:
             raise ConfigError(404, 'That controller is no longer paired.')
-        command = Command(secrets.token_bytes(8), ACTIONS[action], argument.encode('ascii'),
+        command = Command(secrets.token_bytes(8), action, argument.encode('ascii'),
                           paired[mac], time.monotonic() + self.timeout)
         with self.lock:
             if mac in self.pending:
@@ -85,7 +100,7 @@ class ControllerRemote:
             return None
         body, tag = packet[:WIRE.size], packet[WIRE.size:]
         magic, kind, session, sequence, receipt, status, argument = WIRE.unpack(body)
-        if magic != MAGIC or kind != b'P' or argument != bytes(24):
+        if magic != MAGIC or kind not in (b'P', b'U') or argument != bytes(24):
             return None
         matched = []
         for row in controller_records(self.state()):
@@ -97,6 +112,9 @@ class ControllerRemote:
         mac, key = matched[0]
         now = time.monotonic()
         with self.lock:
+            if kind == b'U':
+                self.update_prompt_seen[mac] = now
+                return None
             self.seen[mac] = now
             command = self.pending.get(mac)
             if command and command.key == key and now < command.expires:

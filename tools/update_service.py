@@ -216,18 +216,14 @@ class UpdateService:
         return player is None or player in visible
 
     def _available_for_mac(self, mac):
-        """Supply the native post-controller recovery's AvailableSWInfo input.
-
-        Merely staging/arming firmware does not advertise an automatic prompt.
-        Only an actual download or its proven completion has a recovery lease.
-        """
+        """Advertise an armed controller offer or an active recovery lease."""
         try:
             addresses = [address for address, paired in self.house.controller_addresses().items()
                          if paired == mac and self._mac(address) == mac]
             if not addresses:
                 return ''
             record = self.manager.compatibility_selection(mac)
-            if not record or (record['status'] != 'downloading' and record['kind'] != 'controller-recovery'):
+            if not record:
                 return ''
             offer = dict(record, controller_version=self._current_controller(mac) or record.get('current_version'))
             return self.update_item(offer)

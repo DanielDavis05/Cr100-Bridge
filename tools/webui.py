@@ -1002,6 +1002,7 @@ class Bridge:
                            'status': status, 'status_label': label, 'ip': ips.get(mac),
                            'auto_reconnect': (names.get(mac) or {}).get('auto_reconnect') is not False,
                            'remote_ready': self.remote.supported(mac),
+                           'update_prompt_ready': self.remote.supports_update_prompt(mac),
                            'last_heard_s': station.get('last_heard_s') if station else None,
                            'visible_components': None if visible_components(config, mac) is None else
                                list((names.get(mac) or {}).get('visible_components', [])),
@@ -1092,9 +1093,15 @@ class Bridge:
                                                 allow_unverified=(payload or {}).get('allow_unverified', False))
             elif command == 'cancel':
                 status = manager.cancel_controller(controller['mac'])
+            elif command == 'prompt':
+                status = manager.status(controller['mac'])
+                if not status['armed'] or status.get('sha256') != (payload or {}).get('sha256'):
+                    raise ApiError(409, 'Offer the reviewed firmware before opening its update prompt.')
+                self.remote.show_update_prompt(controller['mac'])
             else:
                 status = manager.status(controller['mac'])
             return {'controller': controller, 'current_version': current, 'firmware': status,
+                    'update_prompt_ready': self.remote.supports_update_prompt(controller['mac']),
                     'firmware_identity': self.firmware_identity(controller['mac'])}
         except ValueError as error:
             raise ApiError(getattr(error, 'status', 400), str(error)) from error
@@ -1793,6 +1800,8 @@ def make_handler(bridge, auth, log):
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/bridge-package')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'bridge-package'))
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/install')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'install', b))
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/cancel')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'cancel'))
+    route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/prompt')(
+        lambda h, b, m: bridge.controller_firmware(m.group(1), 'prompt', b))
     route('GET', r'/api/controllers/([0-9a-fA-F:]{17})/bootstrap')(lambda h, b, m: bridge.stock_bootstrap(m.group(1)))
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/bootstrap/stage-default')(
         lambda h, b, m: bridge.stock_bootstrap(m.group(1), 'stage-default'))

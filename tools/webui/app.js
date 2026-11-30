@@ -790,7 +790,7 @@ views.controllers = {
       const firmware = firmwarePanels.get(c.mac);
       $('.forget-controller', node).closest('.setting').before(firmware.node);
       bootstrap.update(c.bootstrap, c.bootstrap_error, c.firmware_identity, c.default_cfw);
-      firmware.update(c.update, c.firmware, c.firmware_identity);
+      firmware.update(c.update, c.firmware, c.firmware_identity, c.update_prompt_ready);
       return node;
     };
 
@@ -823,11 +823,13 @@ views.controllers = {
           <p class="firmware-status" role="status" aria-live="polite"></p>
           <p class="firmware-error error" role="alert"></p>
           <div class="firmware-actions"><button type="button" class="inline-button firmware-offer" hidden>Offer to controller</button>
+            <button type="button" class="inline-button firmware-prompt" hidden>Show update prompt</button>
             <button type="button" class="inline-button quiet firmware-cancel" hidden>Cancel update</button></div>
         </div></div>`);
       $('.firmware-tools', node).append(bootstrap.node);
       const input = $('.firmware-file', node), bridgePackage = $('.firmware-bridge-package', node);
       const offerButton = $('.firmware-offer', node), cancel = $('.firmware-cancel', node);
+      const showPrompt = $('.firmware-prompt', node);
       const progress = $('.firmware-progress', node), status = $('.firmware-status', node), error = $('.firmware-error', node);
       const setProgress = (percent) => {
         const bar = $('.level', progress);
@@ -836,6 +838,7 @@ views.controllers = {
       };
       let firmware = {}, currentVersion = controller.firmware, currentIdentity = controller.firmware_identity;
       let busy = false, notice = '', failure = '';
+      let promptReady = controller.update_prompt_ready;
       const endpoint = `/api/controllers/${controller.mac}/firmware`;
       const kindOf = (f) => ['official', 'custom', 'unverified'].includes(f.firmware_kind) ? f.firmware_kind :
         f.signature_valid === true ? 'official' : f.cfw_build_id ? 'custom' : f.signature_valid === false ? 'unverified' : null;
@@ -846,7 +849,8 @@ views.controllers = {
         if (kind === 'unverified') return `Unsigned firmware ${f.version}`;
         return f.version || 'The firmware';
       };
-      const update = function (fresh, current, identity) {
+      const update = function (fresh, current, identity, canPrompt) {
+        if (arguments.length > 3) promptReady = canPrompt;
         if (fresh) firmware = fresh;
         if (arguments.length > 1) currentVersion = current || '';
         if (arguments.length > 2) currentIdentity = identity;
@@ -868,7 +872,9 @@ views.controllers = {
         const message = {
           staged: `${label} is uploaded but not offered to the controller yet.`,
           ready: `${label} is uploaded but not offered to the controller yet.`,
-          armed: `${label} is ready. On the CR100, open System Settings → Online Updates to install it.${sameVersion
+          armed: `${label} is ready. ${promptReady
+            ? 'Show the update prompt, then confirm on the CR100.'
+            : 'On the CR100, open System Settings → Online Updates to install it.'}${sameVersion
             ? ' The controller already runs this version, so its updater may skip it.' : ''}`,
           downloading: `Installing ${label}. Keep the controller docked and follow its screen.`,
           installing: `Installing ${label}. Keep the controller docked and follow its screen.`,
@@ -885,6 +891,8 @@ views.controllers = {
         bridgePackage.disabled = busy || inProgress;
         offerButton.hidden = !['staged', 'ready'].includes(state);
         offerButton.disabled = busy;
+        showPrompt.hidden = state !== 'armed' || !promptReady;
+        showPrompt.disabled = busy;
         cancel.hidden = !['staged', 'ready', 'armed'].includes(state);
         cancel.disabled = busy;
         cancel.textContent = state === 'armed' ? 'Cancel update' : 'Discard';
@@ -898,6 +906,7 @@ views.controllers = {
           firmware = result.firmware;
           currentVersion = result.current_version || '';
           currentIdentity = result.firmware_identity;
+          promptReady = result.update_prompt_ready;
           return true;
         } catch (problem) {
           failure = problem.message;
@@ -939,6 +948,12 @@ views.controllers = {
         if (await perform('Checking the firmware on the bridge…', () => api('POST', endpoint + '/bridge-package', {}))) await offer();
       });
       offerButton.addEventListener('click', () => offer());
+      showPrompt.addEventListener('click', async () => {
+        if (await perform('Opening the update prompt…', () => api('POST', endpoint + '/prompt',
+          { sha256: firmware.sha256 }))) {
+          notice = 'Update prompt opened on the CR100.'; update();
+        }
+      });
       cancel.addEventListener('click', () => perform('Cancelling…', () => api('POST', endpoint + '/cancel', {})));
       return { node, update, isBusy: () => busy };
     };

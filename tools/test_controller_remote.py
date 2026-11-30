@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock
 
 from bridge_config import ConfigError
-from controller_remote import ACTIONS, Command, ControllerRemote, EMPTY, MAGIC, WIRE, RemoteCommandError
+from controller_remote import ACTIONS, Command, ControllerRemote, EMPTY, MAGIC, WIRE, UPDATE_PROMPT, RemoteCommandError
 from webui import Auth, Bridge, DataFile, SESSION_COOKIE, listen, make_handler
 
 
@@ -54,6 +54,22 @@ class RemoteCommands(unittest.TestCase):
         reply = self.service.response(self.poll(self.key, self.command.id, 1))
         self.assertEqual(WIRE.unpack(reply[:-32])[4:6], (EMPTY, 0))
         self.assertFalse(self.command.done.is_set())
+
+    def test_update_prompt_requires_a_paired_capability_announcement(self):
+        self.service.pending.clear()
+        payload = WIRE.pack(MAGIC, b'U', self.session, 11, EMPTY, 0, b'')
+        self.assertIsNone(self.service.response(payload + hmac.digest(b'invalid', payload, 'sha256')))
+        self.assertFalse(self.service.supports_update_prompt(self.mac))
+        with self.assertRaisesRegex(RemoteCommandError, 'cannot open this prompt'):
+            self.service.show_update_prompt(self.mac)
+        self.assertIsNone(self.service.response(payload + hmac.digest(self.key, payload, 'sha256')))
+        self.assertTrue(self.service.supports_update_prompt(self.mac))
+        self.assertFalse(self.service.supports_update_prompt(self.other))
+        self.service._execute = Mock(return_value={'message': 'Command completed.'})
+        self.service.show_update_prompt(self.mac)
+        self.service._execute.assert_called_once_with(self.mac, UPDATE_PROMPT, '')
+        self.service.update_prompt_seen[self.mac] = time.monotonic() - 9
+        self.assertFalse(self.service.supports_update_prompt(self.mac))
 
     def test_timeout_discards_the_pending_command(self):
         self.service.pending.clear()

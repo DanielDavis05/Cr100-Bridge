@@ -48,9 +48,20 @@ An interrupted firmware HTTP delivery marks that selection failed and reports
 the error inline; upload the firmware again to retry. A late failure from an old
 transfer cannot fail a replacement package staged for the same controller.
 
-## Optional force prompt and returning to normal control
+## Show the update prompt on RE100
 
-The web UI never requests a force prompt; it is available through the API only
+An armed controller firmware offer adds **(update available)** to the CR100’s
+Online Updates menu. Uploading a file for review leaves it unannounced until
+it is offered. Cancelling or expiring the offer clears the notice.
+
+For an online RE100 that supports it, click **Show update prompt** in the
+Firmware row. Starting with RE100 R28, the prompt reads **A software update is
+ready for this controller. Press OK to review the update.** The controller then
+checks the offer and displays its native installation confirmation.
+
+## Legacy 4.3 compatibility-floor prompt
+
+The legacy compatibility-floor prompt is available through the API only
 (`force: true` on `/api/controllers/<mac>/firmware/install`). It requires known
 firmware 4.3 (`24.1-*`).
 It is disabled for 4.3.2 (`25.2-*`), later versions, other unsupported versions,
@@ -151,9 +162,9 @@ controller handoff. The lease expires at the earlier original offer/download
 deadline; cancellation, rearming or replacement invalidates it at every phase.
 Controller-scoped ZoneGroupTopology notifications provide that recovery item in
 `AvailableSoftwareUpdate`, including the first notification after boot. The
-native recovery waits for this event before fetching its saved manifest. Actual
-download/completion changes refresh notifications; merely armed or unarmed
-packages leave this field empty and do not create an automatic prompt.
+native recovery waits for this event before fetching its saved manifest. The
+same event advertises armed offers. A staged file awaiting review leaves this
+field empty. A notice alone does not open a popup.
 
 Installed v2 controllers can also select virtual players while planning a
 controller update. Their exact active controller token authorizes no-op player
