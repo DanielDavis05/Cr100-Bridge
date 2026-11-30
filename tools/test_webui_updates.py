@@ -142,6 +142,26 @@ class FirmwareHttp(unittest.TestCase):
         self.assertIsNone(manager.selection(CR1, '24.1-75101'))
         self.assertEqual(manager.compatibility_floor(CR1), '1.0-00000')
 
+    def test_offer_last_day_and_can_be_cancelled_during_download_tracking(self):
+        manager = self.bridge.updates()
+        now = 1_800_000_000
+        manager.clock = lambda: now
+        self.assertEqual(self.upload()[0], 200)
+        code, result = self.call('POST', self.path + '/install', {})
+        self.assertEqual(code, 200, result)
+        self.assertEqual(result['firmware']['expires_at'], now + 24 * 60 * 60)
+
+        now += 24 * 60 * 60 - 1
+        token = manager.selection(CR1)['token']
+        tracking = manager.controller_started(token, CR1)
+        self.assertEqual(tracking['expires_at'], now + 30 * 60)
+        code, result = self.call('POST', self.path + '/cancel', {})
+        self.assertEqual(code, 200, result)
+        self.assertEqual(result['firmware']['status'], 'cancelled')
+        self.assertIsNone(manager.selection(CR1))
+        with self.assertRaises(online_updates.UpdateError):
+            manager.authorize_download(token, CR1)
+
     def test_authentication_csrf_and_controller_identity_checked_before_staging(self):
         self.assertEqual(self.upload(authenticated=False)[0], 401)
         self.assertEqual(self.upload(csrf=False)[0], 403)

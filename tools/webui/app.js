@@ -880,6 +880,8 @@ views.controllers = {
           installing: `Installing ${label}. Keep the controller docked and follow its screen.`,
           started: `Installing ${label}. Keep the controller docked and follow its screen.`,
           completed: `Updated to ${label}.`, complete: `Updated to ${label}.`,
+          cancelled: firmware.download_started_at != null
+            ? 'Update tracking cancelled. Keep the controller docked if it is still updating.' : '',
           failed: 'The update did not finish. Upload the firmware again to retry.',
           expired: `The offer for ${label} expired. Upload it again to retry.`,
         }[state] || '';
@@ -893,9 +895,9 @@ views.controllers = {
         offerButton.disabled = busy;
         showPrompt.hidden = state !== 'armed' || !promptReady;
         showPrompt.disabled = busy;
-        cancel.hidden = !['staged', 'ready', 'armed'].includes(state);
+        cancel.hidden = !['staged', 'ready', 'armed', 'downloading'].includes(state);
         cancel.disabled = busy;
-        cancel.textContent = state === 'armed' ? 'Cancel update' : 'Discard';
+        cancel.textContent = { armed: 'Cancel update', downloading: 'Cancel tracking' }[state] || 'Discard';
         bootstrap.node.hidden = bootstrap.hidden() || (active && bootstrap.idle());
         $('.firmware-state', node).hidden = !(busy || status.textContent || error.textContent);
       };

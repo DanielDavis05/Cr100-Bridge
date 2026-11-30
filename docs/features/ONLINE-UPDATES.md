@@ -41,8 +41,10 @@ pending-update status. The offer carries the uploaded package's SHA-256
 identity; if another administrator replaces the upload in between, the stale
 request is rejected.
 
-**Cancel update** removes the offer for that controller. It is available before
-the download starts. It does not stop a controller after its installer has begun.
+**Cancel update** withdraws the offer before the download starts. During the
+tracking window, **Cancel tracking** withdraws the offer, blocks new download
+requests for it, and ends tracking on the bridge. A transfer already in progress
+can continue, and the CR100 can finish installing any firmware it has received.
 
 An interrupted firmware HTTP delivery marks that selection failed and reports
 the error inline; upload the firmware again to retry. A late failure from an old
@@ -100,7 +102,7 @@ the ordinary compatibility requirement. A restart retains valid staged
 firmware for a later manual check; it does not reactivate the old forced prompt.
 
 An uploaded, unarmed package expires after seven days. An armed selection
-normally expires after one hour; download tracking has a separate 30-minute
+normally expires after 24 hours. Download tracking has a separate 30-minute
 window. Expiry stops offering the selection and clears the force requirement.
 Upload and review the firmware again when the UI requests a fresh upload.
 
