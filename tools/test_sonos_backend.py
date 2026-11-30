@@ -558,6 +558,24 @@ class ConnectState(unittest.TestCase):
         self.assertIn('Second artist', second_values['CurrentTrackMetaData'])
         self.assertNotIn('First song', second_values['CurrentTrackMetaData'])
 
+    def test_untagged_http_stream_uses_av_transport_uri_metadata_and_art(self):
+        http_uri = 'http://172.24.0.165:8765/page.wav?t=123'
+        self.speaker.avt.update({
+            'AVTransportURI': http_uri,
+            'CurrentTrackURI': http_uri,
+            'AVTransportURIMetaData': DIDL_OPEN + entry(
+                '-1', 'Intercom Page', '-1', artist='FreePBX',
+                art='http://172.24.0.165:8765/art.jpg') + '</DIDL-Lite>',
+            'CurrentTrackMetaData': DIDL_OPEN + entry('-1', 'page.wav?t=123', '-1') + '</DIDL-Lite>',
+        })
+        track = self.room.track()
+        self.assertEqual(track[:3], ('Intercom Page', 'FreePBX', ''))
+        self.assertTrue(track[3].startswith('/art/'))
+        values = self.room.values('VIRTUAL')
+        self.assertIn('Intercom Page', values['CurrentTrackMetaData'])
+        self.assertIn('FreePBX', values['CurrentTrackMetaData'])
+        self.assertIn('<upnp:albumArtURI>/art/', values['CurrentTrackMetaData'])
+
     def test_position_reconciliation_recovers_missing_track_event_without_reentry(self):
         # A phone advances the track, but no GENA metadata event arrives.
         metadata = self.metadata('Recovered song', 'Recovered artist', 'Recovered album')

@@ -679,19 +679,30 @@ class SonosRoom(NativeSettingsRoom):
         if IGNORED_STREAM.match(stream): stream = ''
         music_track = entry.get('class', '').startswith('object.item.audioItem.musicTrack')
         broadcast = context.get('class', '').startswith('object.item.audioItem.audioBroadcast')
-        if entry.get('title') and music_track and not (stream and broadcast):
+        untagged_http = (uri.startswith(('http://', 'https://')) and not self.playing_queue(avt)
+                         and not stream and entry.get('id') == '-1' and context.get('title')
+                         and not any(entry.get(k) for k in ('artist', 'album', 'art')))
+        if untagged_http:
+            # Direct HTTP streams (e.g. live WAV intercom pages) get a filename-only
+            # CurrentTrackMetaData from the player; keep caller-supplied URIMetaData.
+            title, artist, album = context['title'], context.get('artist', ''), context.get('album', '')
+            art_source = context.get('art', '')
+        elif entry.get('title') and music_track and not (stream and broadcast):
             # Spotify Connect exposes a non-queue x-sonos-vli transport whose
             # context title is only "Spotify". GetPositionInfo still supplies
             # a complete musicTrack; that song must win over the context label.
             title, artist, album = entry['title'], entry.get('artist', ''), entry.get('album', '')
+            art_source = entry.get('art', '')
         elif stream or (station and not self.playing_queue(avt)):
             artist, _, title = stream.partition(' - ') if ' - ' in stream else ('', '', stream)
             title, album = title or station or entry.get('title', ''), station if stream else ''
+            art_source = entry.get('art', '')
         else:
             title, artist, album = entry.get('title', ''), entry.get('artist', ''), entry.get('album', '')
+            art_source = entry.get('art', '')
         if not title: return None
         duration = seconds(avt.get('CurrentTrackDuration'))
-        art = self.backend.picture_url(coordinator.base, entry.get('art', ''))
+        art = self.backend.picture_url(coordinator.base, art_source)
         revision = track_revision(self.track_reference(), title, artist, album, duration or None)
         return title, artist, album, self.backend.art.path_for(art, revision=revision), duration or None
 
