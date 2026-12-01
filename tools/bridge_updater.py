@@ -15,14 +15,17 @@ import tarfile
 import tempfile
 import threading
 import time
+from typing import NamedTuple
 import urllib.error
 from urllib.parse import quote
 import urllib.request
 
 import build_info
+from bridge_config import update_config_file
 
 DEFAULT_REPO = 'DanielDavis05/Cr100-Bridge'
 DEFAULT_BRANCH = 'master'
+DEV_BRANCH = 'dev'
 DEFAULT_INSTALL_ROOT = Path('/opt/cr100-bridge')
 HOST_INSTALL_LOCK = Path('/run/cr100-bridge-install.lock')  # also used by install.sh
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
@@ -33,6 +36,20 @@ DOWNLOAD_TIMEOUT = 30.0
 REPO_RE = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z')
 BRANCH_RE = re.compile(r'^[A-Za-z0-9_./-]+\Z')
 SHA_RE = re.compile(r'^[0-9a-f]{40}\Z')
+
+
+class UpdateSource(NamedTuple):
+    repo: str
+    release_branch: str
+    explicit_branch: bool
+    channel: str
+    return_after: str = ''
+
+    @property
+    def branches(self):
+        if self.channel == 'dev':
+            return (DEV_BRANCH,)
+        return (self.release_branch,) if self.explicit_branch else (DEFAULT_BRANCH, 'HEAD')
 
 
 def _remove_group_other_write(root):
@@ -160,7 +177,7 @@ class BridgeReleaseUpdater:
         self._restart_lock = threading.Lock()
         self._jobs = {}
         self._cached_check = None
-        self._cached_repo = None
+        self._cached_source = None
         self._cached_current = None
         self._cached_at = 0.0
         self.installed_commit = None
@@ -168,75 +185,178 @@ class BridgeReleaseUpdater:
         self._restart_pending = False
         self._closed = False
 
-    def _settings_with_origin(self):
+    @staticmethod
+    def _source_from_config(config):
         repo, branch, explicit_branch = DEFAULT_REPO, DEFAULT_BRANCH, False
-        if self.config_path and self.config_path.is_file():
-            try:
-                config = json.loads(self.config_path.read_text())
-            except (OSError, ValueError):
-                config = {}
-            updates = config.get('updates') if isinstance(config, dict) else None
-            if isinstance(updates, dict):
-                raw_repo = updates.get('repo')
-                raw_branch = updates.get('branch')
-                if isinstance(raw_repo, str) and REPO_RE.fullmatch(raw_repo.strip()):
-                    repo = raw_repo.strip()
-                if isinstance(raw_branch, str):
-                    candidate = raw_branch.strip()
-                    if (BRANCH_RE.fullmatch(candidate) and not candidate.startswith('/')
-                            and not candidate.endswith('/') and '..' not in candidate.split('/')):
-                        branch = candidate
-                        explicit_branch = True
-        return repo, branch, explicit_branch
+        updates = config.get('updates') if isinstance(config, dict) else None
+        if not isinstance(updates, dict):
+            updates = {}
+        raw_repo = updates.get('repo')
+        raw_branch = updates.get('branch')
+        if isinstance(raw_repo, str) and REPO_RE.fullmatch(raw_repo.strip()):
+            repo = raw_repo.strip()
+        if isinstance(raw_branch, str):
+            candidate = raw_branch.strip()
+            if (BRANCH_RE.fullmatch(candidate) and not candidate.startswith('/')
+                    and not candidate.endswith('/') and '..' not in candidate.split('/')):
+                branch, explicit_branch = candidate, True
+        legacy_channel = 'dev' if branch == DEV_BRANCH else 'release'
+        if legacy_channel == 'dev':
+            branch, explicit_branch = DEFAULT_BRANCH, False
+        channel = updates.get('channel')
+        if channel not in ('release', 'dev'):
+            channel = legacy_channel
+        return_after = updates.get('return_after')
+        if channel != 'dev' or not isinstance(return_after, str) or not SHA_RE.fullmatch(return_after):
+            return_after = ''
+        return UpdateSource(repo, branch, explicit_branch, channel, return_after)
+
+    def _source(self):
+        try:
+            config = json.loads(self.config_path.read_text()) if self.config_path else {}
+        except (OSError, ValueError):
+            config = {}
+        return self._source_from_config(config)
+
+    @staticmethod
+    def _channel_status(source):
+        return {'repo': source.repo, 'branch': source.branches[0], 'channel': source.channel,
+                'return_to_release': bool(source.return_after)}
 
     def settings(self):
-        repo, branch, _ = self._settings_with_origin()
-        return repo, branch
+        source = self._source()
+        return source.repo, source.branches[0]
+
+    def channel_status(self):
+        return self._channel_status(self._source())
+
+    @staticmethod
+    def _save_channel(config, channel, return_after=''):
+        updates = config.get('updates')
+        if not isinstance(updates, dict):
+            updates = config['updates'] = {}
+        branch = updates.get('branch')
+        if isinstance(branch, str) and branch.strip() == DEV_BRANCH:
+            updates.pop('branch')
+        updates['channel'] = channel
+        if return_after:
+            updates['return_after'] = return_after
+        else:
+            updates.pop('return_after', None)
+
+    def set_channel(self, channel, *, after_merge=False):
+        if (channel not in ('dev', 'release') or not isinstance(after_merge, bool)
+                or (after_merge and channel != 'release')):
+            raise ValueError('Choose a valid update channel.')
+        source = self._source()
+        return_after = ''
+        if after_merge and source.channel == 'dev':
+            return_after = source.return_after or self._branch_head(source)[1]
+            channel = 'dev'
+
+        def save(config):
+            if self._source_from_config(config) != source:
+                raise RuntimeError('The update channel changed. Try again.')
+            self._save_channel(config, channel, return_after)
+
+        update_config_file(self.config_path, save)
+
+    @staticmethod
+    def _validate_offer_source(source, offer):
+        repo, branch = offer.get('repo'), offer.get('branch')
+        if (repo and repo != source.repo) or (branch and branch not in source.branches):
+            raise RuntimeError('The update channel changed. Check for updates again.')
 
     def current_commit(self):
+        active = self.install_root / 'current'
+        if active.is_dir():
+            commit = build_info.read(active).get('commit')
+            if commit:
+                return commit
         with self._lock:
             if self.installed_commit:
                 return self.installed_commit
         return build_info.read(self.current_root).get('commit', '')
 
+    def _github_json(self, repo, path):
+        req = urllib.request.Request(f'https://api.github.com/repos/{repo}/{path}', headers={
+            'Accept': 'application/vnd.github+json',
+            'User-Agent': 'cr100-bridge',
+        })
+        with self.opener(req, timeout=API_TIMEOUT) as response:
+            return json.loads(response.read(1024 * 1024).decode('utf-8'))
+
+    def _branch_head(self, source):
+        for ref in source.branches:
+            try:
+                payload = self._github_json(source.repo, f'commits/{quote(ref, safe="/")}')
+                break
+            except urllib.error.HTTPError as error:
+                if error.code not in (404, 422) or ref == source.branches[-1]:
+                    raise
+        sha = payload.get('sha') if isinstance(payload, dict) else None
+        if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
+            raise ValueError('Invalid commit SHA returned by GitHub')
+        commit = payload.get('commit')
+        message = commit.get('message') if isinstance(commit, dict) else None
+        summary = message.splitlines()[0].strip()[:120] if isinstance(message, str) and message.strip() else ''
+        return ref, sha, summary
+
+    def _compare(self, repo, base, head):
+        if base == head:
+            return 'identical'
+        # GitHub includes comparison status on every page and changed files only on page one.
+        payload = self._github_json(repo, f'compare/{base}...{head}?per_page=1&page=2')
+        status = payload.get('status') if isinstance(payload, dict) else None
+        if status not in ('ahead', 'behind', 'identical', 'diverged'):
+            raise ValueError('Invalid commit comparison returned by GitHub')
+        return status
+
+    def _release_if_promoted(self, source, current):
+        if not SHA_RE.fullmatch(current):
+            return None
+        release = source._replace(channel='release', return_after='')
+        try:
+            head = self._branch_head(release)
+            for commit in dict.fromkeys((source.return_after, current)):
+                if self._compare(source.repo, commit, head[1]) not in ('ahead', 'identical'):
+                    return None
+        except (OSError, ValueError):
+            # A failed Release check must not block updates on Dev.
+            return None
+
+        def promote(config):
+            if self._source_from_config(config) == source and self.current_commit() == current:
+                self._save_channel(config, 'release')
+
+        config = update_config_file(self.config_path, promote)
+        if self._source_from_config(config) == release:
+            return release, head
+        return None
+
     def check_for_update(self, force=False):
-        repo, branch, explicit_branch = self._settings_with_origin()
+        source = self._source()
         current = self.current_commit()
         with self._lock:
             if (not force and self._cached_check is not None
-                    and self._cached_repo == (repo, branch)
+                    and self._cached_source == source
                     and self._cached_current == current
                     and self.clock() - self._cached_at < self.cache_ttl):
                 return dict(self._cached_check)
-        candidates = [branch] if explicit_branch else list(dict.fromkeys((branch, 'master', 'HEAD')))
         try:
-            payload = None
-            resolved_branch = branch
-            for index, ref in enumerate(candidates):
-                url = f'https://api.github.com/repos/{repo}/commits/{quote(ref, safe="/")}'
-                req = urllib.request.Request(url, headers={
-                    'Accept': 'application/vnd.github+json',
-                    'User-Agent': 'cr100-bridge',
-                })
-                try:
-                    with self.opener(req, timeout=API_TIMEOUT) as response:
-                        payload = json.loads(response.read(1024 * 1024).decode('utf-8'))
-                    resolved_branch = ref
-                    break
-                except urllib.error.HTTPError as http_error:
-                    if http_error.code in (404, 422) and index + 1 < len(candidates):
-                        continue
-                    raise
-            sha = payload.get('sha') if isinstance(payload, dict) else None
-            if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
-                raise ValueError('Invalid commit SHA returned by GitHub')
-            commit_obj = payload.get('commit') if isinstance(payload.get('commit'), dict) else {}
-            raw_msg = commit_obj.get('message') if isinstance(commit_obj.get('message'), str) else ''
-            summary = raw_msg.splitlines()[0].strip()[:120] if raw_msg.strip() else ''
+            promoted = self._release_if_promoted(source, current) if source.return_after else None
+            if promoted:
+                source, head = promoted
+            else:
+                head = self._branch_head(source)
+            branch, sha, summary = head
+            available = sha != current
+            if source.channel == 'dev' and available and SHA_RE.fullmatch(current):
+                available = self._compare(source.repo, current, sha) in ('ahead', 'diverged')
             result = {
-                'available': bool(sha and sha != current),
-                'repo': repo,
-                'branch': resolved_branch,
+                **self._channel_status(source),
+                'available': available,
+                'branch': branch,
                 'current_commit': current,
                 'current_short': current[:8] if current else 'unknown',
                 'target_commit': sha,
@@ -246,15 +366,14 @@ class BridgeReleaseUpdater:
             }
             with self._lock:
                 self._cached_check = dict(result)
-                self._cached_repo = (repo, branch)
+                self._cached_source = source
                 self._cached_current = current
                 self._cached_at = self.clock()
             return result
-        except (OSError, urllib.error.URLError, ValueError, TypeError) as error:
+        except (OSError, ValueError, TypeError) as error:
             return {
+                **self._channel_status(source),
                 'available': False,
-                'repo': repo,
-                'branch': branch,
                 'current_commit': current,
                 'current_short': current[:8] if current else 'unknown',
                 'target_commit': '',
@@ -433,6 +552,7 @@ class BridgeReleaseUpdater:
             current = build_info.read(active).get('commit') if active.is_dir() else None
             if current and offer.get('current_commit') and current != offer['current_commit']:
                 raise RuntimeError('The installed bridge changed. Check for updates again.')
+            self._validate_offer_source(self._source(), offer)
             releases_dir = self.install_root / 'releases'
             releases_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
             release_dir = Path(tempfile.mkdtemp(prefix='release-', dir=str(releases_dir)))
@@ -474,8 +594,19 @@ class BridgeReleaseUpdater:
                 timeout=30,
             )
             self._maybe_patch_firmware(release_dir, venv_python)
-            self._install_host_units(release_dir)
-            previous = _swap_current_symlink(self.install_root, release_dir)
+
+            previous = None
+
+            def activate(config):
+                nonlocal previous
+                self._validate_offer_source(self._source_from_config(config), offer)
+                self._install_host_units(release_dir)
+                previous = _swap_current_symlink(self.install_root, release_dir)
+
+            if self.config_path and self.config_path.is_file():
+                update_config_file(self.config_path, activate)
+            else:
+                activate({})
             activated = True
             _prune_releases(releases_dir, release_dir, previous)
             with self._lock:

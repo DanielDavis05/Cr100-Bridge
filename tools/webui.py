@@ -1179,11 +1179,27 @@ class Bridge:
     def bridge_info(self):
         from build_info import read
         updater = self.bridge_release_updater()
-        repo, branch = updater.settings()
         with self.bridge_update_lock:
             job = dict(self.bridge_update_job)
-        return {'build': read(updater.current_root), 'repo': repo, 'branch': branch,
+        return {'build': read(updater.current_root), **updater.channel_status(),
                 'updates_enabled': self.managed, 'update': job}
+
+    def set_bridge_update_channel(self, channel, after_merge):
+        if not self.managed:
+            raise ApiError(409, 'Bridge updates require the installed bridge service.')
+        updater = self.bridge_release_updater()
+        try:
+            with self.bridge_update_lock:
+                if self.bridge_update_job.get('status') in ('downloading', 'installing', 'restarting'):
+                    raise ApiError(409, 'A bridge update is already in progress.')
+                updater.set_channel(channel, after_merge=after_merge)
+        except ValueError as error:
+            raise ApiError(400, str(error)) from error
+        except RuntimeError as error:
+            raise ApiError(409, str(error)) from error
+        except OSError as error:
+            raise ApiError(502, 'Could not change the update channel. ' + str(error)[:256]) from error
+        return updater.check_for_update(force=True)
 
     def check_bridge_update(self, *, force=True):
         if not self.managed:
@@ -1193,11 +1209,13 @@ class Bridge:
             raise ApiError(502, 'Could not check for bridge updates. ' + offer['error'])
         return offer
 
-    def install_bridge_update(self, target):
+    def install_bridge_update(self, target, branch=None, repo=None):
         if not isinstance(target, str) or not re.fullmatch(r'[0-9a-f]{40}', target):
             raise ApiError(400, 'Check for updates and choose an available bridge release.')
         offer = self.check_bridge_update(force=False)
-        if not offer['available'] or target != offer['target_commit']:
+        if (not offer['available'] or target != offer['target_commit']
+                or (branch is not None and branch != offer.get('branch'))
+                or (repo is not None and repo != offer.get('repo'))):
             raise ApiError(409, 'The update has changed. Check for updates again.')
         with self.bridge_update_lock:
             if self.bridge_update_job.get('status') in ('downloading', 'installing', 'restarting'):
@@ -1866,8 +1884,11 @@ def make_handler(bridge, auth, log):
         lambda h, b, m: bridge.controller_remote(m.group(1), b, execute=True))
     route('GET', '/api/updates')(lambda h, b, m: bridge.update_status())
     route('GET', '/api/bridge')(lambda h, b, m: bridge.bridge_info())
+    route('PUT', '/api/bridge/update-channel')(
+        lambda h, b, m: bridge.set_bridge_update_channel(b.get('channel'), b.get('after_merge', False)))
     route('POST', '/api/bridge/check-update')(lambda h, b, m: bridge.check_bridge_update())
-    route('POST', '/api/bridge/install-update')(lambda h, b, m: bridge.install_bridge_update(b.get('target_commit')))
+    route('POST', '/api/bridge/install-update')(
+        lambda h, b, m: bridge.install_bridge_update(b.get('target_commit'), b.get('branch'), b.get('repo')))
     route('GET', r'/api/controllers/([0-9a-fA-F:]{17})/firmware')(lambda h, b, m: bridge.controller_firmware(m.group(1)))
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/bridge-package')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'bridge-package'))
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/install')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'install', b))

@@ -2,8 +2,8 @@
 
 The bridge routes the CR100's original **System Settings → Online Updates**
 to the firmware explicitly armed for that paired controller, or — when no
-controller firmware is armed — checks GitHub (`DanielDavis05/Cr100-Bridge`,
-`master` branch, falling back to the repository's default branch) for a newer bridge commit. When a newer commit is available,
+controller firmware is armed — checks the selected GitHub update channel for a
+newer bridge commit. When a newer commit is available,
 the bridge offers it as a Sonos system/player update (model 1 only) while
 leaving controller firmware unchanged. Without an armed controller package or
 available bridge commit, a fresh inert manifest retains the current player
@@ -225,8 +225,7 @@ the custom text. Hostnames resolve locally as described below.
 ## Bridge self-updates and demonstration mode
 
 When no controller `.upd` is armed for the requesting controller, `CheckForUpdate`
-queries GitHub (`DanielDavis05/Cr100-Bridge` `master`, configurable via `"updates":
-{"repo": "...", "branch": "..."}` in `bridge-config.json`) via
+queries the selected branch on GitHub (`DanielDavis05/Cr100-Bridge`) via
 `tools/bridge_updater.py` and compares the remote commit SHA against the running
 build's `build-info.json`:
 
@@ -266,10 +265,25 @@ unknown, the bridge keeps the existing generic defaults rather than inventing
 a controller version. Armed controller packages retain their existing generic
 version, header and explicit model-2 target.
 
-On the web UI's **Bridge** tab, **Check for updates** compares the installed
-commit with the configured GitHub branch. **Install update** downloads the
-selected commit, installs it, and restarts the bridge. The tab also shows the
-installed version and commit. This path works without a paired controller.
+Under **Bridge → Software**, **Update channel** controls both web and CR100
+bridge update checks. **Release** uses `master` by default, with a fallback to
+the repository's default branch. **Dev** uses `dev`. Changing channels checks
+immediately and asks before installing an available build. You can decline
+the prompt and use **Install update** later. The web UI works without a paired
+controller.
+
+When switching from Dev to Release, **Go back now** offers the current
+Release build even if it is older. **Switch after merge** keeps offering Dev
+updates until a check finds that Release contains both the Dev tip from when
+you made the request and the currently installed commit. The bridge then
+switches to Release and uses it for future checks. A regular merge or
+fast-forward preserves the commit history used by this check. Squash and
+rebase merges rewrite the commit IDs it checks.
+
+The channel preference is stored in `bridge-config.json`. The existing
+`updates.repo` and `updates.branch` settings override the repository and
+Release branch. An existing `updates.branch` of `dev` selects Dev until a
+channel preference is saved.
 
 The authenticated `/api/updates` endpoint reads the coordinator receipt for
 bridge update status, target commit, phase, percentage, and errors. The

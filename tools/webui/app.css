@@ -719,6 +719,8 @@ p.hint { margin: 8px 0 0; }
 .strip-head .meta { margin-left: auto; }
 .muted { color: var(--muted); }
 .bridge-software .bridge-update-result:empty { display: none; }
+.popup.bridge-channel-dialog { width: min(480px, calc(100% - 32px)); margin: auto; }
+.bridge-channel-dialog::backdrop { background: rgba(40, 80, 140, 0.55); }
 .area-map { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
 .area-map li {
   display: inline-flex; align-items: center; gap: 4px;

@@ -142,6 +142,61 @@ class BridgeUpdaterTests(unittest.TestCase):
         self.config.write_text(json.dumps({'updates': {'repo': '../bad/repo', 'branch': '../main'}}))
         self.assertEqual(updater.settings(), (bridge_updater.DEFAULT_REPO, bridge_updater.DEFAULT_BRANCH))
 
+    def test_dev_updates_continue_until_the_installed_build_reaches_release(self):
+        release, dev = self.commit_a, self.commit_b
+        next_dev, next_release = 'c' * 40, 'd' * 40
+        heads = {'master': release, 'dev': dev}
+        comparisons = {(release, dev): 'ahead', (dev, release): 'behind',
+                       (dev, next_dev): 'ahead', (next_dev, dev): 'behind'}
+
+        def opener(request, timeout):
+            path = request.full_url.split('/Cr100-Bridge/', 1)[1].split('?')[0]
+            operation, target = path.split('/')
+            if operation == 'commits':
+                payload = {'sha': heads[target]}
+            else:
+                payload = {'status': comparisons[tuple(target.split('...'))]}
+            return _FakeResponse(json.dumps(payload).encode())
+
+        def updater():
+            return bridge_updater.BridgeReleaseUpdater(self.config, current_root=self.current_root,
+                                                       install_root=self.install_root, opener=opener)
+
+        web, controller = updater(), updater()
+        self.assertEqual(controller.check_for_update()['channel'], 'release')
+        web.set_channel('dev')
+        self.assertEqual(controller.check_for_update()['target_commit'], dev)
+        web.set_channel('release', after_merge=True)
+        self.assertTrue(controller.check_for_update()['return_to_release'])
+
+        build = self.current_root / build_info.STAMP
+        build.write_text(json.dumps({'commit': dev}))
+        heads['dev'] = next_dev
+        self.assertEqual(updater().check_for_update()['target_commit'], next_dev)
+
+        build.write_text(json.dumps({'commit': next_dev}))
+        heads['master'] = dev
+        self.assertTrue(controller.check_for_update(force=True)['return_to_release'])
+        heads['master'] = next_dev
+        promoted = controller.check_for_update(force=True)
+        self.assertEqual(promoted['channel'], 'release')
+        self.assertFalse(promoted['available'])
+        self.assertFalse(web.channel_status()['return_to_release'])
+
+        heads['master'] = next_release
+        self.assertEqual(web.check_for_update(force=True)['target_commit'], next_release)
+        build.write_text(json.dumps({'commit': next_release}))
+        comparisons[(next_release, next_dev)] = 'behind'
+        self.config.write_text(json.dumps({'updates': {'branch': 'dev'}}))
+        self.assertEqual(web.channel_status()['channel'], 'dev')
+        self.assertFalse(web.check_for_update(force=True)['available'])
+        web.set_channel('release')
+        heads['master'] = release
+        immediate = web.check_for_update(force=True)
+        self.assertTrue(immediate['available'])
+        self.assertEqual(immediate['target_commit'], release)
+        self.assertNotIn('branch', json.loads(self.config.read_text())['updates'])
+
     def test_download_and_install_stages_release_flips_symlink_and_prunes_old_releases(self):
         releases = self.install_root / 'releases'
         releases.mkdir(parents=True)

@@ -235,7 +235,9 @@ class BridgeUpdateCoordinator:
                 old = None
             same_mode = old is not None and (
                 (release is None and old.get('stub', True))
-                or (release is not None and not old.get('stub', True) and old.get('target_commit') == release_commit)
+                or (release is not None and not old.get('stub', True)
+                    and old.get('target_commit') == release_commit
+                    and all(old.get(key) == release.get(key) for key in ('repo', 'branch')))
             )
             if old and same_mode and ((old.get('status') == 'completed' and
                          self.clock() - old.get('completed_at', 0) < self.cooldown) or

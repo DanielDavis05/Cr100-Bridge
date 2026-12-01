@@ -2230,11 +2230,34 @@ views.bridge = {
         <div><dt>Commit</dt><dd><code data-bridge-commit>–</code></dd></div>
         <div><dt>Update source</dt><dd data-bridge-source>–</dd></div>
       </dl>
+      <label class="field"><span>Update channel</span>
+        <select data-bridge-channel disabled>
+          <option value="release">Release</option><option value="dev">Dev</option>
+        </select>
+      </label>
+      <div data-bridge-pending hidden>
+        <p class="hint">Dev updates continue until the Dev build reaches Release.</p>
+        <button type="button" class="inline-button quiet small" data-stay-on-dev>Stay on Dev</button>
+      </div>
       <div class="picker-actions"><button type="button" class="inline-button" disabled data-bridge-update>Check for updates</button></div>
       <p class="hint bridge-update-result" role="status"></p><p class="error bridge-update-result" role="alert"></p>
+      <dialog class="popup bridge-channel-dialog" aria-labelledby="bridge-channel-title">
+        <form method="dialog">
+          <h3 id="bridge-channel-title">Switch to Release</h3>
+          <p>Keep getting Dev updates until the Dev build reaches Release, or install the current Release build now.</p>
+          <div class="picker-actions">
+            <button class="inline-button quiet" value="cancel" autofocus>Cancel</button>
+            <button class="inline-button" value="now">Go back now</button>
+            <button class="inline-button" value="after-merge">Switch after merge</button>
+          </div>
+        </form>
+      </dialog>
     </section>`);
     main.append(software);
     const updateButton = $('[data-bridge-update]', software);
+    const channelSelect = $('[data-bridge-channel]', software);
+    const stayOnDev = $('[data-stay-on-dev]', software);
+    const channelDialog = $('dialog', software);
     const updateMessage = $('[role="status"]', software);
     const updateError = $('[role="alert"]', software);
     const phases = { downloading: 'Downloading bridge update', installing: 'Installing bridge update', restarting: 'Bridge restarting' };
@@ -2242,11 +2265,14 @@ views.bridge = {
     const renderUpdate = () => {
       const status = bridge?.update?.status;
       const phase = phases[status];
-      updateButton.disabled = busy || !!phase || !bridge?.updates_enabled;
+      channelSelect.disabled = stayOnDev.disabled = updateButton.disabled = busy || !!phase || !bridge?.updates_enabled;
+      channelSelect.value = bridge?.channel || 'release';
+      $('[data-bridge-pending]', software).hidden = !bridge?.return_to_release;
+      $('[data-bridge-source]', software).textContent = bridge ? bridge.repo + ' · ' + bridge.branch : '–';
       updateButton.textContent = offer?.available ? 'Install update' : 'Check for updates';
       updateMessage.textContent = phase ? `${phase} · ${bridge.update.percent ?? 0}%`
         : offer?.available ? `Update available · ${offer.target_short}${offer.summary ? ` · ${offer.summary}` : ''}`
-        : offer ? 'The bridge is up to date.'
+        : offer && !offer.error ? 'No update available on ' + (bridge.channel === 'dev' ? 'Dev.' : 'Release.')
         : bridge && !bridge.updates_enabled ? 'Updates are available from the installed bridge service.' : '';
       if (status === 'failed') updateError.textContent = bridge.update.error || 'Bridge update failed.';
     };
@@ -2256,30 +2282,71 @@ views.bridge = {
       bridge = data;
       $('[data-bridge-version]', software).textContent = data.build.version || 'Unknown';
       $('[data-bridge-commit]', software).textContent = data.build.commit || 'Unknown';
-      $('[data-bridge-source]', software).textContent = `${data.repo} · ${data.branch}`;
       renderUpdate();
     };
-    updateButton.addEventListener('click', async () => {
-      const target = offer?.available ? offer.target_commit : null;
-      if (target && !confirm(`Install bridge update ${offer.target_short}? The bridge will restart.`)) return;
+    const installUpdate = async () => {
+      const { target_commit, repo, branch } = offer;
+      updateMessage.textContent = 'Starting bridge update…';
+      bridge.update = await api('POST', '/api/bridge/install-update', { target_commit, repo, branch });
+      offer = null;
+    };
+    const confirmInstall = () => {
+      const name = bridge.channel === 'dev' ? 'Dev' : 'Release';
+      return confirm(`Install ${name} build ${offer.target_short}? The bridge will restart.`);
+    };
+    const applyOffer = (result) => {
+      offer = result;
+      const { channel, return_to_release, repo, branch } = result;
+      Object.assign(bridge, { channel, return_to_release, repo, branch });
+      if (offer.error) updateError.textContent = 'Could not check for bridge updates. ' + offer.error;
+    };
+    const runUpdateAction = async (action) => {
       busy = true; updateError.textContent = '';
       if (bridge?.update?.status === 'failed') bridge.update = {};
-      updateButton.disabled = true;
-      updateMessage.textContent = target ? 'Starting bridge update…' : 'Checking for updates…';
+      renderUpdate();
       try {
-        if (target) {
-          bridge.update = await api('POST', '/api/bridge/install-update', { target_commit: target });
-          offer = null;
-        } else {
-          offer = await api('POST', '/api/bridge/check-update', {});
-        }
+        await action();
       } catch (error) {
         offer = null;
         updateError.textContent = error.message;
+        await refreshBridge().catch(() => {});
       } finally {
         busy = false;
         renderUpdate();
       }
+    };
+    const changeChannel = (channel, after_merge = false) => runUpdateAction(async () => {
+      offer = null;
+      updateMessage.textContent = 'Checking for updates…';
+      applyOffer(await api('PUT', '/api/bridge/update-channel', { channel, after_merge }));
+      renderUpdate();
+      if (software.isConnected && offer.available && confirmInstall()) await installUpdate();
+    });
+    channelSelect.addEventListener('change', () => {
+      if (channelSelect.value === 'release') {
+        renderUpdate();
+        channelDialog.returnValue = 'cancel';
+        channelDialog.showModal();
+      } else {
+        changeChannel('dev');
+      }
+    });
+    channelDialog.addEventListener('close', () => {
+      if (channelDialog.returnValue !== 'cancel') {
+        changeChannel('release', channelDialog.returnValue === 'after-merge');
+      }
+    });
+    stayOnDev.addEventListener('click', () => changeChannel('dev'));
+    updateButton.addEventListener('click', () => {
+      if (offer?.available && !confirmInstall()) return;
+      runUpdateAction(async () => {
+        if (offer?.available) {
+          await installUpdate();
+        } else {
+          updateMessage.textContent = 'Checking for updates…';
+          applyOffer(await api('POST', '/api/bridge/check-update', {}));
+        }
+      });
     });
     refreshBridge().catch((error) => { updateError.textContent = error.message; });
     pollTimer = setInterval(() => {
