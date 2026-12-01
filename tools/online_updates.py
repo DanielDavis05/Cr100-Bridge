@@ -406,7 +406,7 @@ class UpdateManager:
             seen = report.get('observed_at') if isinstance(report, dict) else None
             build_id = report.get('build_id') if isinstance(report, dict) else None
             if (not isinstance(mac, str) or not isinstance(seen, (int, float))
-                    or not math.isfinite(seen) or not seen <= now < seen + LIVE_CFW_TTL
+                    or not math.isfinite(seen)
                     or not isinstance(build_id, str) or not CFW_BUILD_ID.fullmatch(build_id)):
                 del live[mac]
         for mac, record in list(state['controllers'].items()):
@@ -454,33 +454,31 @@ class UpdateManager:
             return {key: self._public(value) for key, value in state['controllers'].items()}
 
     def firmware_identity(self, mac):
-        """Current CFW evidence for one controller, independent of update receipts.
-
-        An absent or expired report is treated as stock. This is a deliberate
-        default for this pre-release firmware: the stock and custom movies
-        share a version, and old install receipts do not override the default.
-        """
+        """Last verified CFW identity, with freshness separate from identification."""
         mac = normalize_mac(mac)
+        assumed_stock = dict(mac=mac, classification='stock', release=None, version=None,
+                             build_id=None, observed_at=None, expires_at=None, fresh=False)
         with self._state() as state:
             report = state.get('live_firmware', {}).get(mac)
             if not report:
-                return dict(mac=mac, classification='stock', release=None,
-                            build_id=None, observed_at=None, expires_at=None)
+                return assumed_stock
             build_id = report['build_id']
             record = state['controllers'].get(mac)
             signed = signed_cfw_identity(report.get('cfw_descriptor'))
             release = signed[1] if signed and signed[0] == build_id else None
-            # A legacy unknown ID requires this controller's staged package.
-            if release is None and build_id not in KNOWN_CFW_BUILDS and (
+            # New receipts record matching legacy evidence at observation time.
+            # Older receipts can still be authenticated against the staged image.
+            if not report.get('matched_package') and release is None and build_id not in KNOWN_CFW_BUILDS and (
                     not isinstance(record, dict) or record.get('cfw_build_id') != build_id):
-                return dict(mac=mac, classification='stock', release=None,
-                            build_id=None, observed_at=None, expires_at=None)
+                return assumed_stock
             seen = report['observed_at']
+            expiry = seen + LIVE_CFW_TTL
             return dict(mac=mac, classification='custom', release=release or KNOWN_CFW_BUILDS.get(build_id),
-                        build_id=build_id, observed_at=seen, expires_at=seen + LIVE_CFW_TTL)
+                        version=self._version_or_none(report.get('version')), build_id=build_id,
+                        observed_at=seen, expires_at=expiry, fresh=seen <= self.clock() < expiry)
 
     def invalidate_firmware_identity(self, mac):
-        """Drop live CFW evidence when a known stock image starts installation."""
+        """Drop the recorded CFW identity for a controller."""
         mac = normalize_mac(mac)
         with self._state() as state:
             state.get('live_firmware', {}).pop(mac, None)
@@ -593,6 +591,8 @@ class UpdateManager:
 
     @staticmethod
     def _version_or_none(value):
+        if not isinstance(value, str):
+            return None
         try:
             return '%d.%d-%05d' % version_tuple(value)
         except UpdateError:
@@ -823,6 +823,10 @@ class UpdateManager:
         current = self._version_or_none(current_version)
         with self._state() as state:
             record = state['controllers'].get(mac)
+            reports = state.get('live_firmware', {})
+            previous = reports.get(mac, {}).get('version')
+            if current and previous and current != previous:
+                reports.pop(mac, None)
             if not record or not current:
                 return self._public(record, mac)
             record['current_version'] = current
@@ -875,7 +879,11 @@ class UpdateManager:
             if descriptor is None and build_id not in KNOWN_CFW_BUILDS and not matching_package:
                 raise UpdateError('Unrecognized controller build evidence.', 409)
             now = self.clock()
-            live[mac] = dict(build_id=build_id, observed_at=now)
+            version = self._version_or_none(current_version)
+            live[mac] = dict(build_id=build_id, observed_at=now, version=version,
+                             matched_package=bool(matching_package))
+            if not version and prior.get('build_id') == build_id:
+                live[mac]['version'] = prior.get('version')
             if descriptor is not None:
                 live[mac]['cfw_descriptor'] = descriptor
             if not record or record.get('status') != 'downloading':

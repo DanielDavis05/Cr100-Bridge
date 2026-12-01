@@ -200,7 +200,9 @@ class UpdateServiceIntegration(unittest.TestCase):
         self.assertEqual(self.manager.firmware_identity(B)['classification'], 'stock')
         self.assertEqual(report(UNKNOWN), 500)
         now[0] += online_updates.LIVE_CFW_TTL
-        self.assertEqual(self.manager.firmware_identity(A)['classification'], 'stock')
+        cached = self.manager.firmware_identity(A)
+        self.assertEqual(cached['release'], 'R16')
+        self.assertFalse(cached['fresh'])
 
     def test_staged_r16_package_gets_release_label_when_bridge_is_updated(self):
         marker = 'cfw3:7e6879933c4a4ecee735e5f3f6d83201a2403c82b86dbffaa4c7a18a4ece016a'
@@ -250,14 +252,15 @@ class UpdateServiceIntegration(unittest.TestCase):
             self.assertEqual(report(IP_A, marker, 'CR100_CFWBuild'), 200)
             self.assertEqual(reopened.firmware_identity(A)['release'], release)
             now[0] += 1
-            self.assertEqual(reopened.firmware_identity(A)['classification'], 'stock')
+            self.assertEqual(reopened.firmware_identity(A)['release'], release)
+            self.assertFalse(reopened.firmware_identity(A)['fresh'])
 
             package, _ = build_test_package(rootfs=build_test_cramfs(
                 build_test_movie(marker + '\0' + signed)))
             package = package[:-1] + bytes((package[-1] ^ 1,))
             staged = self.manager.stage_controller(A, package, arm=False, current_version='25.2-50130')
             self.assertEqual(staged['cfw_release'], release)
-            self.assertEqual(self.manager.firmware_identity(A)['classification'], 'stock')
+            self.assertEqual(self.manager.firmware_identity(A)['release'], release)
             self.manager.arm_controller(A, current_version='25.2-50130',
                 expected_sha256=staged['sha256'], allow_unverified=True)
             self.manager.controller_started(self.manager.selection(A)['token'], A)

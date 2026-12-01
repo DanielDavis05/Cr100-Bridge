@@ -40,12 +40,14 @@ The first command with `install.sh` checks the Pi and its network setup. The sec
 
 1. Set a password for the web interface.
 2. Open **Speaker source** and choose **Sonos** or **Home Assistant**. For Home Assistant, enter its URL and long-lived access token.
-3. Open **Speakers** and choose the rooms you want on the CR100.
+3. Open **Speakers** and mark the rooms you want to make available to your CR100s.
 4. Open **Controllers** and select **Pair controller**, then put the CR100 into add-to-household setup mode. The pairing window lasts up to three minutes. Use **Add controller** for any additional CR100s.
 
    ![Pairing section of the Controllers page with the blue Pair controller button on the bottom right](assets/pair-controller.png)
 
 5. On the CR100, open **Rooms**, select a speaker, and try playing something. If the room is missing or the controller keeps searching, start with the [health checks](docs/guides/health-checks.md).
+
+Each CR100 shows all available rooms by default. To choose a room list for one CR100, open **Controllers**, find its **Rooms shown** row, and select **Choose rooms**.
 
 ## Controller firmware
 

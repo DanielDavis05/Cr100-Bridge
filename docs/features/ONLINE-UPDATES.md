@@ -266,8 +266,13 @@ unknown, the bridge keeps the existing generic defaults rather than inventing
 a controller version. Armed controller packages retain their existing generic
 version, header and explicit model-2 target.
 
-The web UI's Bridge updates section reads the coordinator receipt and shows the
-latest/active status, target commit, phase, percentage, and errors. Its
+On the web UI's **Bridge** tab, **Check for updates** compares the installed
+commit with the configured GitHub branch. **Install update** downloads the
+selected commit, installs it, and restarts the bridge. The tab also shows the
+installed version and commit. This path works without a paired controller.
+
+The authenticated `/api/updates` endpoint reads the coordinator receipt for
+bridge update status, target commit, phase, percentage, and errors. The
 internal simulated player version (`34.16-*`) is incremented per bridge update
 so the CR100 triggers native discovery/reboot completion; the actual Git
 commit identity is tracked in `build-info.json` and shown in About My Sonos

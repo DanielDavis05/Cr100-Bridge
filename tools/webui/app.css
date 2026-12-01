@@ -562,7 +562,8 @@ p.hint { margin: 8px 0 0; }
 .field.flush, .settings-list.flush { margin: 0; }
 .settings-list.flush { border-top: none; }
 .settings-list.flush .setting:last-child { border-bottom: none; }
-.setting select { width: auto; max-width: 60%; font: inherit; color: var(--ink); background: #fff; border: 1px solid #b9c3d1; border-radius: 8px; padding: 4px 8px; }
+.setting select, .pair-row select { max-width: 100%; font: inherit; color: var(--ink); background: #fff; border: 1px solid #b9c3d1; border-radius: 8px; padding: 8px 12px; }
+.setting > select { max-width: 60%; }
 .inline-button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
 .inline-button svg { width: 16px; height: 16px; flex: none; }
 .inline-button.small { padding: 4px 8px; font-size: 13px; }
@@ -688,7 +689,12 @@ p.hint { margin: 8px 0 0; }
   background: linear-gradient(180deg, #fff, #e3eefa);
   border-color: rgba(28, 91, 175, 0.4);
 }
+.room-visibility-modes { display: grid; gap: 8px; margin: 0; padding: 0; border: 0; }
+.room-visibility-modes label { display: flex; align-items: center; gap: 8px; }
+.room-visibility-modes input { margin: 0; accent-color: var(--row-text); }
 .controller-component-list { border-top: 1px solid rgba(28,91,175,.25); margin: 16px 0; padding-top: 4px; }
+.controller-component-about { border-top: 1px solid rgba(28,91,175,.25); padding-top: 12px; }
+.controller-component-about summary { color: var(--row-text); font-weight: 700; cursor: pointer; }
 .controller-component-option { display: flex; align-items: flex-start; margin: 12px 0; }
 .controller-component-option .sub { display: block; margin-top: 4px; font-size: 13px; font-weight: 400; }
 .controller-component-option:has(input:disabled) { opacity: .65; }
@@ -711,11 +717,8 @@ p.hint { margin: 8px 0 0; }
 .strip-title { font-weight: 700; color: var(--ink); }
 .meta { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .strip-head .meta { margin-left: auto; }
-.bridge-update-status .strip-head { flex-wrap: nowrap; align-items: baseline; }
-.bridge-update-status .dot { align-self: center; }
-.bridge-update-message { flex: 1; min-width: 0; font-size: 14px; }
-.bridge-update-status .meta { flex: none; }
 .muted { color: var(--muted); }
+.bridge-software .bridge-update-result:empty { display: none; }
 .area-map { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
 .area-map li {
   display: inline-flex; align-items: center; gap: 4px;
@@ -916,13 +919,19 @@ details[open] > summary .chevron { transform: rotate(90deg); }
 .pair-value { overflow-wrap: anywhere; }
 .pair-row .radio-actions { justify-content: flex-end; }
 .pair-row > .radio-actions:only-child { grid-column: 1 / -1; }
-.pair-row select { max-width: 100%; font: inherit; color: var(--ink); background: #fff; border: 1px solid #b9c3d1; border-radius: 8px; padding: 8px 12px; }
 .pair-row .inline-button { flex: none; }
 .pairing .pair-status { display: flex; align-items: baseline; gap: 8px; margin: 0 0 12px; }
+.remote-settings .setting { display: grid; grid-template-columns: 4rem minmax(0, 1fr); gap: 12px; padding: 8px 0; }
+.remote-settings .radio-actions { justify-content: flex-end; }
 
 @media (max-width: 980px) {
   .pair-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .pair-row .radio-actions { justify-content: flex-start; }
+}
+
+@media (max-width: 520px) {
+  .remote-settings .setting { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .remote-settings .radio-actions { justify-content: flex-start; }
 }
 
 @media (max-width: 760px) {
@@ -935,21 +944,35 @@ details[open] > summary .chevron { transform: rotate(90deg); }
 }
 
 /* --- Radio: lists with round icon buttons, a place browser ---------------------------------- */
+.radio-page, .radio-preferences { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
+.radio-page .lede { margin: 0; }
+.radio-section .group-title { margin: 0 0 8px; }
+.radio-section > .popup { margin: 0; padding-block: 12px; }
+.radio-preferences .setting { min-height: 46px; gap: 12px; padding-block: 6px; }
+.radio-preferences .setting > select { width: 9.5rem; max-width: 52%; min-width: 0; padding: 5px 10px; text-overflow: ellipsis; }
 .item-list { list-style: none; margin: 0; padding: 0; }
 .item-list > li { padding: 8px 0; border-bottom: 1px solid rgba(28, 91, 175, 0.18); }
 .item-list > li:last-child { border-bottom: none; }
+.radio-section .item-list > li:first-child { padding-top: 0; }
+.radio-section .item-list > li:last-child { padding-bottom: 0; }
 .item { display: flex; align-items: center; gap: 12px; }
 .item .what { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .item .main { font-weight: 700; color: var(--row-text); overflow-wrap: anywhere; }
 .item .sub { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 .radio-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.radio-actions .spacer { flex: 1; }
 .radio-actions .file-pick { margin: 0; }
-.location-head { margin-bottom: 12px; }
+.radio-custom-panel { display: grid; gap: 12px; }
+.radio-custom-panel > button { justify-self: start; }
+.radio-data-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 16px; }
+.location-head { margin-bottom: 10px; }
 .location-head svg { width: 18px; height: 18px; color: var(--row-text); flex: none; }
-.location-form { margin: 0; flex-wrap: wrap; }
-.location-form .field { flex: 0 1 160px; }
-.location-form .or { line-height: 38px; color: var(--muted); font-size: 14px; }
+.location-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.location-zip { flex: 0 1 228px; margin: 0; }
+
+@media (max-width: 480px) {
+  .radio-page, .radio-preferences { gap: 16px; }
+  .location-zip { flex-basis: 100%; }
+}
 
 .crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 12px; font-size: 14px; }
 .crumbs > * + *::before { content: '›'; display: inline-block; margin-right: 4px; color: var(--muted); }
@@ -1041,5 +1064,4 @@ kbd {
   .alarm { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "clock tools" "what what" "now now"; gap: 8px 12px; }
   .alarm-now { justify-content: flex-start; }
   .field-pair { grid-template-columns: 1fr; }
-  .radio-actions .spacer { display: none; }
 }

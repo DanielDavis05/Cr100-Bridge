@@ -7,8 +7,7 @@ bundled development key matches the CFW project builds. Installation does not
 require a release manifest or a host-side package allowlist. Controllers
 already reporting custom firmware should use Online Updates for later releases.
 If a controller still runs an earlier custom release such as R14, use Online
-Updates even when the bridge labels it Stock: that label is an assumption made
-when no recent custom firmware report has arrived.
+Updates if the bridge has yet to verify it and displays **Stock assumed**.
 
 The bridge checks the selected controller's MAC, stock software version, and
 household before starting. It advertises one temporary **Install firmware** room, hides the
@@ -32,16 +31,16 @@ recovery record so service restart can restore the view. Once the upgrade launch
 has been sent, the bridge never retries it automatically. An uncertain result
 requires inspecting the controller and upgrade log before another attempt.
 
-The bridge identifies installed custom firmware from a fresh report from the
+The bridge identifies installed custom firmware from a verified report from the
 paired controller. Self-describing builds send a project-signed release label and
 build ID in `CR100_CFWRelease`. The bridge can recognize the running release
 before anyone uploads its package. Earlier releases use `CR100_CFWBuild` and a
 recognized build ID. The controller reports every 60 seconds while its UI runs.
-The observation
-expires after 240 seconds. When there is no fresh report, the bridge assumes
-**Stock**. A controller running custom firmware while asleep or unreachable
-may therefore appear as Stock until it reports again. A previous successful
-installation or a 4.3.2 version string does not override this default.
+After 240 seconds without a new report, the bridge labels the release as last
+seen. It retains the release and reported firmware version across sleep and
+bridge restarts. The bridge clears the saved identity when it observes a different
+native firmware version, starts a stock firmware transfer, or forgets the controller.
+Remote commands and update prompts still depend on recent controller traffic.
 
 The stock 4.3.2 physical controller test showed that the normal rooms disappeared
 when the temporary room was isolated, then returned after its byebye and the

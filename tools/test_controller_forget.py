@@ -220,6 +220,7 @@ class WebUI(unittest.TestCase):
         self.assertEqual(self.saved()['controllers'], [STATE['controllers'][0]])
         self.assertEqual(self.state_path.stat().st_mode & 0o777, 0o600)
         self.updates.cancel_controller.assert_called_once_with(SECOND_MAC, reason='The controller was forgotten.')
+        self.updates.invalidate_firmware_identity.assert_called_once_with(SECOND_MAC)
         config = json.loads(self.config_path.read_text())
         self.assertEqual(config['controllers'], {FIRST_MAC: {'name': 'Kitchen'}})
         self.assertEqual(config['music_services'][0]['controller_menus'], {FIRST_MAC: {'items': []}})

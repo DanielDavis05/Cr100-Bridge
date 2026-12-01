@@ -1,4 +1,5 @@
 """GitHub release checking, tarball extraction, atomic release swap, and restart timing."""
+import fcntl
 import io
 import json
 from pathlib import Path
@@ -195,6 +196,27 @@ class BridgeUpdaterTests(unittest.TestCase):
         self.assertEqual(list((updater.storage / 'bridge-staging').iterdir()), [])
         self.assertTrue(old_targets[0].exists())
         self.assertLessEqual(len(list(releases.iterdir())), 4)
+
+    def test_install_rejects_a_busy_host_or_a_changed_active_release(self):
+        self.install_root.mkdir(parents=True)
+        (self.install_root / 'current').symlink_to(self.current_root)
+        updater = bridge_updater.BridgeReleaseUpdater(
+            self.config, install_root=self.install_root, current_root=self.current_root,
+            opener=lambda req, timeout=None: _FakeResponse(_make_source_tarball()))
+        self.addCleanup(updater.close)
+        offer = {'target_commit': self.commit_b, 'current_commit': self.commit_a}
+        updater.download('busy', offer, lambda percent: None)
+        with (self.install_root / '.install.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(RuntimeError, 'Another bridge installer is running'):
+                updater.install('busy', offer, lambda percent: None)
+
+        updater.download('stale', offer, lambda percent: None)
+        (self.current_root / build_info.STAMP).write_text(json.dumps({'commit': 'c' * 40}))
+        with self.assertRaisesRegex(RuntimeError, 'The installed bridge changed'):
+            updater.install('stale', offer, lambda percent: None)
+        self.assertEqual((self.install_root / 'current').resolve(), self.current_root.resolve())
+        self.assertFalse((self.install_root / 'releases').exists())
 
     def test_rejects_unsafe_tar_members(self):
         for name, kind in (('../escape.txt', tarfile.REGTYPE), ('/etc/passwd', tarfile.REGTYPE),

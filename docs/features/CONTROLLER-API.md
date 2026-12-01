@@ -1,7 +1,7 @@
 # Controller JSON API
 
 The bridge exposes a versioned JSON API for paired controllers running RE100 R20
-or later. Open **Password → Controller API tokens** in the bridge web UI to create
+or later. Open **Bridge → Controller API tokens** in the bridge web UI to create
 or revoke a named token. Copy the token when it appears. Each token can discover
 and control every paired CR100 and is scoped to these controller API endpoints.
 

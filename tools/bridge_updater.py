@@ -2,6 +2,7 @@
 """GitHub release checker, downloader, and atomic installer for CR100 Bridge self-updates."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ import build_info
 DEFAULT_REPO = 'DanielDavis05/Cr100-Bridge'
 DEFAULT_BRANCH = 'master'
 DEFAULT_INSTALL_ROOT = Path('/opt/cr100-bridge')
+HOST_INSTALL_LOCK = Path('/run/cr100-bridge-install.lock')  # also used by install.sh
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 256 * 1024 * 1024
 CHECK_CACHE_TTL = 15.0
@@ -417,12 +419,25 @@ class BridgeReleaseUpdater:
         if not leader:
             self._wait_phase(job, 'install_state', 'install_percent', progress, 'Bridge installation failed')
             return
-        releases_dir = self.install_root / 'releases'
-        releases_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
-        release_dir = Path(tempfile.mkdtemp(prefix='release-', dir=str(releases_dir)))
-        release_dir.chmod(0o755)
+        install_lock = release_dir = None
         activated = False
         try:
+            lock_path = HOST_INSTALL_LOCK if self.install_root == DEFAULT_INSTALL_ROOT else self.install_root / '.install.lock'
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            install_lock = lock_path.open('a')
+            try:
+                fcntl.flock(install_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError('Another bridge installer is running. Try again when it finishes.') from None
+            active = self.install_root / 'current'
+            current = build_info.read(active).get('commit') if active.is_dir() else None
+            if current and offer.get('current_commit') and current != offer['current_commit']:
+                raise RuntimeError('The installed bridge changed. Check for updates again.')
+            releases_dir = self.install_root / 'releases'
+            releases_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+            release_dir = Path(tempfile.mkdtemp(prefix='release-', dir=str(releases_dir)))
+            release_dir.chmod(0o755)
+
             def set_percent(value):
                 with job.condition:
                     job.install_percent = value
@@ -472,7 +487,7 @@ class BridgeReleaseUpdater:
                 job.condition.notify_all()
             progress(100)
         except Exception as error:
-            if not activated:
+            if release_dir and not activated:
                 shutil.rmtree(release_dir, ignore_errors=True)
             with job.condition:
                 job.install_state = 'failed'
@@ -480,6 +495,8 @@ class BridgeReleaseUpdater:
                 job.condition.notify_all()
             raise
         finally:
+            if install_lock is not None:
+                install_lock.close()
             if job.staged_root:
                 shutil.rmtree(job.staged_root, ignore_errors=True)
                 job.staged_root = None

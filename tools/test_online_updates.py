@@ -387,7 +387,7 @@ class Lifecycle(unittest.TestCase):
             self.manager.report_build(MAC, marker, '25.2-50130')
         self.assertEqual(self.manager.status(MAC)['status'], 'downloading')
 
-    def test_live_cfw_identity_requires_fresh_recognized_report(self):
+    def test_cfw_identity_preserves_last_verified_report_after_freshness_expires(self):
         self.assertEqual(self.manager.firmware_identity(MAC)['classification'], 'stock')
         for marker, release in updates.KNOWN_CFW_BUILDS.items():
             with self.subTest(release=release):
@@ -396,6 +396,8 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(current['classification'], 'custom')
                 self.assertEqual(current['release'], release)
                 self.assertEqual(current['build_id'], marker)
+                self.assertEqual(current['version'], '25.2-50130')
+                self.assertTrue(current['fresh'])
                 self.assertEqual(current['observed_at'], self.now)
                 self.assertEqual(current['expires_at'], self.now + updates.LIVE_CFW_TTL)
         self.assertEqual(self.manager.firmware_identity(OTHER)['classification'], 'stock')
@@ -407,7 +409,16 @@ class Lifecycle(unittest.TestCase):
         self.now += updates.LIVE_CFW_TTL - 1
         self.assertEqual(fresh.firmware_identity(MAC)['classification'], 'custom')
         self.now += 1
-        self.assertEqual(fresh.firmware_identity(MAC)['classification'], 'stock')
+        reopened = updates.UpdateManager(self.directory / 'bridge-config.json', clock=lambda: self.now)
+        cached = reopened.firmware_identity(MAC)
+        self.assertEqual(cached['classification'], 'custom')
+        self.assertFalse(cached['fresh'])
+        self.assertEqual(cached['release'], updates.KNOWN_CFW_BUILDS[marker])
+        self.assertEqual(cached['version'], '25.2-50130')
+        reopened.report_controller(MAC, '25.2-50130')
+        self.assertEqual(reopened.firmware_identity(MAC), cached)
+        reopened.report_controller(MAC, '24.1-75101')
+        self.assertEqual(reopened.firmware_identity(MAC)['classification'], 'stock')
 
     def test_live_cfw_identity_rejects_unrecognized_and_malformed_builds(self):
         for marker in ('cfw3:' + 'cd' * 32, 'cfw3:' + 'CD' * 32, 'not-cfw', None):
@@ -427,6 +438,7 @@ class Lifecycle(unittest.TestCase):
         # Starting a known stock image clears evidence before its old receipt
         # could be mistaken for a live install.
         self.stage(current_version='25.2-50130')
+        self.assertEqual(self.manager.firmware_identity(MAC)['classification'], 'custom')
         self.manager.controller_started(self.manager.selection(MAC)['token'], MAC)
         self.assertEqual(self.manager.firmware_identity(MAC)['classification'], 'stock')
 

@@ -285,6 +285,9 @@ class Bridge:
         self._radio_management = None
         self._alarm_management = None
         self._online_update_management = None
+        self._bridge_release_updater = None
+        self.bridge_update_lock = threading.Lock()
+        self.bridge_update_job = {}
         self._stock_bootstrap_management = None
         self.default_cfw_path = _HERE / 'stock_bootstrap_assets' / 'default-cfw.upd'
         self.default_cfw_name = 'cr100-custom-4.3.2-r15.upd'
@@ -376,6 +379,8 @@ class Bridge:
 
     def close(self):
         self.stop.set()
+        if self._bridge_release_updater is not None:
+            self._bridge_release_updater.close()
         if self._stock_bootstrap_management is not None:
             close = getattr(self._stock_bootstrap_management, 'close', None)
             if callable(close): close()
@@ -937,6 +942,8 @@ class Bridge:
         except Exception as error: self.log({'event': 'forget-settings-failed', 'mac': mac, 'error': repr(error)})
         self.details.pop(mac, None)
         self.known_ips.pop(mac, None)
+        try: self.updates().invalidate_firmware_identity(mac)
+        except Exception as error: self.log({'event': 'forget-firmware-identity-failed', 'mac': mac, 'error': repr(error)})
         try: self.updates().cancel_controller(mac, reason='The controller was forgotten.')
         except Exception as error: self.log({'event': 'forget-update-cancel-failed', 'mac': mac, 'error': repr(error)})
         remaining = len(changed['controllers'])
@@ -1050,12 +1057,12 @@ class Bridge:
         return self._online_update_management
 
     def firmware_identity(self, mac):
-        """Fresh CFW evidence, otherwise the pre-release stock default."""
+        """Last verified firmware identity, shared across controller features."""
         try:
             return self.updates().firmware_identity(mac)
         except (OSError, ValueError):
             return {'mac': mac, 'classification': 'stock', 'release': None,
-                    'build_id': None, 'observed_at': None, 'expires_at': None}
+                    'version': None, 'build_id': None, 'observed_at': None, 'expires_at': None, 'fresh': False}
 
     def default_cfw(self):
         """Describe the locally bundled candidate."""
@@ -1131,7 +1138,7 @@ class Bridge:
                 snapshot = manager.stage(target, self.default_cfw_path, package['filename'])
             elif command == 'start':
                 if self.firmware_identity(target)['classification'] == 'custom':
-                    raise ApiError(409, 'This controller reports custom firmware. Use Online Updates for a later release.')
+                    raise ApiError(409, 'This controller was identified as running custom firmware. Use Online Updates for a later release.')
                 snapshot = manager.start(target)
             elif command == 'confirm-screen':
                 snapshot = manager.confirm_screen(target)
@@ -1161,6 +1168,67 @@ class Bridge:
             return {'controllers': manager.status(), 'bridge': manager.bridge_status()}
         except ValueError as error:
             raise ApiError(getattr(error, 'status', 400), str(error)) from error
+
+    def bridge_release_updater(self):
+        with self.bridge_update_lock:
+            if self._bridge_release_updater is None:
+                from bridge_updater import BridgeReleaseUpdater
+                self._bridge_release_updater = BridgeReleaseUpdater(self.config_path)
+            return self._bridge_release_updater
+
+    def bridge_info(self):
+        from build_info import read
+        updater = self.bridge_release_updater()
+        repo, branch = updater.settings()
+        with self.bridge_update_lock:
+            job = dict(self.bridge_update_job)
+        return {'build': read(updater.current_root), 'repo': repo, 'branch': branch,
+                'updates_enabled': self.managed, 'update': job}
+
+    def check_bridge_update(self, *, force=True):
+        if not self.managed:
+            raise ApiError(409, 'Bridge updates require the installed bridge service.')
+        offer = self.bridge_release_updater().check_for_update(force=force)
+        if offer.get('error'):
+            raise ApiError(502, 'Could not check for bridge updates. ' + offer['error'])
+        return offer
+
+    def install_bridge_update(self, target):
+        if not isinstance(target, str) or not re.fullmatch(r'[0-9a-f]{40}', target):
+            raise ApiError(400, 'Check for updates and choose an available bridge release.')
+        offer = self.check_bridge_update(force=False)
+        if not offer['available'] or target != offer['target_commit']:
+            raise ApiError(409, 'The update has changed. Check for updates again.')
+        with self.bridge_update_lock:
+            if self.bridge_update_job.get('status') in ('downloading', 'installing', 'restarting'):
+                raise ApiError(409, 'A bridge update is already in progress.')
+            self.bridge_update_job = {'status': 'downloading', 'percent': 0, 'target_commit': target}
+            worker = threading.Thread(target=self._install_bridge_release, args=(offer,),
+                                      name='web-bridge-update', daemon=True)
+            try:
+                worker.start()
+            except RuntimeError as error:
+                self.bridge_update_job = {}
+                raise ApiError(503, 'Could not start the bridge update. Try again.') from error
+        return {'status': 'downloading', 'target_commit': target}
+
+    def _install_bridge_release(self, offer):
+        updater = self.bridge_release_updater()
+        token = secrets.token_urlsafe(24)
+
+        def progress(status, percent):
+            with self.bridge_update_lock:
+                self.bridge_update_job.update(status=status, percent=percent)
+
+        try:
+            updater.download(token, offer, lambda percent: progress('downloading', percent))
+            updater.install(token, offer, lambda percent: progress('installing', percent))
+            progress('restarting', 100)
+            updater.schedule_restart()
+        except Exception as error:
+            self.log({'event': 'web-bridge-update-failed', 'error': repr(error)})
+            with self.bridge_update_lock:
+                self.bridge_update_job.update(status='failed', error=(str(error) or 'Bridge update failed.')[:256])
 
     def component_inventory(self, config, mac, runtime=None):
         """Configured rooms plus current About components; keep unavailable saved choices."""
@@ -1226,6 +1294,7 @@ class Bridge:
                 rooms[key] = room
         if not execute:
             return {'controller': controller, 'ready': self.remote.supported(mac),
+                    'firmware_identity': self.firmware_identity(mac),
                     'menus': REMOTE_MENUS,
                     'rooms': [{'id': key, 'name': room['name']} for key, room in rooms.items()]}
         action = payload.get('action') if isinstance(payload, dict) else None
@@ -1796,6 +1865,9 @@ def make_handler(bridge, auth, log):
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/remote')(
         lambda h, b, m: bridge.controller_remote(m.group(1), b, execute=True))
     route('GET', '/api/updates')(lambda h, b, m: bridge.update_status())
+    route('GET', '/api/bridge')(lambda h, b, m: bridge.bridge_info())
+    route('POST', '/api/bridge/check-update')(lambda h, b, m: bridge.check_bridge_update())
+    route('POST', '/api/bridge/install-update')(lambda h, b, m: bridge.install_bridge_update(b.get('target_commit')))
     route('GET', r'/api/controllers/([0-9a-fA-F:]{17})/firmware')(lambda h, b, m: bridge.controller_firmware(m.group(1)))
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/bridge-package')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'bridge-package'))
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/install')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'install', b))

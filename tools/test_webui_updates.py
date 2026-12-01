@@ -7,7 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import online_updates
@@ -69,6 +69,58 @@ class FirmwareHttp(unittest.TestCase):
     def upload(self, data=None, path=None, **options):
         return self.call('POST', path or self.path, self.firmware() if data is None else data,
             headers={'Content-Type': 'application/octet-stream', 'X-Firmware-Name': 'misleading-99.9.upd'}, **options)
+
+    def test_bridge_update_checks_and_installs_only_the_reviewed_target(self):
+        target = 'b' * 40
+        current = 'a' * 40
+        self.root.joinpath('build-info.json').write_text(json.dumps({'version': 'v1', 'commit': current}))
+        updater = Mock(current_root=self.root)
+        updater.settings.return_value = ('Sample/Bridge', 'main')
+        updater.check_for_update.return_value = {'available': True, 'target_commit': target}
+        self.bridge._bridge_release_updater = updater
+        started, proceed, restart = (threading.Event() for _ in range(3))
+        self.addCleanup(proceed.set)
+
+        def download(token, offer, progress):
+            progress(25)
+            started.set()
+            if not proceed.wait(3):
+                raise TimeoutError('Test did not release the download')
+
+        updater.download.side_effect = download
+        updater.schedule_restart.side_effect = restart.set
+        check_url, install_url = '/api/bridge/check-update', '/api/bridge/install-update'
+        self.assertEqual(self.call('GET', '/api/bridge', authenticated=False)[0], 401)
+        self.assertEqual(self.call('POST', check_url, {}, csrf=False)[0], 403)
+        self.assertEqual(self.call('POST', install_url, {'target_commit': target}, csrf=False)[0], 403)
+        self.assertEqual(self.call('POST', check_url, {})[0], 409)
+        self.bridge.managed = True
+        self.assertEqual(self.call('GET', '/api/bridge')[1]['build']['commit'], current)
+        self.assertEqual(self.call('POST', check_url, {})[1]['target_commit'], target)
+        self.assertEqual(self.call('POST', install_url, {'target_commit': current})[0], 409)
+        self.assertEqual(self.call('POST', install_url, {'target_commit': target})[0], 200)
+        self.assertTrue(started.wait(2))
+        self.assertEqual(self.call('GET', '/api/bridge')[1]['update']['percent'], 25)
+        self.assertEqual(self.call('POST', install_url, {'target_commit': target})[0], 409)
+        proceed.set()
+        self.assertTrue(restart.wait(2))
+        self.assertEqual(self.call('GET', '/api/bridge')[1]['update']['status'], 'restarting')
+        updater.install.assert_called_once()
+
+    def test_cached_firmware_identity_is_shared_with_remote_status(self):
+        now = [1000]
+        manager = self.bridge.updates()
+        manager.clock = lambda: now[0]
+        marker, release = next(iter(online_updates.KNOWN_CFW_BUILDS.items()))
+        manager.report_build(CR1, marker, '25.2-50130')
+        now[0] += online_updates.LIVE_CFW_TTL
+        controllers = self.call('GET', '/api/controllers')[1]['controllers']
+        identity = next(row['firmware_identity'] for row in controllers if row['mac'] == CR1)
+        remote = self.call('GET', '/api/controllers/' + CR1 + '/remote')[1]
+        self.assertEqual(remote['firmware_identity'], identity)
+        self.assertEqual((identity['classification'], identity['release'], identity['fresh']), ('custom', release, False))
+        self.assertFalse(remote['ready'])
+        self.assertEqual(self.call('GET', self.path)[1]['firmware_identity'], identity)
 
     def test_web_panel_distinguishes_uploaded_release_from_installed_release(self):
         marker = 'cfw3:' + 'b2' * 32

@@ -42,9 +42,9 @@ Work down this list. Each item rules out a layer.
      Linux `power_save`. `status.py` and the radio service log show whether it is
      verified.
 4. **Link fine, but no rooms?** If Rooms shows only **CR100 Bridge**, no allowed
-   speaker is reachable. See "Speaker shown as unavailable" below, and check the
-   controller's component selection on the Controllers page (an empty selection
-   hides everything).
+   speaker is reachable. See "Speaker shown as unavailable" below, and check
+   **Speakers** for rooms available to the bridge and **Rooms shown** on the
+   **Controllers** page for that CR100's room list.
 
 Avoid rebooting the controller over and over to "fix" this. A reboot can clear
 it, but it also erases the state you need to measure. Capture `link.jsonl`,
@@ -101,7 +101,8 @@ Check `uptime` and the speaker response times before suspecting load.
 - Room Settings, Bridge Diagnostics, Spotify track actions and the Autoplay mode
   need the custom controller firmware. A stock controller keeps the older
   **Music > Speaker Settings** workaround, which is off by default.
-- Check that the controller's component selection includes the room.
+- Check that the speaker is available under **Speakers** and that the CR100's
+  **Rooms shown** selection includes the room.
 
 ## A controller firmware update fails
 
