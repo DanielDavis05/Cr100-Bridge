@@ -6,6 +6,8 @@ No TuneIn login or borrowed partner identity is required.
 
 ## Listening and browsing
 
+![CR100 Radio menu showing Favorites, Search, Local Radio, Music, Talk, Sports, and Location](radio-validation/radio-root.png)
+
 Radio includes station and show favorites, Stations/Shows/Hosts search, saved
 Local Radio, Music, Talk, Sports, Location, Podcasts, and Radio Settings. Genre
 folders are alphabetical; station discovery defaults to the provider's Most
@@ -34,6 +36,10 @@ again starts its normal autoplay behavior. Installing an update preserves the
 existing bridge configuration instead of copying the example over it.
 
 ## Artwork and metadata
+
+![CR100 Now Playing screen showing a sample radio station, current program, track, and album art](radio-validation/now-playing.png)
+
+Both screens were captured from the [CR100 emulator validation](../research/RADIO-ACCEPTANCE.md).
 
 The bridge publishes station identity separately from the current song and
 program. Current album covers are displayed with title, artist, and album

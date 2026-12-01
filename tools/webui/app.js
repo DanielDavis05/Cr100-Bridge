@@ -601,23 +601,24 @@ views.controllers = {
       const pairing = data.pairing || {};
       const pairState = pairing.running ? ['wait', 'Waiting for a CR100. Put it in add-to-household setup mode within 3 minutes.']
         : pairing.failed ? ['alert', 'Pairing failed. Check the Pi’s service logs, then try again.']
-        : ['idle', data.channel === 1 || !data.controllers.length
-          ? 'Adds a CR100 to this household. Paired controllers keep their settings and stay connected.'
-          : `Adds a CR100 to this household. Paired controllers stay connected; while pairing, the bridge also listens on channel 1, so they respond a little more slowly.`];
-      const channelChoices = [1, 6, 11].map((value) => `<option value="${value}" ${data.channel === value ? 'selected' : ''}>Channel ${value}${value === 1 ? ' (pairing channel)' : ''}</option>`).join('');
+        : data.channel !== 1 && data.controllers.length
+          ? ['idle', 'While pairing, the bridge also listens on channel 1, which may cause some slowness.']
+          : null;
+      const channelChoices = [1, 6, 11].map((value) => `<option value="${value}" ${data.channel === value ? 'selected' : ''}>Channel ${value}${value === 1 ? ' (recommended)' : ''}</option>`).join('');
       main.append(el(`<h2 class="group-title">Pairing</h2>`), el(`<section class="popup pairing">
-        <dl class="meta-grid"><div><dt>Household</dt><dd>${escapeHtml(data.household || 'Not paired')}</dd></div>
-          <div><dt>Radio channel</dt><dd>${escapeHtml(data.channel ?? 'Unknown')}</dd></div></dl>
-        ${data.household ? `<div class="pair-row"><p class="hint">Channel 1 is where a CR100 pairs, so pairing on it needs no channel switching. Pick another channel if channel 1 is crowded.</p>
-          <div class="radio-actions"><select id="radio-channel" aria-label="Radio channel" ${!pairing.available || pairing.running ? 'disabled' : ''}>${channelChoices}</select>
-            <button type="button" class="inline-button quiet" id="radio-channel-save" disabled>Change channel</button></div></div>` : ''}
-        <div class="pair-row"><span class="dot ${pairState[0]}"></span><p>${pairState[1]}</p>
-          <button type="button" class="inline-button" id="pair-controller" ${!pairing.available || pairing.running ? 'disabled' : ''}>${pairing.running ? 'Pairing…' : data.controllers.length ? 'Add controller' : 'Pair controller'}</button></div>
-        <div class="pair-row pair-transfer"><p class="hint">Use the same pairing on another bridge in a different location.</p>
+        <div class="pair-row"><h3>Household</h3><span class="pair-value">${escapeHtml(data.household || 'Not paired')}</span></div>
+        <div class="pair-row"><h3 id="wireless-channel-title">Wireless channel</h3>
+          ${data.household ? `<div class="radio-actions"><select id="radio-channel" aria-labelledby="wireless-channel-title" ${!pairing.available || pairing.running ? 'disabled' : ''}>
+            ${data.channel == null ? '<option value="" selected disabled>Unknown</option>' : ''}${channelChoices}</select>
+            <button type="button" class="inline-button quiet" id="radio-channel-save" disabled>Change channel</button></div>` : '<span class="pair-value">Unavailable</span>'}
+        </div>
+        <div class="pair-row">
           <div class="radio-actions">
             <button type="button" class="inline-button quiet" id="pairing-export" ${!data.controllers.length || pairing.running ? 'disabled' : ''}>Export pairing</button>
             <span class="file-pick"><label><input type="file" id="pairing-import" accept="application/json,.json" ${pairing.running ? 'disabled' : ''}><span class="inline-button quiet">Import pairing…</span></label></span>
+            <button type="button" class="inline-button" id="pair-controller" ${!pairing.available || pairing.running ? 'disabled' : ''}>${pairing.running ? 'Pairing…' : data.controllers.length ? 'Add controller' : 'Pair controller'}</button>
           </div></div>
+        ${pairState ? `<p class="pair-status"><span class="dot ${pairState[0]}" aria-hidden="true"></span>${pairState[1]}</p>` : ''}
       </section>`));
       $('#pair-controller', main).addEventListener('click', async (event) => {
         event.currentTarget.disabled = true;
