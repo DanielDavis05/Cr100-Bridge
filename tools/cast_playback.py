@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from backends import ArtStore, BackendError, didl, hms, track_revision
+from backends import ArtStore, BackendError, didl, hms, parse_hms, track_revision
 from bridge_config import room_key
 from cast_airplay import (
     DEFAULT_BASE_PORT,
@@ -89,6 +89,43 @@ def cast_didl(title, artist='', album='', art_url='', *, uri, fmt='wav'):
                       'protocolInfo="http-get:*:%s:*"' % mime, 1)
 
 
+def _parse_seconds(text):
+    try:
+        return parse_hms(text) if text and text != 'NOT_IMPLEMENTED' else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _is_cast_url(uri):
+    text = str(uri or '')
+    if not text:
+        return False
+    if text.startswith(CAST_URI_PREFIX):
+        return True
+    return '/cast/' in text and (text.endswith('.wav') or text.endswith('.mp3'))
+
+
+@dataclasses.dataclass
+class PreviousState:
+    """Snapshot of a speaker's media and playback state before AirPlay took over.
+
+    Volume and mute are deliberately omitted so AirPlay volume changes persist.
+    """
+    kind: str                          # 'radio' | 'sonos' | 'ha_bridge' | 'ha' | 'sim' | 'empty'
+    transport_state: str = 'STOPPED'   # 'PLAYING' | 'PAUSED_PLAYBACK' | 'STOPPED'
+    uri: str = ''
+    uri_metadata: str = ''
+    track_number: int = 0              # 1-based queue track number
+    position: float = 0.0              # seconds into track
+    duration: float = 0.0
+    play_mode: str = ''
+    radio_item_id: str = ''
+    radio_finite: bool = False
+    ha_content_type: str = 'music'
+    ha_state: str = ''
+    ha_bridge_track: int = 0           # 1-based BridgeQueue track
+
+
 @dataclasses.dataclass
 class CastSession:
     session_id: str
@@ -116,6 +153,7 @@ class CastSession:
     transition_until: float = 0.0
     last_airplay_vol: tuple | None = None      # (percent, muted, monotonic)
     last_speaker_vol: tuple | None = None      # (percent, muted, monotonic)
+    previous_state: PreviousState | None = None
     remote_capable: bool = True
     closed: bool = False
 
@@ -137,6 +175,7 @@ class CastPlayback:
         self.log = log
         self.art = CastArtStore(log)
         self.lock = threading.RLock()
+        self._speaker_locks = {}    # coordinator_udn -> Lock serializing start/restore
         self.sessions = {}          # coordinator_udn -> CastSession
         self.by_room = {}           # room_key -> CastSession
         self.stop_event = threading.Event()
@@ -265,7 +304,7 @@ class CastPlayback:
             self._ensure_session(key)
             return
         if kind == 'session_end':
-            self.end_room(key, stop_speaker=True, drop_airplay=False)
+            self.end_room(key, stop_speaker=True, drop_airplay=False, restore_speaker=True)
             return
         with self.lock:
             session = self.by_room.get(key)
@@ -370,6 +409,244 @@ class CastPlayback:
             self._apply_airplay_volume(session, percent, muted)
             return
 
+    def _speaker_lock(self, coord_udn):
+        with self.lock:
+            lock = self._speaker_locks.get(coord_udn)
+            if lock is None:
+                lock = self._speaker_locks[coord_udn] = threading.Lock()
+            return lock
+
+    def _capture_radio_snapshot(self, coord_udn):
+        radio = getattr(self.household, 'radio_playback', None)
+        if radio is None:
+            return None
+        rsess = radio.session(coord_udn)
+        if rsess is None:
+            return None
+        state = rsess.state if rsess.state in ('PLAYING', 'PAUSED_PLAYBACK') else 'STOPPED'
+        room = self.room(coord_udn)
+        pos = 0.0
+        if rsess.finite and room is not None:
+            try:
+                pos = float(room.position() or 0.0)
+            except Exception:
+                pos = float(getattr(rsess, 'last_position', 0.0) or 0.0)
+        return PreviousState(
+            kind='radio',
+            transport_state=state,
+            radio_item_id=rsess.item_id,
+            radio_finite=bool(rsess.finite),
+            position=pos,
+            duration=float(rsess.duration or 0.0),
+        )
+
+    def _capture_speaker_snapshot(self, coord_udn):
+        """Capture current speaker media & transport state before AirPlay replaces it."""
+        player = self.household.by_udn.get(coord_udn)
+        if player is None:
+            return PreviousState(kind='empty')
+        room = player.state.backend
+        if room is None:
+            uri = getattr(player.state, 'uri', '') or ''
+            if _is_cast_url(uri):
+                return PreviousState(kind='empty')
+            tstate = getattr(player.state, 'transport', 'STOPPED')
+            if tstate == 'TRANSITIONING':
+                tstate = 'PLAYING'
+            elif tstate not in ('PLAYING', 'PAUSED_PLAYBACK'):
+                tstate = 'STOPPED'
+            return PreviousState(
+                kind='sim',
+                transport_state=tstate,
+                uri=uri,
+                uri_metadata=getattr(player.state, 'metadata', '') or '',
+            )
+        # Sonos backend (direct UPnP)
+        if hasattr(room, 'transport_call') and hasattr(room, 'avt'):
+            avt = dict(room.avt)
+            transport_state = avt.get('TransportState', '')
+            uri = avt.get('AVTransportURI', '')
+            uri_md = avt.get('AVTransportURIMetaData', '')
+            play_mode = avt.get('CurrentPlayMode', '')
+            track_nr = avt.get('CurrentTrack', '')
+            rel_time = ''
+            dur_str = avt.get('CurrentTrackDuration', '')
+            try:
+                ti = room.transport_call('GetTransportInfo')
+                mi = room.transport_call('GetMediaInfo')
+                pi = room.transport_call('GetPositionInfo')
+                ts = room.transport_call('GetTransportSettings')
+                transport_state = ti.get('CurrentTransportState', transport_state)
+                uri = mi.get('CurrentURI', uri)
+                uri_md = mi.get('CurrentURIMetaData', uri_md)
+                track_nr = pi.get('Track', track_nr)
+                rel_time = pi.get('RelTime', '')
+                dur_str = pi.get('TrackDuration', dur_str)
+                play_mode = ts.get('PlayMode', play_mode)
+            except Exception:
+                pass
+            if _is_cast_url(uri):
+                return PreviousState(kind='empty')
+            if not uri or transport_state in ('', 'NO_MEDIA_PRESENT'):
+                return PreviousState(kind='empty')
+            if transport_state == 'TRANSITIONING':
+                transport_state = 'PLAYING'
+            elif transport_state not in ('PLAYING', 'PAUSED_PLAYBACK'):
+                transport_state = 'STOPPED'
+            try:
+                track_int = int(track_nr) if track_nr else 0
+            except (TypeError, ValueError):
+                track_int = 0
+            position = _parse_seconds(rel_time) if rel_time else float(room.position() or 0.0)
+            duration = _parse_seconds(dur_str)
+            return PreviousState(
+                kind='sonos',
+                transport_state=transport_state,
+                uri=uri,
+                uri_metadata=uri_md,
+                track_number=track_int,
+                position=position,
+                duration=duration,
+                play_mode=play_mode,
+            )
+        # Home Assistant backend (bridge-owned queue or direct media player)
+        bridge = getattr(room, 'bridge', None)
+        if bridge is not None and getattr(bridge, 'active', False):
+            current, _ = bridge.queue.numbers()
+            tstate = room.transport
+            if tstate == 'TRANSITIONING':
+                tstate = 'PLAYING'
+            elif tstate not in ('PLAYING', 'PAUSED_PLAYBACK'):
+                tstate = 'STOPPED'
+            return PreviousState(
+                kind='ha_bridge',
+                transport_state=tstate,
+                ha_bridge_track=current,
+                position=float(room.position() or 0.0),
+            )
+        ha_state_obj = getattr(room, 'state', None)
+        if isinstance(ha_state_obj, dict):
+            ha_state = str(ha_state_obj.get('state') or '').lower()
+            attrs = ha_state_obj.get('attributes') or {}
+            uri = str(attrs.get('media_content_id') or '')
+            if _is_cast_url(uri):
+                return PreviousState(kind='empty')
+            ctype = str(attrs.get('media_content_type') or 'music')
+            tstate = 'PLAYING' if ha_state in ('playing', 'buffering') else (
+                'PAUSED_PLAYBACK' if ha_state == 'paused' else 'STOPPED')
+            return PreviousState(
+                kind='ha',
+                transport_state=tstate,
+                uri=uri,
+                position=float(room.position() or 0.0),
+                duration=float(attrs.get('media_duration') or 0.0),
+                ha_content_type=ctype,
+                ha_state=ha_state,
+            )
+        return PreviousState(kind='empty')
+
+    def _restore_speaker(self, session):
+        """Return the speaker to its pre-AirPlay media and playback state (volume untouched)."""
+        coord_udn = session.coordinator_udn
+        prev = session.previous_state
+        with self._speaker_lock(coord_udn):
+            # If a newer AirPlay session already took ownership, never clobber it.
+            with self.lock:
+                if self.sessions.get(coord_udn) is not None:
+                    return
+            player = self.household.by_udn.get(coord_udn)
+            if player is None:
+                return
+            room = player.state.backend
+            if prev is None:
+                self._stop_speaker_unlocked(player, room)
+                return
+            try:
+                if prev.kind == 'radio':
+                    radio = getattr(self.household, 'radio_playback', None)
+                    if radio is not None and prev.radio_item_id and prev.transport_state == 'PLAYING':
+                        radio.play(coord_udn, prev.radio_item_id)
+                        if prev.radio_finite and prev.position > 0 and room is not None:
+                            try:
+                                room.seek(prev.position)
+                            except Exception:
+                                pass
+                    else:
+                        self._stop_speaker_unlocked(player, room)
+                elif prev.kind == 'sim' and room is None:
+                    player.state.uri = prev.uri
+                    player.state.metadata = prev.uri_metadata
+                    player.state.transport = prev.transport_state
+                elif prev.kind == 'sonos' and room is not None and hasattr(room, 'transport_call'):
+                    self._restore_sonos(room, prev)
+                elif prev.kind == 'empty' and room is not None and hasattr(room, 'transport_call'):
+                    room.transport_call('Stop', ignore=(701,))
+                    room.transport_call('SetAVTransportURI', [('CurrentURI', ''), ('CurrentURIMetaData', '')],
+                                        ignore=(701, 714, 800))
+                elif prev.kind == 'ha_bridge' and room is not None:
+                    bridge = getattr(room, 'bridge', None)
+                    if bridge is not None and prev.transport_state == 'PLAYING' and prev.ha_bridge_track >= 1:
+                        bridge.select(prev.ha_bridge_track)
+                        if prev.position > 0:
+                            try:
+                                bridge.seek(prev.position)
+                            except Exception:
+                                pass
+                    else:
+                        self._stop_speaker_unlocked(player, room)
+                elif prev.kind == 'ha' and room is not None:
+                    if prev.ha_state in ('playing', 'buffering') and prev.uri:
+                        room.play_uri(prev.uri, prev.ha_content_type or 'music')
+                        if prev.position > 0 and prev.duration > 0 and room.supports('seek'):
+                            try:
+                                room.seek(prev.position)
+                            except Exception:
+                                pass
+                    elif prev.ha_state == 'off' and hasattr(room, 'ha_call') and hasattr(room, 'features') and (room.features() & 256):
+                        room.ha_call('turn_off', feature=256)
+                    else:
+                        self._stop_speaker_unlocked(player, room)
+                else:
+                    self._stop_speaker_unlocked(player, room)
+            except Exception as error:
+                self.log({'event': 'airplay-restore-failed', 'room': session.room_key,
+                          'previous_kind': prev.kind, 'error': str(error)})
+                self._stop_speaker_unlocked(player, room)
+            self._publish_group(coord_udn)
+
+    def _restore_sonos(self, room, prev):
+        if not prev.uri:
+            room.transport_call('Stop', ignore=(701,))
+            room.transport_call('SetAVTransportURI', [('CurrentURI', ''), ('CurrentURIMetaData', '')],
+                                ignore=(701, 714, 800))
+            return
+        # Stop the live AirPlay stream first so Sonos cleanly releases the HTTP connection.
+        room.transport_call('Stop', ignore=(701,))
+        room.transport_call('SetAVTransportURI', [('CurrentURI', prev.uri), ('CurrentURIMetaData', prev.uri_metadata)])
+        want_seek = False
+        if prev.uri.startswith('x-rincon-queue:'):
+            if prev.play_mode:
+                room.transport_call('SetPlayMode', [('NewPlayMode', prev.play_mode)], ignore=(701, 712, 800))
+            if prev.track_number >= 1:
+                room.transport_call('Seek', [('Unit', 'TRACK_NR'), ('Target', prev.track_number)],
+                                    ignore=(701, 711, 800))
+            want_seek = prev.position > 0
+        elif prev.position > 0 and prev.duration > 0 and not prev.uri.startswith(('x-rincon-stream:', 'x-sonos-htastream:')):
+            want_seek = True
+        seeked = False
+        if want_seek:
+            try:
+                room.transport_call('Seek', [('Unit', 'REL_TIME'), ('Target', hms(prev.position))])
+                seeked = True
+            except BackendError:
+                seeked = False
+        if prev.transport_state == 'PLAYING':
+            room.transport_call('Play', [('Speed', 1)])
+            # Some S1 sources only accept REL_TIME seek once transport enters PLAYING.
+            if want_seek and not seeked:
+                room.transport_call('Seek', [('Unit', 'REL_TIME'), ('Target', hms(prev.position))],
+                                    ignore=(701, 710, 711, 800))
+
     def _ensure_session(self, key):
         player = self._player_for_room_key(key)
         if player is None:
@@ -382,11 +659,17 @@ class CastPlayback:
                 return existing
             old_coord = self.sessions.get(coord_udn)
             old_room = self.by_room.get(key)
+            # If one AirPlay session interrupts another on the same coordinator, keep the
+            # original pre-AirPlay snapshot so stopping later returns to the real prior source.
+            inherited = (old_coord.previous_state if old_coord is not None and old_coord.previous_state is not None
+                         else (old_room.previous_state if old_room is not None else None))
         if old_coord is not None and old_coord is not old_room:
-            self._teardown_session(old_coord, stop_speaker=False, drop_airplay=True)
+            self._teardown_session(old_coord, stop_speaker=False, drop_airplay=True, restore_speaker=False)
         if old_room is not None:
-            self._teardown_session(old_room, stop_speaker=False, drop_airplay=False)
-        # Cancel any active Radio overlay on this coordinator so AirPlay cleanly owns it.
+            self._teardown_session(old_room, stop_speaker=False, drop_airplay=False, restore_speaker=False)
+        # Snapshot any active bridge Radio overlay before cancelling it.
+        if inherited is None:
+            inherited = self._capture_radio_snapshot(coord_udn)
         radio = getattr(self.household, 'radio_playback', None)
         if radio is not None:
             radio.cancel(coord_udn)
@@ -414,6 +697,7 @@ class CastPlayback:
             feed=feed,
             started_at=now,
             position_at=now,
+            previous_state=inherited,
             remote_capable=remote_ok,
         )
         with self.lock:
@@ -434,44 +718,54 @@ class CastPlayback:
             fmt = session.stream_format
             label = f'AirPlay · {session.client_name}' if session.client_name else 'AirPlay'
             art_url = session.lan_art_url
-        player = self.household.by_udn.get(coord_udn)
-        if player is None:
-            return
-        room = player.state.backend
-        if room is None:
-            player.state.transport = 'PLAYING'
+        with self._speaker_lock(coord_udn):
             with self.lock:
-                session.speaker_playing = True
-            self._publish_group(coord_udn)
-            return
-        # Notify playback policies (e.g. Spotify Autoplay) that another source took over.
-        before = getattr(self.household, 'before_playback_action', None)
-        md = cast_didl(label, '', 'AirPlay', art_url, uri=url, fmt=fmt)
-        policy_args = {'InstanceID': '0', 'CurrentURI': url, 'CurrentURIMetaData': md}
-        if callable(before):
-            try:
-                before(room, 'AVTransport', 'SetAVTransportURI', policy_args)
-            except Exception:
-                pass
-        try:
-            self._wake_ha_room(room)
-            if hasattr(room, 'play_radio'):
-                room.play_radio(url, md)
-            elif hasattr(room, 'play_uri'):
-                room.play_uri(url, 'music')
-            else:
-                raise BackendError('Room does not support HTTP stream playback')
-            with self.lock:
-                session.speaker_playing = True
-            after = getattr(self.household, 'after_playback_action', None)
-            if callable(after):
+                if session.closed:
+                    return
+                need_snapshot = session.previous_state is None
+            if need_snapshot:
+                snapshot = self._capture_speaker_snapshot(coord_udn)
+                with self.lock:
+                    if session.previous_state is None:
+                        session.previous_state = snapshot
+            player = self.household.by_udn.get(coord_udn)
+            if player is None:
+                return
+            room = player.state.backend
+            if room is None:
+                player.state.transport = 'PLAYING'
+                with self.lock:
+                    session.speaker_playing = True
+                self._publish_group(coord_udn)
+                return
+            # Notify playback policies (e.g. Spotify Autoplay) that another source took over.
+            before = getattr(self.household, 'before_playback_action', None)
+            md = cast_didl(label, '', 'AirPlay', art_url, uri=url, fmt=fmt)
+            policy_args = {'InstanceID': '0', 'CurrentURI': url, 'CurrentURIMetaData': md}
+            if callable(before):
                 try:
-                    after(room, 'AVTransport', 'SetAVTransportURI', policy_args, result={})
+                    before(room, 'AVTransport', 'SetAVTransportURI', policy_args)
                 except Exception:
                     pass
-        except Exception as error:
-            self.log({'event': 'airplay-speaker-start-failed', 'room': session.room_key,
-                      'error': str(error)})
+            try:
+                self._wake_ha_room(room)
+                if hasattr(room, 'play_radio'):
+                    room.play_radio(url, md)
+                elif hasattr(room, 'play_uri'):
+                    room.play_uri(url, 'music')
+                else:
+                    raise BackendError('Room does not support HTTP stream playback')
+                with self.lock:
+                    session.speaker_playing = True
+                after = getattr(self.household, 'after_playback_action', None)
+                if callable(after):
+                    try:
+                        after(room, 'AVTransport', 'SetAVTransportURI', policy_args, result={})
+                    except Exception:
+                        pass
+            except Exception as error:
+                self.log({'event': 'airplay-speaker-start-failed', 'room': session.room_key,
+                          'error': str(error)})
         self._publish_group(coord_udn)
 
     @staticmethod
@@ -488,13 +782,11 @@ class CastPlayback:
         except Exception:
             pass
 
-    def _stop_speaker(self, session):
-        player = self.household.by_udn.get(session.coordinator_udn)
-        if player is None:
-            return
-        room = player.state.backend
+    @staticmethod
+    def _stop_speaker_unlocked(player, room):
         if room is None:
-            player.state.transport = 'STOPPED'
+            if player is not None:
+                player.state.transport = 'STOPPED'
             return
         try:
             room.stop()
@@ -504,7 +796,14 @@ class CastPlayback:
             except Exception:
                 pass
 
-    def _teardown_session(self, session, *, stop_speaker=False, drop_airplay=False):
+    def _stop_speaker(self, session):
+        with self._speaker_lock(session.coordinator_udn):
+            player = self.household.by_udn.get(session.coordinator_udn)
+            if player is None:
+                return
+            self._stop_speaker_unlocked(player, player.state.backend)
+
+    def _teardown_session(self, session, *, stop_speaker=False, drop_airplay=False, restore_speaker=False):
         with self.lock:
             if session.closed:
                 return
@@ -521,23 +820,27 @@ class CastPlayback:
             session.feed.close()
         if drop_airplay and self.manager is not None:
             threading.Thread(target=self.manager.drop_session, args=(session.room_key,), daemon=True).start()
-        if stop_speaker:
+        if restore_speaker:
+            threading.Thread(target=self._restore_speaker, args=(session,), name='airplay-restore', daemon=True).start()
+        elif stop_speaker:
             threading.Thread(target=self._stop_speaker, args=(session,), daemon=True).start()
         self._publish_group(session.coordinator_udn)
 
-    def end_room(self, key, *, stop_speaker=True, drop_airplay=False):
+    def end_room(self, key, *, stop_speaker=True, drop_airplay=False, restore_speaker=True):
         with self.lock:
             session = self.by_room.get(key)
         if session is not None:
-            self._teardown_session(session, stop_speaker=stop_speaker, drop_airplay=drop_airplay)
+            self._teardown_session(session, stop_speaker=stop_speaker, drop_airplay=drop_airplay,
+                                   restore_speaker=restore_speaker)
 
-    def cancel(self, udn, *, expected=None, stop_speaker=False, drop_airplay=True):
+    def cancel(self, udn, *, expected=None, stop_speaker=False, drop_airplay=True, restore_speaker=False):
         coord = expected.coordinator_udn if expected is not None else self.coordinator(udn)
         with self.lock:
             session = self.sessions.get(coord)
             if session is None or (expected is not None and session is not expected):
                 return
-        self._teardown_session(session, stop_speaker=stop_speaker, drop_airplay=drop_airplay)
+        self._teardown_session(session, stop_speaker=stop_speaker, drop_airplay=drop_airplay,
+                               restore_speaker=restore_speaker)
 
     # --- volume sync -----------------------------------------------------------
     def _apply_airplay_volume(self, session, percent, muted):
@@ -663,7 +966,7 @@ class CastPlayback:
         if action == 'Stop':
             if self.manager is not None:
                 threading.Thread(target=self.manager.remote_command, args=(session.room_key, 'stop'), daemon=True).start()
-            self._teardown_session(session, stop_speaker=True, drop_airplay=True)
+            self._teardown_session(session, stop_speaker=True, drop_airplay=True, restore_speaker=True)
             return {}
         if action == 'Pause':
             now = self.clock()

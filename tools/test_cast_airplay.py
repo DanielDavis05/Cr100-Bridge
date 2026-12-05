@@ -435,6 +435,93 @@ class CastPlaybackSonosIntegrationTests(unittest.TestCase):
         self.assertIsNone(self.cast.session(self.living.config.udn))
         self.assertTrue(_wait_until(lambda: 'sonos:RINCON_000E5800000101400' in self.mgr.dropped))
 
+    def test_stop_casting_restores_playing_sonos_queue_without_reverting_volume(self):
+        # Put two tracks in Living Room's queue and play track 2 at 0:01:15 in SHUFFLE mode
+        self.living_fake.queue.append((
+            'http://example.invalid/track2.mp3',
+            backends.didl('Second Song', 'Artist 2', 'Album 2', '', 240, uri='http://example.invalid/track2.mp3'),
+        ))
+        self.living_fake.uri = 'x-rincon-queue:RINCON_000E5800000101400#0'
+        self.living_fake.track_number = 2
+        self.living_fake.position = '0:01:15'
+        self.living_fake.play_mode = 'SHUFFLE'
+        self.living_fake.transport = 'PLAYING'
+        self.living_fake.volume = 25
+        self.kitchen_fake.volume = 25
+        self.backend.read(self.backend.speaker('RINCON_000E5800000101400'))
+        self.backend.read(self.backend.speaker('RINCON_000E5800000201400'))
+
+        # AirPlay takes over and raises volume to 64 (80% of max_volume=80 -> -6dB)
+        self.cast.on_event('sonos:RINCON_000E5800000101400', 'session_start', {})
+        self.assertTrue(_wait_until(lambda: self.living_fake.uri.endswith('.wav') and self.living_fake.transport == 'PLAYING'))
+        self.cast.on_event('sonos:RINCON_000E5800000101400', 'volume', {'airplay_db': -6.0})
+        self.assertTrue(_wait_until(lambda: self.living_fake.volume == 64))
+
+        # Stopping AirPlay restores queue URI, track 2, position 0:01:15, SHUFFLE, PLAYING — keeps volume 64
+        self.cast.on_event('sonos:RINCON_000E5800000101400', 'session_end', {})
+        self.assertTrue(_wait_until(
+            lambda: self.living_fake.uri == 'x-rincon-queue:RINCON_000E5800000101400#0'
+            and self.living_fake.transport == 'PLAYING'
+            and self.living_fake.track_number == 2
+            and self.living_fake.position == '0:01:15'
+        ))
+        self.assertEqual(self.living_fake.play_mode, 'SHUFFLE')
+        self.assertEqual(self.living_fake.volume, 64)
+
+    def test_stop_casting_restores_paused_sonos_queue_without_resuming(self):
+        self.living_fake.queue.append((
+            'http://example.invalid/track2.mp3',
+            backends.didl('Paused Song', 'Artist P', 'Album P', '', 200, uri='http://example.invalid/track2.mp3'),
+        ))
+        self.living_fake.uri = 'x-rincon-queue:RINCON_000E5800000101400#0'
+        self.living_fake.track_number = 2
+        self.living_fake.position = '0:00:42'
+        self.living_fake.transport = 'PAUSED_PLAYBACK'
+        self.backend.read(self.backend.speaker('RINCON_000E5800000101400'))
+
+        self.cast.on_event('sonos:RINCON_000E5800000101400', 'session_start', {})
+        self.assertTrue(_wait_until(lambda: self.living_fake.uri.endswith('.wav') and self.living_fake.transport == 'PLAYING'))
+
+        self.cast.on_event('sonos:RINCON_000E5800000101400', 'session_end', {})
+        self.assertTrue(_wait_until(
+            lambda: self.living_fake.uri == 'x-rincon-queue:RINCON_000E5800000101400#0'
+            and self.living_fake.track_number == 2
+            and self.living_fake.position == '0:00:42'
+        ))
+        self.assertNotEqual(self.living_fake.transport, 'PLAYING')
+
+    def test_second_airplay_inherits_original_sonos_state_for_restore(self):
+        # Line-In was playing before AirPlay #1 started on Living Room
+        self.living_fake.uri = 'x-rincon-stream:RINCON_000E5800000101400'
+        self.living_fake.transport = 'PLAYING'
+        self.backend.read(self.backend.speaker('RINCON_000E5800000101400'))
+
+        self.cast.on_event('sonos:RINCON_000E5800000101400', 'session_start', {})
+        self.assertTrue(_wait_until(lambda: self.living_fake.uri.endswith('.wav')))
+        first_url = self.living_fake.uri
+
+        # AirPlay #2 interrupts on Kitchen (same group coordinator)
+        self.cast.on_event('sonos:RINCON_000E5800000201400', 'session_start', {})
+        self.assertTrue(_wait_until(lambda: self.living_fake.uri.endswith('.wav') and self.living_fake.uri != first_url))
+
+        # When AirPlay #2 stops, Sonos restores original Line-In PLAYING (not AirPlay #1's dead URL)
+        self.cast.on_event('sonos:RINCON_000E5800000201400', 'session_end', {})
+        self.assertTrue(_wait_until(
+            lambda: self.living_fake.uri == 'x-rincon-stream:RINCON_000E5800000101400'
+            and self.living_fake.transport == 'PLAYING'
+        ))
+
+    def test_stop_casting_clears_uri_when_sonos_was_empty(self):
+        self.living_fake.uri = ''
+        self.living_fake.transport = 'STOPPED'
+        self.backend.read(self.backend.speaker('RINCON_000E5800000101400'))
+
+        self.cast.on_event('sonos:RINCON_000E5800000101400', 'session_start', {})
+        self.assertTrue(_wait_until(lambda: self.living_fake.uri.endswith('.wav') and self.living_fake.transport == 'PLAYING'))
+
+        self.cast.on_event('sonos:RINCON_000E5800000101400', 'session_end', {})
+        self.assertTrue(_wait_until(lambda: self.living_fake.transport == 'STOPPED' and self.living_fake.uri == ''))
+
 
 class CastPlaybackHomeAssistantTests(unittest.TestCase):
     def test_non_sonos_ha_speaker_wakes_and_plays_airplay_wav(self):
@@ -445,8 +532,8 @@ class CastPlaybackHomeAssistantTests(unittest.TestCase):
             'state': 'off',
             'attributes': {
                 'friendly_name': 'Bose Den',
-                # PAUSE|SEEK|VOLUME_SET|VOLUME_MUTE|TURN_ON|PLAY_MEDIA|STOP|PLAY
-                'supported_features': 1 | 2 | 4 | 8 | 128 | 512 | 4096 | 16384,
+                # PAUSE|SEEK|VOLUME_SET|VOLUME_MUTE|TURN_ON|TURN_OFF|PLAY_MEDIA|STOP|PLAY
+                'supported_features': 1 | 2 | 4 | 8 | 128 | 256 | 512 | 4096 | 16384,
                 'volume_level': 0.25,
                 'is_volume_muted': False,
             },
@@ -484,6 +571,56 @@ class CastPlaybackHomeAssistantTests(unittest.TestCase):
         player = house.by_ref[('ha', 'media_player.bose')]
         pos, _ = player.state.action('AVTransport', 'GetPositionInfo', {'InstanceID': '0'})
         self.assertIn('AirPlay on Bose', pos['TrackMetaData'])
+
+        # Stopping AirPlay restores previous 'off' state via turn_off
+        cast.on_event('media_player.bose', 'session_end', {})
+        self.assertTrue(_wait_until(lambda: any(service == 'turn_off' for service, _, _ in ha.calls)))
+
+    def test_ha_speaker_restores_previous_playing_stream_on_session_end(self):
+        zp = zoneplayers.load_peer_module(zoneplayers.DEFAULT_PEER_DIR)
+        zoneplayers.configure_profile(zp)
+        ha = fake_ha.FakeHA([{
+            'entity_id': 'media_player.bose',
+            'state': 'playing',
+            'attributes': {
+                'friendly_name': 'Bose Den',
+                'supported_features': 1 | 2 | 4 | 8 | 128 | 256 | 512 | 4096 | 16384,
+                'media_content_id': 'http://example.invalid/jazz-radio.mp3',
+                'media_content_type': 'music',
+                'volume_level': 0.3,
+                'is_volume_muted': False,
+            },
+        }])
+        ha.platforms['media_player.bose'] = 'soundtouch'
+        self.addCleanup(ha.close)
+        client = ha_client.HomeAssistant(ha.url, fake_ha.TOKEN, log=lambda *a: None)
+        client.start()
+        self.addCleanup(client.close)
+        self.assertTrue(_wait_until(lambda: client.connected and 'media_player.bose' in client.states))
+        backend = ha_backend.HABackend(client, log=lambda *a: None)
+        self.addCleanup(backend.close)
+
+        house = zoneplayers.Household(
+            zp, 'Sonos_HAAIRPLAY2', ['Bose Den'], ['127.0.0.1'],
+            port=0, log=lambda *a: None, backends=[backend],
+            refs=[('ha', 'media_player.bose')], slots=[0], listen_ip='127.0.0.1',
+        )
+        streamer = cast_stream.CastStreamer('127.0.0.1', host='127.0.0.1', port=0, silence_wait=0.05)
+        cast = cast_playback.CastPlayback(house, streamer, _FakeAirPlayManager(), default_format='wav', log=lambda *a: None)
+        house.cast_playback = cast
+        house.start('127.0.0.1', ssdp=False)
+        self.addCleanup(house.close)
+
+        cast.on_event('media_player.bose', 'session_start', {})
+        self.assertTrue(_wait_until(lambda: any(
+            service == 'play_media' and str(data.get('media_content_id', '')).endswith('.wav')
+            for service, _, data in ha.calls
+        )))
+        cast.on_event('media_player.bose', 'session_end', {})
+        self.assertTrue(_wait_until(lambda: any(
+            service == 'play_media' and data.get('media_content_id') == 'http://example.invalid/jazz-radio.mp3'
+            for service, _, data in ha.calls
+        )))
 
 
 class ConfigWebUIAndInstallerTests(unittest.TestCase):

@@ -9,7 +9,7 @@ Enable **AirPlay 2** per speaker on the Web UI **Speakers** page to advertise an
 3. The bridge wraps live PCM in a streaming RIFF/WAV header directly in Python (`tools/cast_stream.py`)—zero transcode overhead and near-instant playback latency on Sonos S1—and sends that LAN URL to the speaker's group coordinator (or an optional FFmpeg MP3 320 kbps fallback for Home Assistant speakers that do not accept live WAV).
 4. On Sonos S1, targeting the room's **group coordinator** preserves Sonos multi-room synchronization across the existing group without clearing `Q:0`.
 5. While AirPlay is active, the bridge overlays real-time metadata, 200x200 baseline JPEG cover art, track duration/progress, and remote transport controls (`Play`, `Pause`, `Stop`, `Next`, `Previous`) onto the CR100 via the virtual ZonePlayer, and forwards CR100 button presses back to the iPhone/Mac over D-Bus (`org.gnome.ShairportSync.RemoteControl`).
-6. Volume syncs in both directions between the AirPlay sender and the speaker (with echo suppression and an optional maximum volume cap). Starting another source on the CR100, Sonos S1 app, or an alarm cleanly ends the AirPlay session and drops the AirPlay client.
+6. Volume syncs in both directions between the AirPlay sender and the speaker (with echo suppression and an optional maximum volume cap). When you stop casting to AirPlay, the speaker automatically restores its previous media source, queue track/position, and playback state (playing, paused, or stopped) while keeping the current volume level. Starting another source on the CR100, Sonos S1 app, or an alarm cleanly ends the AirPlay session and drops the AirPlay client without overriding the new selection.
 
 ## Setup on existing Pis
 
