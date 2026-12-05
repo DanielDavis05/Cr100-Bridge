@@ -7,9 +7,9 @@
 set -Eeuo pipefail
 
 NQPTP_REPO='https://github.com/mikebrady/nqptp.git'
-NQPTP_REF='1.2.4'
+NQPTP_REF='1.2.9'
 SHAIRPORT_REPO='https://github.com/mikebrady/shairport-sync.git'
-SHAIRPORT_REF='4.3.7'
+SHAIRPORT_REF='5.6.3'
 AVAHI_CONF='/etc/avahi/avahi-daemon.conf'
 DBUS_POLICY='/etc/dbus-1/system.d/cr100-bridge-shairport-sync.conf'
 DENIED_IFACES='sonos0,wlan0,mon0'
@@ -50,12 +50,17 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
+EXTRA_PKGS=()
+if apt-cache show systemd-dev >/dev/null 2>&1; then
+  EXTRA_PKGS+=(systemd-dev)
+fi
 apt-get install -y \
   build-essential git autoconf automake libtool pkg-config \
-  avahi-daemon libavahi-client-dev dbus \
+  avahi-daemon libavahi-client-dev dbus libglib2.0-dev \
   libpopt-dev libconfig-dev libasound2-dev libssl-dev libsoxr-dev \
-  libplist-dev libsodium-dev libavutil-dev libavcodec-dev libavformat-dev \
-  uuid-dev libgcrypt20-dev xxd
+  libplist-dev libplist-utils libsodium-dev \
+  libavutil-dev libavcodec-dev libavformat-dev libswresample-dev \
+  uuid-dev libgcrypt20-dev xxd "${EXTRA_PKGS[@]}"
 
 # Keep Avahi off the CR100 SonosNet TAP and dedicated Nexmon radio interfaces.
 AVAHI_CHANGED=$(python3 - "$AVAHI_CONF" "$DENIED_IFACES" <<'PY'
@@ -143,13 +148,20 @@ if [[ ! -f "$DBUS_POLICY" || "$(cat "$DBUS_POLICY")" != "$DBUS_WANT" ]]; then
 fi
 
 NEED_NQPTP=$FORCE
-[[ -x /usr/local/bin/nqptp ]] || NEED_NQPTP=1
+if ((NEED_NQPTP == 0)); then
+  if [[ -x /usr/local/bin/nqptp ]]; then
+    NQ_VER=$(/usr/local/bin/nqptp -V 2>&1 || true)
+    [[ "$NQ_VER" == *"$NQPTP_REF"* ]] || NEED_NQPTP=1
+  else
+    NEED_NQPTP=1
+  fi
+fi
 
 NEED_SHAIRPORT=$FORCE
 if ((NEED_SHAIRPORT == 0)); then
   if [[ -x /usr/local/bin/shairport-sync ]]; then
     VER=$(/usr/local/bin/shairport-sync -V 2>&1 || true)
-    if [[ "$VER" != *AirPlay2* || "$VER" != *stdout* || "$VER" != *metadata* || "$VER" != *dbus* ]]; then
+    if [[ "$VER" != *"$SHAIRPORT_REF"* || "$VER" != *AirPlay2* || "$VER" != *stdout* || "$VER" != *metadata* || "$VER" != *dbus* ]]; then
       NEED_SHAIRPORT=1
     fi
   else
