@@ -51,7 +51,7 @@ from pathlib import Path
 
 import room_icons
 from bridge_config import (ConfigError as ApiError, LIBRARY_KEYS, MAX_ROOM_NAME, MAX_SLOTS,
-                           apply_rooms, reconcile_sonos_rooms, room_key,
+                           apply_airplay_settings, apply_rooms, reconcile_sonos_rooms, room_key,
                            room_key_ref, update_config_file, write_json)
 from controller_state import (controller_records, merge_controller, normalize_mac, normalize_state,
                               remove_controller)
@@ -611,6 +611,8 @@ class Bridge:
                            'components': status.get('components', [])}
                 if isinstance(status.get('smart_devices'), dict):
                     runtime['smart_devices'] = status['smart_devices']
+                if isinstance(status.get('airplay'), dict):
+                    runtime['airplay'] = status['airplay']
                 return runtime
         except (OSError, ValueError, KeyError, TypeError):
             pass
@@ -663,20 +665,54 @@ class Bridge:
             return {'sonos:' + zone['uuid']: zone['name'] for zone in self.sonos_household()['zones']}
         return {entity: friendly(state) for entity, state in self.media_players().items()}
 
+    def airplay_status(self, config=None):
+        config = self.config() if config is None else config
+        settings = dict(config.get('airplay') or {})
+        normalized = {
+            'enabled': settings.get('enabled', True) is not False,
+            'format': 'mp3' if str(settings.get('format') or '').lower() == 'mp3' else 'wav',
+            'volume_sync': settings.get('volume_sync', True) is not False,
+            'max_volume': max(1, min(100, int(settings.get('max_volume', 100)))),
+        }
+        runtime = self.player_runtime().get('airplay')
+        if isinstance(runtime, dict):
+            probe = runtime.get('probe') or {}
+            devices = runtime.get('devices') or []
+            sessions = runtime.get('sessions') or {}
+        else:
+            from cast_airplay import probe_airplay2
+            probe = probe_airplay2(settings.get('binary') or None)
+            devices, sessions = [], {}
+        return {'settings': normalized, 'probe': probe, 'devices': devices, 'sessions': sessions}
+
+    def save_airplay(self, payload):
+        self.update_config(lambda config: apply_airplay_settings(config, payload))
+        self.log({'event': 'airplay-settings-saved'})
+        return self.reload_players()
+
     def speakers(self):
         config = self.config()
         source = self.source(config)
         rows, shown = [], set()
         hidden_icons = config.get('room_icons') or {}   # chosen while shown, kept while hidden
+        hidden_airplay = config.get('room_airplay') or {}
+        airplay_info = self.airplay_status(config)
+        airplay_devices = {d.get('room_key'): d for d in airplay_info.get('devices') or () if isinstance(d, dict)}
+        airplay_sessions = airplay_info.get('sessions') or {}
         menu = config.get('music_menu') or {}
         if source == 'sonos':
             zones = {'sonos:' + z['uuid']: z for z in self.sonos_household()['zones']}
             for room in config.get('rooms', []):
                 key = room_key(room)
                 shown.add(key)
-                rows.append(sonos_row(key, zones.get(key), room, True, room.get('icon')))
+                rows.append(sonos_row(key, zones.get(key), room, True, room.get('icon'),
+                                      airplay=bool(room.get('airplay')),
+                                      airplay_device=airplay_devices.get(key),
+                                      airplay_session=airplay_sessions.get(key)))
             for key in sorted(zones, key=lambda k: zones[k]['name'].lower()):
-                if key not in shown: rows.append(sonos_row(key, zones[key], {}, False, hidden_icons.get(key)))
+                if key not in shown:
+                    rows.append(sonos_row(key, zones[key], {}, False, hidden_icons.get(key),
+                                          airplay=bool(hidden_airplay.get(key))))
             library = 'sonos:' + menu['library']['id'] if (menu.get('library') or {}).get('backend') == 'sonos' else None
         else:
             states, platforms = self.media_players(), self.platforms()
@@ -685,21 +721,26 @@ class Bridge:
                 key = room_key(room)
                 shown.add(key)
                 rows.append(self.speaker_row(key, entity, states.get(entity), platforms, room.get('name'), True,
-                                             room.get('icon')))
+                                             room.get('icon'), airplay=bool(room.get('airplay')),
+                                             airplay_device=airplay_devices.get(key),
+                                             airplay_session=airplay_sessions.get(key)))
             for entity in sorted(states, key=lambda e: friendly(states[e]).lower()):
                 if entity not in shown:
                     rows.append(self.speaker_row(entity, entity, states[entity], platforms, None, False,
-                                                 hidden_icons.get(entity)))
+                                                 hidden_icons.get(entity),
+                                                 airplay=bool(hidden_airplay.get(entity))))
             library = menu.get('library_entity')
         return {'speakers': rows, 'library': library, 'library_entity': library, 'source': source,
                 'speaker_health': self.speaker_health(config),
+                'airplay': airplay_info,
                 'source_label': SOURCES[source], 'source_connected': self.source_connected(source),
                 'ha_connected': self.ha_connected(),
                 'max_shown': MAX_SLOTS, 'icons': [{'name': n, 'label': l} for n, l, _ in room_icons.PICTURES],
                 'icon_guesses': room_icons.GUESSES, 'default_icon': room_icons.DEFAULT}
 
     @staticmethod
-    def speaker_row(key, entity, state, platforms, custom_name, shown, custom_icon=None):
+    def speaker_row(key, entity, state, platforms, custom_name, shown, custom_icon=None,
+                    airplay=False, airplay_device=None, airplay_session=None):
         attributes = (state or {}).get('attributes', {})
         ha_name = attributes.get('friendly_name') or (entity.split('.', 1)[-1].replace('_', ' ').title()
                                                       if entity else None)
@@ -708,7 +749,8 @@ class Bridge:
                    missing=entity is not None and state is None, state=(state or {}).get('state'),
                    playing=' – '.join(x for x in (title, artist) if x) or None, sub=entity or '',
                    platform=platforms.get(entity) if entity else None,
-                   sonos=platforms.get(entity) == 'sonos' if entity else False)
+                   sonos=platforms.get(entity) == 'sonos' if entity else False,
+                   airplay=airplay, airplay_device=airplay_device, airplay_session=airplay_session)
 
     def save_speakers(self, payload):
         wanted = payload.get('rooms')
@@ -717,7 +759,12 @@ class Bridge:
         source = self.source()
         listing, platforms = self.listing(source), self.platforms() if source == 'ha' else {}
         library = payload.get('library', payload.get('library_entity')) or None
-        self.update_config(lambda config: self.apply_rooms(config, wanted, library, source, listing, platforms))
+        airplay_settings = payload.get('airplay_settings')
+        def apply_all(config):
+            self.apply_rooms(config, wanted, library, source, listing, platforms)
+            if airplay_settings is not None:
+                apply_airplay_settings(config, airplay_settings)
+        self.update_config(apply_all)
         self.log({'event': 'speakers-saved', 'rooms': [r.get('key') for r in wanted]})
         return self.reload_players()
 
@@ -1708,27 +1755,32 @@ def parse_uptime(text):
 
 
 def row(key, source_name, custom_name, shown, custom_icon, entity=None, simulated=False, missing=False, state=None,
-        playing=None, sub='', platform=None, sonos=False):
+        playing=None, sub='', platform=None, sonos=False, airplay=False, airplay_device=None, airplay_session=None):
     """One line of the speakers page."""
     name = custom_name or source_name or key.split(':', 1)[-1]
     custom_icon = room_icons.picture(custom_icon) or ''   # older configs may name a same-picture room
     return {'key': key, 'entity': entity, 'name': name, 'custom_name': custom_name or '',
             'icon': custom_icon or room_icons.guess(name), 'custom_icon': custom_icon,
             'source_name': source_name, 'ha_name': source_name, 'shown': shown, 'simulated': simulated,
-            'missing': missing, 'state': state, 'playing': playing, 'sub': sub, 'platform': platform, 'sonos': sonos}
+            'missing': missing, 'state': state, 'playing': playing, 'sub': sub, 'platform': platform, 'sonos': sonos,
+            'airplay': bool(airplay),
+            'airplay_running': bool(airplay_device and airplay_device.get('running')),
+            'airplay_session': airplay_session}
 
 
 SONOS_STATES = {'PLAYING': 'playing', 'PAUSED_PLAYBACK': 'paused', 'TRANSITIONING': 'buffering', 'STOPPED': 'idle'}
 
 
-def sonos_row(key, zone, room, shown, custom_icon=None):
+def sonos_row(key, zone, room, shown, custom_icon=None, airplay=False, airplay_device=None, airplay_session=None):
     if not room_key_ref(room) and shown:   # a simulated room alongside Sonos speakers
-        return row(key, None, room.get('name'), True, custom_icon, simulated=True)
+        return row(key, None, room.get('name'), True, custom_icon, simulated=True,
+                   airplay=airplay, airplay_device=airplay_device, airplay_session=airplay_session)
     sub = urllib.parse.urlsplit(zone['base']).hostname if zone else key[len('sonos:'):]
     if zone and zone['group']: sub += ' · grouped with ' + ', '.join(n for n in zone['group'] if n != zone['name'])
     return row(key, zone['name'] if zone else room.get('last_known_name'), room.get('name'), shown, custom_icon, missing=zone is None,
                state=zone['state'] if zone else None, playing=zone['playing'] if zone else None, sub=sub,
-               platform='sonos', sonos=True)
+               platform='sonos', sonos=True, airplay=airplay, airplay_device=airplay_device,
+               airplay_session=airplay_session)
 
 
 def sonos_playing(base):
@@ -1869,6 +1921,8 @@ def make_handler(bridge, auth, log):
     route('GET', '/api/overview')(lambda h, b, m: bridge.overview())
     route('GET', '/api/speakers')(lambda h, b, m: bridge.speakers())
     route('PUT', '/api/speakers')(lambda h, b, m: bridge.save_speakers(b))
+    route('GET', '/api/airplay')(lambda h, b, m: bridge.airplay_status())
+    route('PUT', '/api/airplay')(lambda h, b, m: bridge.save_airplay(b))
     route('GET', '/api/controllers')(lambda h, b, m: bridge.controllers())
     route('POST', '/api/controllers/pair')(lambda h, b, m: bridge.pair_controller())
     route('PUT', '/api/controllers/channel')(lambda h, b, m: bridge.set_channel(b))

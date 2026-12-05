@@ -120,6 +120,26 @@ def apply_rooms(config, wanted, library, source, listing, platforms, automatic=F
             previous = ((config.get('sonos') or {}).get('room_preferences') or {}).get(key, {})
         # An explicit empty area means no area; truthiness would lose that choice.
         if 'devices_area' in previous: room['devices_area'] = previous['devices_area']
+        # Per-speaker AirPlay 2 toggle and optional overrides.
+        hidden_airplay = config.get('room_airplay') or {}
+        if 'airplay' in item:
+            airplay_on = bool(item.get('airplay'))
+        elif 'airplay' in previous:
+            airplay_on = bool(previous.get('airplay'))
+        else:
+            airplay_on = bool(hidden_airplay.get(key))
+        if airplay_on:
+            room['airplay'] = True
+        airplay_name = (item['airplay_name'] if 'airplay_name' in item else previous.get('airplay_name') or '').strip()
+        if len(airplay_name) > 63:
+            raise ConfigError(400, 'Keep AirPlay names to 63 characters.')
+        if airplay_name:
+            room['airplay_name'] = airplay_name
+        airplay_format = (item['airplay_format'] if 'airplay_format' in item else previous.get('airplay_format') or '').strip().lower()
+        if airplay_format and airplay_format not in ('wav', 'mp3'):
+            raise ConfigError(400, 'AirPlay format must be wav or mp3.')
+        if airplay_format:
+            room['airplay_format'] = airplay_format
         if custom or not ref or (source != 'sonos' and not listing.get(ref)): room['name'] = name
         if source == 'sonos' and ref:
             room['last_known_name'] = listing.get(ref) or existing.get(key, {}).get('last_known_name') or name
@@ -140,14 +160,20 @@ def apply_rooms(config, wanted, library, source, listing, platforms, automatic=F
         assigned[key] = slots[key] = free[0]
     for key, room in new_rooms: room['slot'] = assigned[key]
     config['rooms'] = [room for _, room in new_rooms]
-    # Icons of speakers hidden now are kept, so showing one again restores it.
+    # Icons and AirPlay toggles of speakers hidden now are kept, so showing one again restores them.
     kept = dict(config.get('room_icons') or {})
+    kept_airplay = dict(config.get('room_airplay') or {})
     for room in rooms:
         if room_key_ref(room) and room.get('icon'): kept[room_key(room)] = room['icon']
+        if room_key_ref(room) and room.get('airplay'): kept_airplay[room_key(room)] = True
     for key, room in new_rooms:
-        if room_key_ref(room): kept.pop(key, None)
+        if room_key_ref(room):
+            kept.pop(key, None)
+            kept_airplay.pop(key, None)
     if kept: config['room_icons'] = kept
     else: config.pop('room_icons', None)
+    if kept_airplay: config['room_airplay'] = kept_airplay
+    else: config.pop('room_airplay', None)
     config['player_slots'] = {k: v for k, v in slots.items() if k.startswith(('media_player.', 'sonos:'))}
     if library is not None and (library not in keys or not library.startswith(prefix)
                                 or (source == 'ha' and platforms.get(library, 'sonos') != 'sonos')):
@@ -204,4 +230,30 @@ def reconcile_sonos_rooms(config, available, pending=None):
     library = 'sonos:' + settings['library_id'] if settings.get('library_id') else None
     if library not in {item['key'] for item in wanted}: library = None
     apply_rooms(config, wanted, library, 'sonos', listing, {}, automatic=True)
+
+
+def apply_airplay_settings(config, payload):
+    """Validate and store global AirPlay 2 settings."""
+    if not isinstance(payload, dict):
+        raise ConfigError(400, 'Expected an AirPlay settings object.')
+    settings = dict(config.get('airplay') or {})
+    if 'enabled' in payload:
+        settings['enabled'] = bool(payload['enabled'])
+    if 'format' in payload:
+        fmt = str(payload['format'] or '').strip().lower()
+        if fmt not in ('wav', 'mp3'):
+            raise ConfigError(400, 'AirPlay audio format must be wav or mp3.')
+        settings['format'] = fmt
+    if 'volume_sync' in payload:
+        settings['volume_sync'] = bool(payload['volume_sync'])
+    if 'max_volume' in payload:
+        try:
+            cap = int(payload['max_volume'])
+        except (TypeError, ValueError):
+            raise ConfigError(400, 'Maximum AirPlay volume must be a whole number between 1 and 100.') from None
+        if not 1 <= cap <= 100:
+            raise ConfigError(400, 'Maximum AirPlay volume must be between 1 and 100.')
+        settings['max_volume'] = cap
+    config['airplay'] = settings
+    return settings
 

@@ -29,6 +29,9 @@ class Distribution(unittest.TestCase):
         self.assertIn('tools/ha_hub.py', selected)
         self.assertTrue({'tools/smart_devices.py', 'tools/smart_device_service.py'} <= selected)
         self.assertIn('docs/features/SMART-DEVICES.md', selected)
+        self.assertTrue({'tools/cast_stream.py', 'tools/cast_airplay.py',
+                         'tools/cast_playback.py', 'scripts/install-airplay2.sh',
+                         'docs/features/AIRPLAY.md'} <= selected)
         self.assertTrue({'tools/online_updates.py', 'tools/update_service.py',
                          'tools/update_transport.py', 'tools/legacy_tls_rc4.py',
                          'tools/bridge_updater.py',

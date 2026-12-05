@@ -343,9 +343,19 @@ views.speakers = {
   title: 'Speakers',
   async open(main) {
     let data = await api('GET', '/api/speakers');
-    const rows = data.speakers.map((s) => ({ ...s }));
+    const rows = data.speakers.map((s) => ({ ...s, airplay: Boolean(s.airplay) }));
     let library = data.library || '';
-    const saved = () => JSON.stringify({ rows: rows.filter((r) => r.shown).map((r) => [r.key, r.custom_name, r.custom_icon]).sort(), library });
+    const airplayDefaults = (info) => ({
+      format: (info && info.settings && info.settings.format) || 'wav',
+      volume_sync: !info || !info.settings || info.settings.volume_sync !== false,
+      max_volume: (info && info.settings && info.settings.max_volume) || 100,
+    });
+    let airplaySettings = airplayDefaults(data.airplay);
+    const saved = () => JSON.stringify({
+      rows: rows.filter((r) => r.shown).map((r) => [r.key, r.custom_name, r.custom_icon, Boolean(r.airplay)]).sort(),
+      library,
+      airplaySettings,
+    });
     // Rooms without a chosen icon follow their name, as the bridge does (room_icons.guess).
     const guesses = data.icon_guesses.map(([pattern, icon]) => [new RegExp(pattern), icon]);
     const guessIcon = (name) => (guesses.find(([pattern]) => pattern.test(name.toLowerCase())) || [null, data.default_icon])[1];
@@ -366,6 +376,13 @@ views.speakers = {
         const problem = data.source === 'sonos' ? 'The Sonos speakers are not answering' : 'Home Assistant is not connected';
         main.append(el(`<div class="popup"><h3>${problem}</h3><p>The list may be out of date. Check the Speaker source page.</p></div>`));
       }
+      const anyAirplay = shown.some((r) => r.airplay);
+      const airplayProbe = data.airplay && data.airplay.probe;
+      if (anyAirplay && airplayProbe && !airplayProbe.available) {
+        main.append(el(`<div class="popup" role="status"><h3>AirPlay 2 needs setup on the bridge</h3>
+          <p>${escapeHtml(airplayProbe.reason || 'AirPlay 2 binaries are not installed yet.')}</p>
+          <p>Run <code>sudo /opt/cr100-bridge/current/scripts/install-airplay2.sh</code> on the Raspberry Pi, then restart the bridge.</p></div>`));
+      }
       main.append(el('<h2 class="group-title">Available to controllers</h2>'));
       if (!shown.length) main.append(el(`<p class="empty">${hidden.length ? 'Check Available on a speaker below to make it available.' : 'No speakers found. Check Speaker source.'}</p>`));
       shown.forEach((row) => main.append(line(row)));
@@ -382,6 +399,27 @@ views.speakers = {
       select.value = sonos.some((r) => r.key === library) ? library : '';
       select.addEventListener('change', () => { library = select.value; changed(); });
       main.append(el('<h2 class="group-title">Music menu</h2>'), panel);
+
+      const apPanel = el(`<div class="popup">
+        <label class="field"><span>Stream format</span><select id="airplay-format">
+          <option value="wav">Lossless WAV (lowest latency, recommended for Sonos S1)</option>
+          <option value="mp3">MP3 320 kbps (fallback for speakers that reject live WAV)</option>
+        </select><span class="hint">Creates an AirPlay 2 receiver for each speaker with AirPlay 2 checked above. Grouped Sonos rooms play in sync through their coordinator.</span></label>
+        <label class="check"><input type="checkbox" id="airplay-volume-sync" ${airplaySettings.volume_sync ? 'checked' : ''}><span class="box">${ICONS.tick}</span><span>Sync AirPlay volume with the speaker</span></label>
+        <label class="field flush"><span>Maximum AirPlay volume (%)</span><input type="number" id="airplay-max-volume" min="1" max="100" value="${escapeHtml(String(airplaySettings.max_volume))}">
+          <span class="hint">Limits how loud an iPhone or Mac volume slider can set the speaker (1–100).</span></label>
+      </div>`);
+      const apFmt = $('#airplay-format', apPanel);
+      apFmt.value = airplaySettings.format;
+      apFmt.addEventListener('change', () => { airplaySettings.format = apFmt.value; changed(); });
+      const apVol = $('#airplay-volume-sync', apPanel);
+      apVol.addEventListener('change', () => { airplaySettings.volume_sync = apVol.checked; changed(); });
+      const apMax = $('#airplay-max-volume', apPanel);
+      apMax.addEventListener('input', () => {
+        const val = parseInt(apMax.value, 10);
+        if (val >= 1 && val <= 100) { airplaySettings.max_volume = val; changed(); }
+      });
+      main.append(el('<h2 class="group-title">AirPlay 2</h2>'), apPanel);
       changed();
     };
 
@@ -396,14 +434,21 @@ views.speakers = {
     const line = (row) => {
       const text = describe(row);
       const source = data.source === 'ha' && row.platform && !row.sonos ? '<span class="chip">Home Assistant</span>' : '';
+      const apChip = row.airplay_session
+        ? `<span class="chip">AirPlay · ${escapeHtml(row.airplay_session.client_name || 'Active')}</span>`
+        : (row.shown && row.airplay_running ? '<span class="chip">AirPlay 2</span>' : '');
+      const apToggle = row.shown
+        ? `<label class="check"><input type="checkbox" class="airplay-toggle" aria-label="AirPlay 2 for ${escapeHtml(row.name)}" ${row.airplay ? 'checked' : ''}><span class="box">${ICONS.tick}</span><span>AirPlay 2</span></label>`
+        : '';
       const node = el(`<div class="line">
         <div class="tile${row.shown ? '' : ' off'}">${row.shown
           ? `<button type="button" class="room-icon" title="Change icon" aria-label="Icon for ${escapeHtml(row.name)}: ${escapeHtml(labels[row.icon] || row.icon)}. Change it"><img src="${iconSrc(row.icon)}" alt=""></button>`
           : `<span class="room-icon"><img src="${iconSrc(row.icon)}" alt=""></span>`}<span class="name">${escapeHtml(row.name)}</span></div>
         <div class="row">
-          <div class="what"><div class="main">${escapeHtml(text.main)}${source}</div><div class="sub">${escapeHtml(text.sub)}</div></div>
+          <div class="what"><div class="main">${escapeHtml(text.main)}${source}${apChip}</div><div class="sub">${escapeHtml(text.sub)}</div></div>
           <div class="tools"></div>
-          <label class="check"><input type="checkbox" aria-label="${escapeHtml(row.name)} available to controllers" ${row.shown ? 'checked' : ''}><span class="box">${ICONS.tick}</span><span>Available</span></label>
+          ${apToggle}
+          <label class="check"><input type="checkbox" class="avail-toggle" aria-label="${escapeHtml(row.name)} available to controllers" ${row.shown ? 'checked' : ''}><span class="box">${ICONS.tick}</span><span>Available</span></label>
         </div></div>`);
       const tools = $('.tools', node);
       $('button.room-icon', node)?.addEventListener('click', (event) => pickIcon(row, event.currentTarget));
@@ -412,10 +457,15 @@ views.speakers = {
         rename.addEventListener('click', () => startRename(node, row));
         tools.append(rename);
       }
-      $('input', node).addEventListener('change', (event) => {
+      $('.airplay-toggle', node)?.addEventListener('change', (event) => {
+        row.airplay = event.target.checked;
+        render();
+        focusRow(row, '.airplay-toggle');
+      });
+      $('.avail-toggle', node).addEventListener('change', (event) => {
         row.shown = event.target.checked;
         render();
-        focusRow(row, '.check input');
+        focusRow(row, '.avail-toggle');
       });
       node.dataset.key = row.key;
       return node;
@@ -476,7 +526,10 @@ views.speakers = {
     const save = async () => {
       const shown = rows.filter((r) => r.shown).sort(byName);
       const result = await api('PUT', '/api/speakers', {
-        rooms: shown.map((r) => ({ key: r.key, name: r.custom_name, icon: r.custom_icon })), library: library || null });
+        rooms: shown.map((r) => ({ key: r.key, name: r.custom_name, icon: r.custom_icon, airplay: Boolean(r.airplay) })),
+        library: library || null,
+        airplay_settings: airplaySettings,
+      });
       baseline = saved();
       changed();
       toast('Saved', result.message);
@@ -491,8 +544,9 @@ views.speakers = {
         const fresh = await api('GET', '/api/speakers');
         if (current !== 'speakers' || dirty || main.contains(document.activeElement) || JSON.stringify(fresh) === JSON.stringify(data)) return;
         data = fresh;
-        rows.splice(0, rows.length, ...data.speakers.map((speaker) => ({ ...speaker })));
+        rows.splice(0, rows.length, ...data.speakers.map((speaker) => ({ ...speaker, airplay: Boolean(speaker.airplay) })));
         library = data.library || '';
+        airplaySettings = airplayDefaults(data.airplay);
         baseline = saved();
         render();
       } catch { /* retain the current list while the bridge changes networks */ }

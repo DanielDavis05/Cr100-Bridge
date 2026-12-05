@@ -11,15 +11,16 @@ Usage: sudo ./install.sh [--source DIR] [--no-start]
 
 Supports Raspberry Pi 4 Model B and 3 Model B+, 64-bit Kali, systemd, and an upstream
 connection that does not use wlan0. Onboard wlan0 is reserved for the CR100.
---check       Read-only platform/network preflight; no installation.
---no-start    Install and enable services without starting them now.
---source DIR  Install a local source tree (default: directory containing this file).
+  --check         Read-only platform/network preflight; no installation.
+  --no-start      Install and enable services without starting them now.
+  --skip-airplay  Skip building nqptp and shairport-sync (AirPlay 2) during install.
+  --source DIR    Install a local source tree (default: directory containing this file).
 --repo URL    Fetch a Git repository when using the streamed installer.
 --ref REF     Branch, tag or commit to fetch (default: master).
 EOF
 }
 die() { echo "Error: $*" >&2; exit 1; }
-SOURCE='' REPO='' REF=master CHECK=0 START=1
+SOURCE='' REPO='' REF=master CHECK=0 START=1 AIRPLAY=1
 while (($#)); do
   case "$1" in
     --source|--repo|--ref)
@@ -28,6 +29,7 @@ while (($#)); do
       shift 2 ;;
     --check) CHECK=1; shift ;;
     --no-start) START=0; shift ;;
+    --skip-airplay) AIRPLAY=0; shift ;;
     --help|-h) usage; exit 0 ;;
     *) die "Unknown argument: $1" ;;
   esac
@@ -135,7 +137,7 @@ chmod -R go-w "$RELEASE"
 python3 -m venv "$RELEASE/.venv"
 "$RELEASE/.venv/bin/python" -m pip install --disable-pip-version-check -r "$RELEASE/requirements.txt"
 (cd "$RELEASE/tools" && "$RELEASE/.venv/bin/python" -c \
- 'import ccmp, ha_client, sonos_backend, spotify_service, netstart_pair, scapy.all, zoneplayers; zoneplayers.load_peer_module(zoneplayers.DEFAULT_PEER_DIR)')
+ 'import ccmp, ha_client, sonos_backend, spotify_service, netstart_pair, scapy.all, zoneplayers, cast_playback; zoneplayers.load_peer_module(zoneplayers.DEFAULT_PEER_DIR)')
 
 # Existing configuration, tokens, passwords and pairing state are never overwritten.
 if [[ ! -e /var/lib/cr100-bridge/bridge-config.json ]]; then
@@ -169,6 +171,10 @@ for path in candidates:
     if path.resolve() not in protected: shutil.rmtree(path)
 PY
 install -m 755 "$RELEASE/scripts/cr100-bridge" /usr/local/bin/cr100-bridge
+chmod 755 "$RELEASE/scripts/install-airplay2.sh"
+if ((AIRPLAY)); then
+  "$RELEASE/scripts/install-airplay2.sh"
+fi
 install -m 644 "$RELEASE"/systemd/*.service /etc/systemd/system/
 # Keep NetworkManager off the radio and Sonos interfaces.
 # Reload only its configuration, and only when the drop-in changes: a full `nmcli general reload`

@@ -19,6 +19,13 @@
     "state_file": "alarms.sqlite3",
     "timezone": "UTC"
   },
+  "airplay": {
+    "enabled": true,
+    "format": "wav",
+    "stream_port": 8405,
+    "volume_sync": true,
+    "max_volume": 100
+  },
   "spotify_music_service": {
     "enabled": false,
     "autoplay": false,

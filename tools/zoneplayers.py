@@ -205,8 +205,10 @@ def build_classes(zp):
             return values
 
         def last_change(self, rendering=False):
-            if not self.backend and not (self.household.radio_playback and
-                                         self.household.radio_playback.session(self.config.udn) and not rendering):
+            has_overlay = not rendering and (
+                (self.household.radio_playback and self.household.radio_playback.session(self.config.udn))
+                or (self.household.cast_playback and self.household.cast_playback.session(self.config.udn)))
+            if not self.backend and not has_overlay:
                 return self.household.mask_component_uris(self.config.udn, getattr(self.http_source, 'address', None),
                                                           super().last_change(rendering))
             ns = ('urn:schemas-upnp-org:metadata-1-0/RCS/' if rendering
@@ -715,6 +717,7 @@ def build_classes(zp):
             path = urlsplit(self.path).path
             stores = [backend.art for backend in self.peer.household.backends.values() if backend.art]
             if self.peer.household.radio_playback: stores.append(self.peer.household.radio_playback.art)
+            if self.peer.household.cast_playback: stores.append(self.peer.household.cast_playback.art)
             if not (path.startswith('/art/') and path.endswith('.jpg') and stores): return super().do_GET()
             key = path[len('/art/'):-len('.jpg')]
             image = next((image for image in (store.get(key) for store in stores) if image), None)
@@ -803,6 +806,7 @@ class Household:
         self.backends = {backend.name: backend for backend in backends or ()}
         self.music_service = music_service
         self.radio_service = self.radio_playback = self.radio_store = self.alarms = None
+        self.cast_playback = None
         self.alarm_runtime = None
         self.radio_transcoder = None
         self.radio_revision = None
@@ -889,11 +893,13 @@ class Household:
     # --- About identities (cached independently of playback/discovery versions) ---
 
     def source_values(self, udn, values):
+        player = self.by_udn.get(udn)
+        if player is None: return values  # Informational components have no playback source.
+        base_url = 'http://%s:%d' % (player.config.advertise_ip, player.config.port)
         if self.radio_playback:
-            player = self.by_udn.get(udn)
-            if player is None: return values  # Informational components have no playback source.
-            return self.radio_playback.values(udn, values, 'http://%s:%d' % (
-                player.config.advertise_ip, player.config.port))
+            values = self.radio_playback.values(udn, values, base_url)
+        if self.cast_playback:
+            values = self.cast_playback.values(udn, values, base_url)
         return values
 
     def source_action(self, state, service, action, args):
@@ -910,7 +916,10 @@ class Household:
                 result = handler(service, action, args, state)
                 if result is not None: return result
         if self.radio_playback:
-            return self.radio_playback.transport_action(state, service, action, args)
+            result = self.radio_playback.transport_action(state, service, action, args)
+            if result is not None: return result
+        if self.cast_playback:
+            return self.cast_playback.transport_action(state, service, action, args)
         return None
 
     def source_action_committed(self, coordinator, service, action, args):
@@ -923,6 +932,8 @@ class Household:
                 self.alarm_runtime.before_action(coordinator, service, action, args, coordinator=False)
         if self.radio_playback:
             self.radio_playback.after_transport_action(coordinator, service, action, args)
+        if self.cast_playback:
+            self.cast_playback.after_transport_action(coordinator, service, action, args)
 
     def settings_rooms(self, source_ip=None):
         """Configured speakers only; bonded/About entries never become targets."""
@@ -1481,6 +1492,7 @@ class Household:
         if self.updates: self.updates.start()
         if self.radio_service: self.radio_service.start()
         if self.radio_playback: self.radio_playback.start()
+        if self.cast_playback: self.cast_playback.start()
         if self.alarms: self.alarms.start()
         for player in self.devices(): player.start(ssdp=False, netstart=False)
         self.started = True
@@ -1498,7 +1510,7 @@ class Household:
         self.stop.set()
         if self.smart_devices: self.smart_devices.close()
         if self.updates: self.updates.close()
-        for source in (self.alarms, self.radio_playback, self.radio_service, self.radio_transcoder):
+        for source in (self.alarms, self.cast_playback, self.radio_playback, self.radio_service, self.radio_transcoder):
             if source is not None: source.close()
         for policy in self.playback_policies:
             try:
@@ -1588,14 +1600,17 @@ def publish_player_status(path, house, slots):
                    'parent_keys': sorted(player.component_parents)} for player in house.devices()]
     status = {'pid': os.getpid(), 'rooms': rooms, 'components': components}
     if house.smart_devices is not None: status['smart_devices'] = house.smart_devices.status()
+    if house.cast_playback is not None: status['airplay'] = house.cast_playback.status()
     temporary.write_text(json.dumps(status) + '\n')
     temporary.replace(path)
 
 
 def player_status_revision(house):
     """Changes that require a fresh status snapshot from this player process."""
-    return (house.discovery_generation,
+    base = (house.discovery_generation,
             house.smart_devices.revision if house.smart_devices is not None else None)
+    cast = getattr(house, 'cast_playback', None)
+    return base if cast is None else base + (cast.revision,)
 
 
 def configured_icons(config_path):
@@ -1703,6 +1718,11 @@ def main():
                       config_path=args.config, devices_hub=current_ha_hub(), devices_config=controller_config)
     from radio_runtime import configure_sources
     configure_sources(house, args.config or Path(args.state).parent / 'bridge-config.json', args.listen_ip)
+    from cast_playback import configure_airplay
+    try:
+        configure_airplay(house, args.config or Path(args.state).parent / 'bridge-config.json', args.listen_ip)
+    except (ValueError, OSError) as error:
+        log({'event': 'airplay-unavailable', 'error': str(error)})
     from update_service import configure_updates
     configure_updates(house, args.config or Path(args.state).parent / 'bridge-config.json', args.listen_ip)
     from bridge_runtime import configure as configure_bridge_playback

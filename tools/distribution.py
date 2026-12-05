@@ -19,6 +19,7 @@ radio_store.py radiotime.py radio_catalog.py native_radio.py radio_playback.py r
 online_updates.py update_transport.py legacy_tls_rc4.py update_service.py bridge_updater.py ui_events.py workspace.py radio_platform.py
 stock_bootstrap.py stock_room_mode.py controller_remote.py
 bridge_queue.py media_sources.py spotify_media.py relay_stream.py bridge_player.py bridge_runtime.py zeroconf_browse.py
+cast_stream.py cast_airplay.py cast_playback.py
 distribution.py'''.split()
 FIRMWARE_ASSETS = '''README.md .gitignore ownership.c ownership.h tsf_query.c tsf_query.h
 shm_query.c shm_query.h beacon_stamp.c beacon_stamp.h build.py manifest.json

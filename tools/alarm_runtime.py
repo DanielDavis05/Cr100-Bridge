@@ -210,6 +210,8 @@ class HouseholdAlarmExecutor:
             room = player.state.backend
             before = self.source(room)
             reference = AlarmMediaRef.parse(context['media_ref'])
+            if getattr(self.house, 'cast_playback', None) is not None:
+                self.house.cast_playback.cancel(player.config.udn, stop_speaker=False, drop_airplay=True)
             if reference.provider == 'radio':
                 generation = self.house.radio_playback.play(player.config.udn, reference.content_id)
                 session = self.house.radio_playback.session(player.config.udn)
@@ -276,6 +278,8 @@ class HouseholdAlarmExecutor:
         except BackendError as error:
             raise AlarmError('Could not stop alarm playback: ' + str(error)) from error
         self.house.radio_playback.cancel(player.config.udn)
+        if getattr(self.house, 'cast_playback', None) is not None:
+            self.house.cast_playback.cancel(player.config.udn, stop_speaker=False, drop_airplay=True)
         return True
 
     def capture(self, context):
@@ -316,6 +320,8 @@ class HouseholdAlarmExecutor:
             self._volume(player, context)
             before = self.source(room)
             self.house.radio_playback.cancel(player.config.udn)
+            if getattr(self.house, 'cast_playback', None) is not None:
+                self.house.cast_playback.cancel(player.config.udn, stop_speaker=False, drop_airplay=True)
             binding = getattr(room, 'binding', None)
             native = getattr(binding, 'is_sonos', False) or getattr(room.backend, 'name', '') == 'sonos'
             source = 'x-rincon-buzzer:0' if native else self.chime_url(room)
