@@ -125,6 +125,10 @@ class CastStreamTests(unittest.TestCase):
         self.assertTrue(body.startswith(cast_stream.wav_header()))
         self.assertEqual(body[44:44 + len(sample_pcm)], sample_pcm)
 
+        # Silence keepalive emits small 20 ms frames rather than 250 ms bursts
+        self.assertEqual(cast_stream.SILENCE_STEP, 0.02)
+        self.assertEqual(len(streamer._silence_chunk), int(round(44100 * 0.02)) * 4)
+
         # Cover art JPEG serving
         art_url = streamer.put_art('abc123', b'\xff\xd8\xff\xd9')
         self.assertTrue(art_url.endswith('/cast/art/abc123.jpg'))
@@ -169,36 +173,47 @@ class AirPlayParserAndManagerTests(unittest.TestCase):
         parser = cast_airplay.ShairportMetadataParser(lambda k, p: events.append((k, p)))
         png = _make_png()
         stream = b''.join([
+            _shairport_item('ssnc', 'conn', b'192.168.1.55'),
+            _shairport_item('ssnc', 'abeg'),
             _shairport_item('ssnc', 'pbeg'),
             _shairport_item('ssnc', 'snam', b"Daniel's iPhone"),
             _shairport_item('ssnc', 'mdst'),
             _shairport_item('core', 'minm', b'Blue in Green'),
             _shairport_item('core', 'asar', b'Miles Davis'),
             _shairport_item('core', 'asal', b'Kind of Blue'),
+            _shairport_item('core', 'astm', struct.pack('>I', 337000)),
             _shairport_item('ssnc', 'mden'),
             _shairport_item('ssnc', 'PICT', png),
             # 32-bit RTP wraparound: start near 2^32, 10s elapsed, 200s total
             _shairport_item('ssnc', 'prgr', f'{(1 << 32) - 44100}/{44100 * 9}/{44100 * 199}'.encode()),
             _shairport_item('ssnc', 'pvol', b'-15.00,-15.00,-30.00,0.00'),
             _shairport_item('ssnc', 'pfls'),
+            _shairport_item('ssnc', 'paus'),
             _shairport_item('ssnc', 'prsm'),
             _shairport_item('ssnc', 'pend'),
+            _shairport_item('ssnc', 'aend'),
+            _shairport_item('ssnc', 'disc', b'192.168.1.55'),
         ])
         # Feed in tiny 19-byte chunks to exercise incremental framing
         for i in range(0, len(stream), 19):
             parser.feed(stream[i:i + 19])
 
         kinds = [k for k, _ in events]
-        self.assertEqual(kinds, ['session_start', 'client', 'metadata', 'artwork',
-                                 'progress', 'volume', 'flush', 'resume', 'session_end'])
+        self.assertEqual(kinds, ['client_connect', 'active_start', 'play_start', 'client', 'metadata', 'artwork',
+                                 'progress', 'volume', 'flush', 'pause', 'resume', 'play_end', 'active_end',
+                                 'session_end'])
         by_kind = {k: p for k, p in events}
+        self.assertEqual(by_kind['client_connect']['ip'], '192.168.1.55')
         self.assertEqual(by_kind['client']['name'], "Daniel's iPhone")
-        self.assertEqual(by_kind['metadata'], {'title': 'Blue in Green', 'artist': 'Miles Davis', 'album': 'Kind of Blue'})
+        self.assertEqual(by_kind['metadata'], {
+            'title': 'Blue in Green', 'artist': 'Miles Davis', 'album': 'Kind of Blue', 'duration': 337.0,
+        })
         self.assertEqual(by_kind['artwork']['data'], png)
         self.assertAlmostEqual(by_kind['progress']['position'], 10.0, places=2)
         self.assertAlmostEqual(by_kind['progress']['duration'], 200.0, places=2)
         self.assertEqual(by_kind['volume']['percent'], 50)
         self.assertFalse(by_kind['volume']['muted'])
+        self.assertEqual(by_kind['session_end']['ip'], '192.168.1.55')
 
     def test_probe_detects_airplay2_vs_airplay1(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -244,7 +259,9 @@ class AirPlayParserAndManagerTests(unittest.TestCase):
             self.assertIn('airplay_device_id_offset = 4;', cfg)
             self.assertIn('output_backend = "stdout";', cfg)
             self.assertIn('ignore_volume_control = "yes";', cfg)
-            self.assertIn('audio_backend_buffer_desired_length_in_seconds = 0.15;', cfg)
+            self.assertIn('audio_backend_buffer_desired_length_in_seconds = 0.05;', cfg)
+            self.assertIn('audio_backend_latency_offset_in_seconds = -0.20;', cfg)
+            self.assertIn('session_timeout = 120;', cfg)
             self.assertIn('stdout = {', cfg)
             self.assertIn('output_rate = 44100;', cfg)
             self.assertIn('output_format = "S16_LE";', cfg)
@@ -361,21 +378,29 @@ class CastPlaybackSonosIntegrationTests(unittest.TestCase):
         self.cast.on_pcm('sonos:RINCON_000E5800000201400', b'\x01\x00\x02\x00' * 100)
 
         coord_speaker = self.living_fake
-        self.assertTrue(_wait_until(lambda: coord_speaker.uri.endswith('.wav') and coord_speaker.transport == 'PLAYING'))
+        self.assertTrue(_wait_until(
+            lambda: '.wav' in coord_speaker.uri and coord_speaker.transport == 'PLAYING'
+            and 'So What' in coord_speaker.uri_metadata
+            and 'Miles Davis' in coord_speaker.uri_metadata
+            and 'Kind of Blue' in coord_speaker.uri_metadata
+            and '/cast/art/' in coord_speaker.uri_metadata
+        ))
         # Sonos queue Q:0 must remain untouched!
         self.assertEqual(len(coord_speaker.queue), 1)
         self.assertIn('Queued Song', coord_speaker.queue[0][1])
 
-        # CR100 reads metadata, duration, actions, and artwork from virtual ZonePlayer
+        # CR100 reads track-style AVTransportURI, metadata, duration, Seek, and artwork
         time.sleep(cast_playback.TRANSITION_PULSE + 0.1)
+        mi, _ = self.living.state.action('AVTransport', 'GetMediaInfo', {'InstanceID': '0'})
+        self.assertEqual(mi['CurrentURI'], f'x-rincon-queue:{self.living.config.udn}#0')
+        self.assertEqual(mi['CurrentURIMetaData'], '')
         pos, _ = self.living.state.action('AVTransport', 'GetPositionInfo', {'InstanceID': '0'})
         self.assertIn('So What', pos['TrackMetaData'])
         self.assertIn('Miles Davis', pos['TrackMetaData'])
         self.assertEqual(pos['TrackDuration'], '0:09:22')
         self.assertIn('/art/', pos['TrackMetaData'])
         act, _ = self.living.state.action('AVTransport', 'GetCurrentTransportActions', {'InstanceID': '0'})
-        self.assertEqual(act['Actions'], 'Play,Stop,Pause,Next,Previous')
-        self.assertNotIn('Seek', act['Actions'])
+        self.assertEqual(act['Actions'], 'Play,Stop,Pause,Seek,Next,Previous')
 
         # Artwork is actually served as a baseline JPEG on the virtual ZonePlayer's HTTP port!
         art_match = re.search(r'(/art/[0-9a-f]+\.jpg)', pos['TrackMetaData'])
@@ -528,6 +553,131 @@ class CastPlaybackSonosIntegrationTests(unittest.TestCase):
         self.cast.on_event('sonos:RINCON_000E5800000101400', 'session_end', {})
         self.assertTrue(_wait_until(lambda: self.living_fake.transport == 'STOPPED' and self.living_fake.uri == ''))
 
+    def test_sonos_app_metadata_updates_on_track_change_without_false_takeover(self):
+        self.cast.metadata_sync_debounce = 0.05
+        room_key = 'sonos:RINCON_000E5800000101400'
+        self.cast.on_event(room_key, 'client_connect', {'ip': '192.168.1.40'})
+        self.cast.on_event(room_key, 'play_start', {})
+        self.cast.on_event(room_key, 'metadata', {
+            'title': 'Track One', 'artist': 'Artist One', 'album': 'Album One', 'duration': 185.0,
+        })
+        self.cast.on_event(room_key, 'artwork', {'data': _make_png((20, 40, 200))})
+        self.assertTrue(_wait_until(
+            lambda: 'Track One' in self.living_fake.uri_metadata
+            and 'Artist One' in self.living_fake.uri_metadata
+            and '/cast/art/' in self.living_fake.uri_metadata
+        ))
+        first_art = re.search(r'(/cast/art/[0-9a-f]+\.jpg)', self.living_fake.uri_metadata).group(1)
+
+        # Mid-session track change updates Sonos DIDL-Lite (title, artist, album, new art) via ?m=1
+        self.cast.on_event(room_key, 'metadata', {
+            'title': 'Track Two', 'artist': 'Artist Two', 'album': 'Album Two', 'duration': 242.0,
+        })
+        self.cast.on_event(room_key, 'artwork', {'data': _make_png((200, 180, 20))})
+        self.assertTrue(_wait_until(
+            lambda: 'Track Two' in self.living_fake.uri_metadata
+            and 'Artist Two' in self.living_fake.uri_metadata
+            and 'Album Two' in self.living_fake.uri_metadata
+            and first_art not in self.living_fake.uri_metadata
+        ))
+        self.assertIn('?m=', self.living_fake.uri)
+
+        # Syncing metadata with ?m=N must NOT trigger external takeover detection
+        sess = self.cast.session(self.living.config.udn)
+        self.assertIsNotNone(sess)
+        sess.started_at -= cast_playback.TAKEOVER_GRACE + 2.0
+        self.backend.read(self.backend.speaker('RINCON_000E5800000101400'))
+        self.cast._check_session(sess)
+        self.assertIsNotNone(self.cast.session(self.living.config.udn))
+        self.assertNotIn(room_key, self.mgr.dropped)
+
+        # Duration from astm is preserved even if prgr arrives without an end timestamp
+        self.cast.on_event(room_key, 'progress', {'position': 30.0, 'duration': None})
+        pos, _ = self.living.state.action('AVTransport', 'GetPositionInfo', {'InstanceID': '0'})
+        self.assertEqual(pos['TrackDuration'], '0:04:02')
+        self.assertEqual(pos['RelTime'], '0:00:30')
+
+    def test_airplay2_pause_keeps_session_on_cr100_and_resumes_until_disconnect(self):
+        # Prior Sonos queue state that should ONLY be restored on actual disconnect (disc)
+        self.living_fake.uri = 'x-rincon-queue:RINCON_000E5800000101400#0'
+        self.living_fake.track_number = 1
+        self.living_fake.position = '0:00:35'
+        self.living_fake.transport = 'PLAYING'
+        self.backend.read(self.backend.speaker('RINCON_000E5800000101400'))
+
+        room_key = 'sonos:RINCON_000E5800000101400'
+        self.cast.on_event(room_key, 'client_connect', {'ip': '192.168.1.50'})
+        self.cast.on_event(room_key, 'play_start', {})
+        self.cast.on_event(room_key, 'metadata', {'title': 'Freddie Freeloader', 'artist': 'Miles Davis', 'duration': 586.0})
+        self.assertTrue(_wait_until(lambda: 'Freddie Freeloader' in self.living_fake.uri_metadata))
+
+        # AirPlay 2 client pauses -> shairport-sync emits pfls + pend + later aend (NO disc!)
+        self.cast.on_event(room_key, 'flush', {})
+        self.cast.on_event(room_key, 'play_end', {})
+        self.cast.on_event(room_key, 'active_end', {})
+        time.sleep(0.1)
+
+        # Session MUST stay alive on CR100 in PAUSED_PLAYBACK, and Sonos must NOT have restored yet
+        sess = self.cast.session(self.living.config.udn)
+        self.assertIsNotNone(sess)
+        self.assertEqual(sess.state, 'PAUSED_PLAYBACK')
+        ti, _ = self.living.state.action('AVTransport', 'GetTransportInfo', {'InstanceID': '0'})
+        self.assertEqual(ti['CurrentTransportState'], 'PAUSED_PLAYBACK')
+        pos, _ = self.living.state.action('AVTransport', 'GetPositionInfo', {'InstanceID': '0'})
+        self.assertIn('Freddie Freeloader', pos['TrackMetaData'])
+        self.assertIn('/cast/', self.living_fake.uri)
+
+        # Parking after prolonged pause stops the silent HTTP stream without destroying the session
+        sess.paused_at -= cast_playback.PAUSE_PARK_SECONDS + 1.0
+        self.cast._check_session(sess)
+        self.assertIsNotNone(self.cast.session(self.living.config.udn))
+        self.assertFalse(sess.speaker_playing)
+        self.assertEqual(self.living_fake.transport, 'STOPPED')
+
+        # Resuming from CR100 Play sends D-Bus Play and restarts Sonos stream
+        self.living.state.action('AVTransport', 'Play', {'InstanceID': '0', 'Speed': '1'})
+        self.assertTrue(_wait_until(lambda: (room_key, 'play') in self.mgr.commands))
+        self.assertTrue(_wait_until(lambda: sess.speaker_playing and self.living_fake.transport == 'PLAYING'))
+
+        # Pausing again and resuming from AirPlay client (new pbeg) also resumes cleanly
+        self.cast.on_event(room_key, 'play_end', {})
+        self.assertEqual(sess.state, 'PAUSED_PLAYBACK')
+        self.cast.on_event(room_key, 'play_start', {})
+        self.assertEqual(sess.state, 'PLAYING')
+
+        # Stale disc from a different client IP must NOT terminate the active client
+        self.cast.on_event(room_key, 'session_end', {'ip': '192.168.1.99'})
+        self.assertIsNotNone(self.cast.session(self.living.config.udn))
+
+        # Real AirPlay 2 disconnect (disc matching active IP) tears down and restores prior Sonos queue
+        self.cast.on_event(room_key, 'session_end', {'ip': '192.168.1.50'})
+        self.assertIsNone(self.cast.session(self.living.config.udn))
+        self.assertTrue(_wait_until(
+            lambda: self.living_fake.uri == 'x-rincon-queue:RINCON_000E5800000101400#0'
+            and self.living_fake.transport == 'PLAYING'
+            and self.living_fake.position == '0:00:35'
+        ))
+
+    def test_airplay1_without_conn_ends_and_restores_on_pend_plus_aend(self):
+        self.living_fake.uri = 'x-rincon-queue:RINCON_000E5800000101400#0'
+        self.living_fake.track_number = 1
+        self.living_fake.position = '0:00:10'
+        self.living_fake.transport = 'PAUSED_PLAYBACK'
+        self.backend.read(self.backend.speaker('RINCON_000E5800000101400'))
+
+        room_key = 'sonos:RINCON_000E5800000101400'
+        self.cast.on_event(room_key, 'play_start', {})
+        self.assertTrue(_wait_until(lambda: '/cast/' in self.living_fake.uri and self.living_fake.transport == 'PLAYING'))
+        # pend alone pauses; subsequent aend (no conn ever received) restores prior state
+        self.cast.on_event(room_key, 'play_end', {})
+        self.assertIsNotNone(self.cast.session(self.living.config.udn))
+        self.cast.on_event(room_key, 'active_end', {})
+        self.assertIsNone(self.cast.session(self.living.config.udn))
+        self.assertTrue(_wait_until(
+            lambda: self.living_fake.uri == 'x-rincon-queue:RINCON_000E5800000101400#0'
+            and self.living_fake.position == '0:00:10'
+        ))
+
 
 class CastPlaybackHomeAssistantTests(unittest.TestCase):
     def test_non_sonos_ha_speaker_wakes_and_plays_airplay_wav(self):
@@ -627,6 +777,78 @@ class CastPlaybackHomeAssistantTests(unittest.TestCase):
             service == 'play_media' and data.get('media_content_id') == 'http://example.invalid/jazz-radio.mp3'
             for service, _, data in ha.calls
         )))
+
+    def test_ha_sonos_room_sends_native_didl_metadata_and_restores_queue(self):
+        from room_capabilities import RoomBinding
+        zp = zoneplayers.load_peer_module(zoneplayers.DEFAULT_PEER_DIR)
+        zoneplayers.configure_profile(zp)
+        fake = fake_sonos.FakeHousehold()
+        speaker = fake.add('RINCON_000E5800000901400', 'Office')
+        self.addCleanup(fake.close)
+        speaker.queue.append((
+            'http://example.invalid/office.mp3',
+            backends.didl('Office Track', 'Office Artist', 'Office Album', '', 200, uri='http://example.invalid/office.mp3'),
+        ))
+        speaker.uri = 'x-rincon-queue:RINCON_000E5800000901400#0'
+        speaker.track_number = 1
+        speaker.position = '0:00:25'
+        speaker.transport = 'PLAYING'
+
+        ha = fake_ha.FakeHA([{
+            'entity_id': 'media_player.office',
+            'state': 'playing',
+            'attributes': {
+                'friendly_name': 'Office',
+                'supported_features': 1 | 2 | 4 | 8 | 512 | 4096 | 16384,
+                'volume_level': 0.35,
+                'is_volume_muted': False,
+            },
+        }])
+        ha.platforms['media_player.office'] = 'sonos'
+        self.addCleanup(ha.close)
+        client = ha_client.HomeAssistant(ha.url, fake_ha.TOKEN, log=lambda *a: None)
+        client.start()
+        self.addCleanup(client.close)
+        self.assertTrue(_wait_until(lambda: client.connected and 'media_player.office' in client.states))
+        backend = ha_backend.HABackend(client, log=lambda *a: None)
+        self.addCleanup(backend.close)
+        backend.binding = lambda eid: RoomBinding(
+            platform='sonos', native_id='RINCON_000E5800000901400', native_url=speaker.base)
+
+        house = zoneplayers.Household(
+            zp, 'Sonos_HASONOSAIRPLAY', ['Office'], ['127.0.0.1'],
+            port=0, log=lambda *a: None, backends=[backend],
+            refs=[('ha', 'media_player.office')], slots=[0], listen_ip='127.0.0.1',
+        )
+        streamer = cast_stream.CastStreamer('127.0.0.1', host='127.0.0.1', port=0, silence_wait=0.05)
+        cast = cast_playback.CastPlayback(house, streamer, _FakeAirPlayManager(), default_format='wav', log=lambda *a: None)
+        cast.metadata_sync_debounce = 0.05
+        house.cast_playback = cast
+        house.start('127.0.0.1', ssdp=False)
+        self.addCleanup(house.close)
+
+        cast.on_event('media_player.office', 'client_connect', {'ip': '192.168.1.77'})
+        cast.on_event('media_player.office', 'play_start', {})
+        cast.on_event('media_player.office', 'metadata', {
+            'title': 'All Blues', 'artist': 'Miles Davis', 'album': 'Kind of Blue', 'duration': 693.0,
+        })
+        cast.on_event('media_player.office', 'artwork', {'data': _make_png((10, 120, 220))})
+
+        # Direct UPnP SetAVTransportURI sent to the Sonos speaker with full DIDL-Lite metadata + art
+        self.assertTrue(_wait_until(
+            lambda: '/cast/' in speaker.uri and speaker.transport == 'PLAYING'
+            and 'All Blues' in speaker.uri_metadata
+            and 'Miles Davis' in speaker.uri_metadata
+            and '/cast/art/' in speaker.uri_metadata
+        ))
+
+        # Disconnect restores prior Sonos queue URI, track, position, and PLAYING state
+        cast.on_event('media_player.office', 'session_end', {'ip': '192.168.1.77'})
+        self.assertTrue(_wait_until(
+            lambda: speaker.uri == 'x-rincon-queue:RINCON_000E5800000901400#0'
+            and speaker.transport == 'PLAYING'
+            and speaker.position == '0:00:25'
+        ))
 
 
 class ConfigWebUIAndInstallerTests(unittest.TestCase):
