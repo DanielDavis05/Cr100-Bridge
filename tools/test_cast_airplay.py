@@ -125,10 +125,6 @@ class CastStreamTests(unittest.TestCase):
         self.assertTrue(body.startswith(cast_stream.wav_header()))
         self.assertEqual(body[44:44 + len(sample_pcm)], sample_pcm)
 
-        # Silence keepalive emits small 20 ms frames rather than 250 ms bursts
-        self.assertEqual(cast_stream.SILENCE_STEP, 0.02)
-        self.assertEqual(len(streamer._silence_chunk), int(round(44100 * 0.02)) * 4)
-
         # Cover art JPEG serving
         art_url = streamer.put_art('abc123', b'\xff\xd8\xff\xd9')
         self.assertTrue(art_url.endswith('/cast/art/abc123.jpg'))
@@ -181,7 +177,6 @@ class AirPlayParserAndManagerTests(unittest.TestCase):
             _shairport_item('core', 'minm', b'Blue in Green'),
             _shairport_item('core', 'asar', b'Miles Davis'),
             _shairport_item('core', 'asal', b'Kind of Blue'),
-            _shairport_item('core', 'astm', struct.pack('>I', 337000)),
             _shairport_item('ssnc', 'mden'),
             _shairport_item('ssnc', 'PICT', png),
             # 32-bit RTP wraparound: start near 2^32, 10s elapsed, 200s total
@@ -206,7 +201,7 @@ class AirPlayParserAndManagerTests(unittest.TestCase):
         self.assertEqual(by_kind['client_connect']['ip'], '192.168.1.55')
         self.assertEqual(by_kind['client']['name'], "Daniel's iPhone")
         self.assertEqual(by_kind['metadata'], {
-            'title': 'Blue in Green', 'artist': 'Miles Davis', 'album': 'Kind of Blue', 'duration': 337.0,
+            'title': 'Blue in Green', 'artist': 'Miles Davis', 'album': 'Kind of Blue',
         })
         self.assertEqual(by_kind['artwork']['data'], png)
         self.assertAlmostEqual(by_kind['progress']['position'], 10.0, places=2)
@@ -259,8 +254,7 @@ class AirPlayParserAndManagerTests(unittest.TestCase):
             self.assertIn('airplay_device_id_offset = 4;', cfg)
             self.assertIn('output_backend = "stdout";', cfg)
             self.assertIn('ignore_volume_control = "yes";', cfg)
-            self.assertIn('audio_backend_buffer_desired_length_in_seconds = 0.05;', cfg)
-            self.assertIn('audio_backend_latency_offset_in_seconds = -0.20;', cfg)
+            self.assertIn('audio_backend_buffer_desired_length_in_seconds = 0.15;', cfg)
             self.assertIn('session_timeout = 120;', cfg)
             self.assertIn('stdout = {', cfg)
             self.assertIn('output_rate = 44100;', cfg)
@@ -389,18 +383,18 @@ class CastPlaybackSonosIntegrationTests(unittest.TestCase):
         self.assertEqual(len(coord_speaker.queue), 1)
         self.assertIn('Queued Song', coord_speaker.queue[0][1])
 
-        # CR100 reads track-style AVTransportURI, metadata, duration, Seek, and artwork
-        time.sleep(cast_playback.TRANSITION_PULSE + 0.1)
+        # CR100 reads metadata, artwork, and transport actions (progress/seek omitted)
         mi, _ = self.living.state.action('AVTransport', 'GetMediaInfo', {'InstanceID': '0'})
-        self.assertEqual(mi['CurrentURI'], f'x-rincon-queue:{self.living.config.udn}#0')
-        self.assertEqual(mi['CurrentURIMetaData'], '')
+        self.assertTrue(mi['CurrentURI'].startswith(cast_playback.CAST_URI_PREFIX))
         pos, _ = self.living.state.action('AVTransport', 'GetPositionInfo', {'InstanceID': '0'})
         self.assertIn('So What', pos['TrackMetaData'])
         self.assertIn('Miles Davis', pos['TrackMetaData'])
-        self.assertEqual(pos['TrackDuration'], '0:09:22')
+        self.assertEqual(pos['TrackDuration'], 'NOT_IMPLEMENTED')
+        self.assertEqual(pos['RelTime'], 'NOT_IMPLEMENTED')
         self.assertIn('/art/', pos['TrackMetaData'])
         act, _ = self.living.state.action('AVTransport', 'GetCurrentTransportActions', {'InstanceID': '0'})
-        self.assertEqual(act['Actions'], 'Play,Stop,Pause,Seek,Next,Previous')
+        self.assertEqual(act['Actions'], 'Play,Stop,Pause,Next,Previous')
+        self.assertNotIn('Seek', act['Actions'])
 
         # Artwork is actually served as a baseline JPEG on the virtual ZonePlayer's HTTP port!
         art_match = re.search(r'(/art/[0-9a-f]+\.jpg)', pos['TrackMetaData'])
@@ -591,11 +585,11 @@ class CastPlaybackSonosIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(self.cast.session(self.living.config.udn))
         self.assertNotIn(room_key, self.mgr.dropped)
 
-        # Duration from astm is preserved even if prgr arrives without an end timestamp
-        self.cast.on_event(room_key, 'progress', {'position': 30.0, 'duration': None})
+        # Progress events do not populate a drifting CR100 progress bar
+        self.cast.on_event(room_key, 'progress', {'position': 30.0, 'duration': 242.0})
         pos, _ = self.living.state.action('AVTransport', 'GetPositionInfo', {'InstanceID': '0'})
-        self.assertEqual(pos['TrackDuration'], '0:04:02')
-        self.assertEqual(pos['RelTime'], '0:00:30')
+        self.assertEqual(pos['TrackDuration'], 'NOT_IMPLEMENTED')
+        self.assertEqual(pos['RelTime'], 'NOT_IMPLEMENTED')
 
     def test_airplay2_pause_keeps_session_on_cr100_and_resumes_until_disconnect(self):
         # Prior Sonos queue state that should ONLY be restored on actual disconnect (disc)

@@ -14,7 +14,6 @@ from pathlib import Path
 import re
 import shutil
 import stat
-import struct
 import subprocess
 import threading
 import time
@@ -299,39 +298,12 @@ class ShairportMetadataParser:
             elif code == 'acre' and text:
                 self.on_event('remote_info', {'active_remote': text})
         elif kind == 'core':
-            if code == 'astm' and payload:
-                duration = self._parse_duration_ms(payload)
-                if duration is not None:
-                    if self._in_bundle:
-                        self._bundle['duration'] = duration
-                    else:
-                        self.on_event('metadata', {'duration': duration})
-            else:
-                field = {'minm': 'title', 'asar': 'artist', 'asal': 'album'}.get(code)
-                if field:
-                    if self._in_bundle:
-                        self._bundle[field] = text
-                    else:
-                        self.on_event('metadata', {field: text})
-
-    @staticmethod
-    def _parse_duration_ms(payload):
-        if not payload:
-            return None
-        ms = None
-        if len(payload) == 4:
-            ms = struct.unpack('>I', payload)[0]
-        elif len(payload) == 8:
-            ms = struct.unpack('>Q', payload)[0]
-        else:
-            try:
-                ms = int(payload.decode('utf-8', errors='ignore').strip())
-            except ValueError:
-                return None
-        seconds = ms / 1000.0
-        if seconds <= 0 or seconds >= 24 * 3600:
-            return None
-        return seconds
+            field = {'minm': 'title', 'asar': 'artist', 'asal': 'album'}.get(code)
+            if field:
+                if self._in_bundle:
+                    self._bundle[field] = text
+                else:
+                    self.on_event('metadata', {field: text})
 
     @staticmethod
     def _parse_progress(text):
@@ -414,9 +386,8 @@ class AirPlayInstance:
             '  ignore_volume_control = "yes";',
             '  interpolation = "auto";',
             '  drift_tolerance_in_seconds = 0.002;',
-            '  audio_backend_buffer_desired_length_in_seconds = 0.05;',
-            '  audio_backend_buffer_interpolation_threshold_in_seconds = 0.02;',
-            '  audio_backend_latency_offset_in_seconds = -0.20;',
+            '  audio_backend_buffer_desired_length_in_seconds = 0.15;',
+            '  audio_backend_buffer_interpolation_threshold_in_seconds = 0.05;',
             '  audio_backend_silent_lead_in_time = 0.0;',
             f'  dbus_service_bus = "{self.dbus_bus}";',
             f'  dbus_nametag = "{self.dbus_nametag}";',

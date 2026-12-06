@@ -30,12 +30,10 @@ CHANNELS = 2
 BITS_PER_SAMPLE = 16
 FRAME_BYTES = CHANNELS * (BITS_PER_SAMPLE // 8)       # 4 bytes per stereo frame
 BYTES_PER_SECOND = SAMPLE_RATE * FRAME_BYTES          # 176,400 B/s
-DEFAULT_MAX_BUFFER_BYTES = BYTES_PER_SECOND // 16     # ~62 ms ceiling prevents latency drift
+DEFAULT_MAX_BUFFER_BYTES = BYTES_PER_SECOND // 8      # ~125 ms ceiling prevents latency drift
 WAV_STREAM_DATA_SIZE = 0x7FFFFFF0                     # matches Sonos S1 low-latency WAV streaming
-WAV_READ_SIZE = 4096                                  # ~23 ms chunks flush straight to Sonos
-WAV_SOCKET_SNDBUF = 32768                             # cap kernel TCP send buffer (~185 ms)
-SILENCE_IDLE_WAIT = 0.10                              # wait 100 ms before emitting real-time silence
-SILENCE_STEP = 0.02                                   # 20 ms paced silence frames prevent lag creep
+SILENCE_IDLE_WAIT = 0.25                              # wait 250 ms before emitting real-time silence
+SILENCE_STEP = 0.25                                   # 250 ms real-time silence keepalive on gaps
 MP3_BITRATE = 320000
 ART_CACHE_LIMIT = 64
 MAX_ART_BYTES = 4 * 1024 * 1024
@@ -374,8 +372,6 @@ class CastStreamer:
                     try:
                         try:
                             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                            if fmt == 'wav':
-                                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, WAV_SOCKET_SNDBUF)
                         except OSError:
                             pass
                         self._stream_headers(fmt)
@@ -421,13 +417,9 @@ class CastStreamer:
         out.write(wav_header())
         out.flush()
         in_silence = False
-        silence_due = 0.0
         while self._is_active(token, feed):
-            if in_silence:
-                wait = max(0.0, silence_due - time.monotonic())
-            else:
-                wait = self.silence_wait
-            chunk = reader.read(WAV_READ_SIZE, timeout=wait)
+            wait = self._silence_step if in_silence else self.silence_wait
+            chunk = reader.read(16384, timeout=wait)
             if chunk == b'':
                 return
             if chunk is None:
@@ -436,8 +428,6 @@ class CastStreamer:
                 in_silence = True
                 out.write(self._silence_chunk)
                 out.flush()
-                now = time.monotonic()
-                silence_due = now + self._silence_step
                 continue
             in_silence = False
             out.write(chunk)

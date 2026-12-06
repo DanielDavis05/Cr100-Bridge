@@ -453,10 +453,7 @@ class CastPlayback:
             coord = session.coordinator_udn
         if needs_speaker:
             threading.Thread(target=self._start_speaker, args=(session,), daemon=True).start()
-        if was_paused:
-            self._pulse_transition(session)
-        else:
-            self._publish_group(coord)
+        self._publish_group(coord)
 
     def on_event(self, key, kind, payload):
         payload = payload or {}
@@ -549,40 +546,19 @@ class CastPlayback:
             return
         if kind == 'metadata':
             track_changed = False
-            speaker_meta_changed = False
-            now = self.clock()
             with self.lock:
                 old = (session.title, session.artist, session.album)
-                old_dur = session.duration
                 for field in ('title', 'artist', 'album'):
                     if field in payload:
                         setattr(session, field, payload[field] or '')
                 new = (session.title, session.artist, session.album)
                 if new != old:
                     track_changed = True
-                    speaker_meta_changed = True
-                    # Reset position clock (and stale duration if astm wasn't bundled) on a new track.
-                    if new[0] and new[0] != old[0]:
-                        session.position = 0.0
-                        session.position_at = now
-                        if 'duration' not in payload:
-                            session.duration = None
-                dur = payload.get('duration')
-                if dur and float(dur) > 0:
-                    new_dur = float(dur)
-                    if new_dur != old_dur:
-                        session.duration = new_dur
-                        track_changed = True
                 if session.title and session.lan_art_url:
                     session.ready_event.set()
-                state = session.state
                 coord = session.coordinator_udn
             if track_changed:
-                if state == 'PLAYING':
-                    self._pulse_transition(session)
-                else:
-                    self._publish_group(coord)
-            if speaker_meta_changed:
+                self._publish_group(coord)
                 self._schedule_speaker_metadata_sync(session)
             return
         if kind == 'artwork':
@@ -611,25 +587,8 @@ class CastPlayback:
                 self._schedule_speaker_metadata_sync(session)
             return
         if kind == 'progress':
-            now = self.clock()
-            pos = float(payload.get('position') or 0.0)
-            dur = payload.get('duration')
-            jumped = False
-            with self.lock:
-                old_dur = session.duration
-                interp = self._interpolated_position(session, now)
-                new_dur = float(dur) if dur and float(dur) > 0 else old_dur
-                if abs(pos - interp) > PROGRESS_JUMP_SECONDS or (new_dur != old_dur and new_dur):
-                    jumped = True
-                session.position = pos
-                session.duration = new_dur
-                session.position_at = now
-                state = session.state
-                coord = session.coordinator_udn
-            if jumped and state == 'PLAYING':
-                self._pulse_transition(session)
-            else:
-                self._publish_group(coord)
+            # AirPlay 2 buffered progress timestamps do not track live Sonos playback accurately;
+            # leave CR100 duration/RelTime as NOT_IMPLEMENTED rather than displaying a drifting bar.
             return
         if kind == 'volume':
             if not self.volume_sync:
@@ -1182,42 +1141,32 @@ class CastPlayback:
         session = self.session(udn)
         if session is None:
             return values
-        now = self.clock()
         with self.lock:
             if session.closed:
                 return values
             title = session.title or session.client_name or 'AirPlay'
             artist = session.artist or (session.client_name if session.title else '')
             album = session.album or 'AirPlay'
-            duration = session.duration
-            position = self._interpolated_position(session, now)
             art = (base_url + session.art_path) if (base_url and session.art_path.startswith('/')) else session.art_path
-            coord = session.coordinator_udn
-            uri = 'x-rincon-queue:%s#0' % coord
-            revision = track_revision(CAST_URI_PREFIX + session.session_id, title, artist, album, duration)
-            track_uri = 'http://bridge.invalid/airplay/%s.mp3' % revision
-            md = didl(title, artist, album, art, duration, uri=track_uri, item_id='airplay:' + revision)
-            state = 'TRANSITIONING' if (session.state == 'PLAYING' and now < session.transition_until) else session.state
-            has_duration = bool(duration and duration > 0)
-            action_list = ['Play', 'Stop', 'Pause']
-            if has_duration:
-                action_list.append('Seek')
-            if session.remote_capable:
-                action_list.extend(['Next', 'Previous'])
-            actions = ','.join(action_list)
-            dur_str = hms(duration) if has_duration else '0:00:00'
-            rel_str = hms(position) if (has_duration or position > 0) else '0:00:00'
+            uri = CAST_URI_PREFIX + session.session_id
+            revision = track_revision(uri, title, artist, album, None)
+            track_uri = uri + '/' + revision
+            md = didl(title, artist, album, art, None, uri=track_uri, item_id='airplay:' + revision)
+            context_title = f'AirPlay · {session.client_name}' if session.client_name else 'AirPlay'
+            context_md = didl(context_title, '', '', art, None, uri=uri, item_id='airplay-src:' + session.session_id)
+            state = session.state
+            actions = 'Play,Stop,Pause,Next,Previous' if session.remote_capable else 'Play,Stop,Pause'
 
         updated = dict(values)
         updated.update(
             TransportState=state, CurrentTransportState=state,
             AVTransportURI=uri, CurrentURI=uri,
-            AVTransportURIMetaData='', CurrentURIMetaData='',
+            AVTransportURIMetaData=context_md, CurrentURIMetaData=context_md,
             CurrentTrackURI=track_uri, TrackURI=track_uri,
             CurrentTrackMetaData=md, TrackMetaData=md,
-            CurrentTrackDuration=dur_str, TrackDuration=dur_str,
+            CurrentTrackDuration='NOT_IMPLEMENTED', TrackDuration='NOT_IMPLEMENTED',
             CurrentMediaDuration='0:00:00', MediaDuration='0:00:00',
-            RelTime=rel_str, AbsTime='NOT_IMPLEMENTED',
+            RelTime='NOT_IMPLEMENTED', AbsTime='NOT_IMPLEMENTED',
             NumberOfTracks='1', NrTracks='1', CurrentTrack='1', Track='1',
             CurrentPlayMode='NORMAL', PlayMode='NORMAL',
             CurrentTransportActions=actions, Actions=actions,
@@ -1263,11 +1212,12 @@ class CastPlayback:
                 session.play_ended_at = None
                 session.position_at = now
                 needs_speaker = not session.speaker_playing
+                coord = session.coordinator_udn
             if needs_speaker:
                 threading.Thread(target=self._start_speaker, args=(session,), daemon=True).start()
             if self.manager is not None:
                 threading.Thread(target=self.manager.remote_command, args=(session.room_key, 'play'), daemon=True).start()
-            self._pulse_transition(session)
+            self._publish_group(coord)
             return {}
         if action in ('Next', 'Previous'):
             if not session.remote_capable:
@@ -1277,10 +1227,11 @@ class CastPlayback:
             with self.lock:
                 session.position = 0.0
                 session.position_at = now
+                coord = session.coordinator_udn
             if self.manager is not None:
                 cmd = 'next' if action == 'Next' else 'previous'
                 threading.Thread(target=self.manager.remote_command, args=(session.room_key, cmd), daemon=True).start()
-            self._pulse_transition(session)
+            self._publish_group(coord)
             return {}
         return None
 
