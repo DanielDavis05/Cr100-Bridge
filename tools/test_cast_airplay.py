@@ -59,7 +59,7 @@ class CastStreamTests(unittest.TestCase):
         self.assertEqual((riff, wave, fmt, data), (b'RIFF', b'WAVE', b'fmt ', b'data'))
         self.assertEqual((fmt_sz, audio_fmt, ch, rate, byte_rate, align, bits),
                          (16, 1, 2, 44100, 176400, 4, 16))
-        self.assertEqual((riff_sz, data_sz), (0xFFFFFFFF, 0xFFFFFFFF))
+        self.assertEqual((riff_sz, data_sz), (0x7FFFFFF0 + 36, 0x7FFFFFF0))
 
     def test_pcm_feed_alignment_overflow_and_flush(self):
         feed = cast_stream.PcmFeed(max_buffer_bytes=1024)
@@ -97,24 +97,25 @@ class CastStreamTests(unittest.TestCase):
         url = streamer.url(token, fmt='wav')
         self.assertTrue(url.endswith('.wav'))
 
-        # HEAD returns audio/wav
+        # HEAD returns audio/x-wav
         conn = http.client.HTTPConnection('127.0.0.1', streamer.port, timeout=3)
         conn.request('HEAD', f'/cast/{token}.wav')
         resp = conn.getresponse()
         resp.read()
         self.assertEqual(resp.status, 200)
-        self.assertEqual(resp.getheader('Content-Type'), 'audio/wav')
+        self.assertEqual(resp.getheader('Content-Type'), 'audio/x-wav')
         conn.close()
 
-        # GET streams 44-byte WAV header + live PCM bytes + clean EOF on unregister
+        # GET streams 44-byte WAV header + live PCM bytes pushed after connect + clean EOF
         sample_pcm = b'\x10\x00\x20\x00' * 100
-        feed.write(sample_pcm)
 
-        def finish_soon():
-            time.sleep(0.12)
+        def stream_and_finish():
+            time.sleep(0.05)
+            feed.write(sample_pcm)
+            time.sleep(0.08)
             streamer.unregister(token)
 
-        threading.Thread(target=finish_soon, daemon=True).start()
+        threading.Thread(target=stream_and_finish, daemon=True).start()
         conn = http.client.HTTPConnection('127.0.0.1', streamer.port, timeout=3)
         conn.request('GET', f'/cast/{token}.wav')
         resp = conn.getresponse()
@@ -243,6 +244,11 @@ class AirPlayParserAndManagerTests(unittest.TestCase):
             self.assertIn('airplay_device_id_offset = 4;', cfg)
             self.assertIn('output_backend = "stdout";', cfg)
             self.assertIn('ignore_volume_control = "yes";', cfg)
+            self.assertIn('audio_backend_buffer_desired_length_in_seconds = 0.15;', cfg)
+            self.assertIn('stdout = {', cfg)
+            self.assertIn('output_rate = 44100;', cfg)
+            self.assertIn('output_format = "S16_LE";', cfg)
+            self.assertIn('output_channels = 2;', cfg)
             self.assertIn('dbus_nametag = "cr100_s3";', cfg)
             self.assertIn('interface = "eth0";', cfg)
 

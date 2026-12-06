@@ -83,7 +83,7 @@ class CastArtStore(ArtStore):
 
 def cast_didl(title, artist='', album='', art_url='', *, uri, fmt='wav'):
     """DIDL-Lite document sent to Sonos S1 with SetAVTransportURI."""
-    mime = 'audio/mpeg' if fmt == 'mp3' else 'audio/wav'
+    mime = 'audio/mpeg' if fmt == 'mp3' else 'audio/x-wav'
     md = didl(title or 'AirPlay', artist, album, art_url, None, uri=uri, item_id='-1')
     return md.replace('protocolInfo="http-get:*:audio/mpeg:*"',
                       'protocolInfo="http-get:*:%s:*"' % mime, 1)

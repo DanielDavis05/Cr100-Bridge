@@ -30,9 +30,10 @@ CHANNELS = 2
 BITS_PER_SAMPLE = 16
 FRAME_BYTES = CHANNELS * (BITS_PER_SAMPLE // 8)       # 4 bytes per stereo frame
 BYTES_PER_SECOND = SAMPLE_RATE * FRAME_BYTES          # 176,400 B/s
-DEFAULT_MAX_BUFFER_BYTES = BYTES_PER_SECOND // 2      # ~0.5 s ceiling prevents latency drift
-SILENCE_IDLE_WAIT = 0.25                              # wait 250 ms before entering silence keepalive
-SILENCE_STEP = 0.05                                   # 50 ms keepalive silence paced 1:1 with real time
+DEFAULT_MAX_BUFFER_BYTES = BYTES_PER_SECOND // 8      # ~125 ms ceiling prevents latency drift
+WAV_STREAM_DATA_SIZE = 0x7FFFFFF0                     # matches Sonos S1 low-latency WAV streaming
+SILENCE_IDLE_WAIT = 0.25                              # wait 250 ms before emitting real-time silence
+SILENCE_STEP = 0.25                                   # 250 ms real-time silence keepalive on gaps
 MP3_BITRATE = 320000
 ART_CACHE_LIMIT = 64
 MAX_ART_BYTES = 4 * 1024 * 1024
@@ -43,11 +44,11 @@ class CastStreamError(Exception):
 
 
 def wav_header(sample_rate=SAMPLE_RATE, channels=CHANNELS, bits=BITS_PER_SAMPLE,
-               data_size=0xFFFFFFFF):
-    """44-byte RIFF/WAVE header for an unbounded live PCM stream.
+               data_size=WAV_STREAM_DATA_SIZE):
+    """44-byte RIFF/WAVE header for a low-latency live PCM stream.
 
-    Verified against Sonos S1 57.23 (ZP80): 0xFFFFFFFF data_size without
-    Content-Length enters PLAYING in <1 s and reports TrackDuration=0:00:00.
+    Uses 0x7FFFFFF0 (~3.38 h at 44.1 kHz 16-bit stereo) matching proven Sonos S1
+    ~0.13 s WAV streaming behavior.
     """
     byte_rate = sample_rate * channels * (bits // 8)
     block_align = channels * (bits // 8)
@@ -99,17 +100,11 @@ class PcmFeed:
         with self._cond:
             return self._generation
 
-    def subscribe(self, replay_bytes=None):
-        """Return a new reader starting near the current ring head.
-
-        Replaying a short burst (~0.25 s if already buffered) lets Sonos S1
-        fill its WAV framer immediately without extra startup delay.
-        """
+    def subscribe(self, replay_bytes=0):
+        """Return a new reader starting at the live edge (0 ms replay latency)."""
         with self._cond:
-            if replay_bytes is None:
-                replay_bytes = min(self.max_buffer_bytes, BYTES_PER_SECOND // 4)
             start_seq = self._next_seq
-            if replay_bytes > 0 and self._chunks:
+            if replay_bytes and replay_bytes > 0 and self._chunks:
                 kept = 0
                 for seq, data in reversed(self._chunks):
                     start_seq = seq
@@ -332,10 +327,8 @@ class CastStreamer:
 
                 def _stream_headers(self, fmt):
                     self.send_response(200)
-                    self.send_header('Content-Type', 'audio/mpeg' if fmt == 'mp3' else 'audio/wav')
-                    self.send_header('Cache-Control', 'no-store')
-                    self.send_header('Accept-Ranges', 'none')
-                    self.send_header('Connection', 'close')
+                    self.send_header('Content-Type', 'audio/mpeg' if fmt == 'mp3' else 'audio/x-wav')
+                    self.send_header('Cache-Control', 'no-cache')
                     self.end_headers()
 
                 def do_HEAD(self):

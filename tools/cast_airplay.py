@@ -371,17 +371,23 @@ class AirPlayInstance:
             f'  udp_port_range = {UDP_PORT_STRIDE};',
             f'  airplay_device_id_offset = {self.device_id_offset};',
             '  output_backend = "stdout";',
-            '  output_rate = 44100;',
-            '  output_format = "S16_LE";',
             '  ignore_volume_control = "yes";',
             '  interpolation = "auto";',
             '  drift_tolerance_in_seconds = 0.002;',
+            '  audio_backend_buffer_desired_length_in_seconds = 0.15;',
+            '  audio_backend_buffer_interpolation_threshold_in_seconds = 0.05;',
+            '  audio_backend_silent_lead_in_time = 0.0;',
             f'  dbus_service_bus = "{self.dbus_bus}";',
             f'  dbus_nametag = "{self.dbus_nametag}";',
         ]
         if self.interface:
             lines.append(f'  interface = "{self.interface}";')
         lines += [
+            '};',
+            'stdout = {',
+            '  output_rate = 44100;',
+            '  output_format = "S16_LE";',
+            '  output_channels = 2;',
             '};',
             'sessioncontrol = {',
             '  allow_session_interruption = "yes";',
@@ -504,7 +510,7 @@ class AirPlayInstance:
         fd = proc.stdout.fileno()
         while not self.stop_event.is_set():
             try:
-                data = os.read(fd, 8192)
+                data = os.read(fd, 4096)
             except OSError:
                 break
             if not data:
