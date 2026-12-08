@@ -155,17 +155,29 @@ class Auth:
         self.login_failures = {}
 
     @property
+    def password_disabled(self):
+        return bool(self.data.values.get('password_disabled'))
+
+    @property
     def password_set(self):
-        return 'password' in self.data.values
+        return bool(self.data.values.get('password')) and not self.password_disabled
 
     def set_password(self, password):
         if not isinstance(password, str) or len(password) < MIN_PASSWORD:
             raise ApiError(400, 'Use a password of at least %d characters.' % MIN_PASSWORD)
         salt = secrets.token_bytes(16)
         digest = hashlib.pbkdf2_hmac('sha256', password.encode(), salt, PBKDF2_ROUNDS)
-        self.data.update(password={'salt': salt.hex(), 'rounds': PBKDF2_ROUNDS, 'hash': digest.hex()})
+        self.data.remove('password_disabled',
+                         password={'salt': salt.hex(), 'rounds': PBKDF2_ROUNDS, 'hash': digest.hex()})
+
+    def disable_password(self):
+        with self.lock:
+            self.data.remove('password', password_disabled=True)
+            self.sessions.clear()
+            self.login_failures.clear()
 
     def check(self, password):
+        if self.password_disabled: return False
         stored = self.data.values.get('password')
         if not stored or not isinstance(password, str): return False
         digest = hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(stored['salt']), stored['rounds'])
@@ -200,6 +212,7 @@ class Auth:
 
     def valid(self, token):
         with self.lock:
+            if self.password_disabled: return True
             expiry = self.sessions.get(token or '')
             if expiry and expiry < time.time(): self.sessions.pop(token, None); expiry = None
             return bool(expiry)
@@ -257,6 +270,14 @@ class DataFile:
     def update(self, **values):
         with self.lock:
             updated = {**self.values, **values}
+            write_json(self.path, updated, mode=0o600)
+            self.values = updated
+
+    def remove(self, *keys, **values):
+        with self.lock:
+            updated = {**self.values, **values}
+            for key in keys:
+                updated.pop(key, None)
             write_json(self.path, updated, mode=0o600)
             self.values = updated
 
@@ -1865,40 +1886,72 @@ def make_handler(bridge, auth, log):
 
     @route('GET', '/api/session', public=True)
     def session(handler, body, match):
-        return {'authenticated': auth.valid(handler.session_token()), 'password_set': auth.password_set}
+        return {'authenticated': auth.valid(handler.session_token()),
+                'password_set': auth.password_set,
+                'password_disabled': auth.password_disabled}
 
     @route('POST', '/api/setup', public=True)
     def setup(handler, body, match):
+        disable = body.get('disable_password')
+        if disable is not None and not isinstance(disable, bool):
+            raise ApiError(400, 'disable_password must be a boolean.')
         with auth.lock:
             if auth.password_set: raise ApiError(409, 'A password is already set. Sign in with it.')
+            if auth.password_disabled: raise ApiError(409, 'Initial setup is already complete.')
+            if disable:
+                auth.disable_password()
+                log({'event': 'password-disabled', 'from': handler.client_address[0]})
+                return {'authenticated': True, 'password_disabled': True}
             auth.set_password(body.get('password'))
         log({'event': 'password-set', 'from': handler.client_address[0]})
         handler.new_cookie = auth.new_session()
-        return {'authenticated': True}
+        return {'authenticated': True, 'password_disabled': False}
 
     @route('POST', '/api/login', public=True)
     def login(handler, body, match):
         # A password change must also revoke logins already being verified.
         with auth.lock:
+            if auth.password_disabled:
+                return {'authenticated': True, 'password_disabled': True}
             if not auth.login(body.get('password'), handler.client_address[0]):
                 log({'event': 'login-failed', 'from': handler.client_address[0]})
                 raise ApiError(401, 'That password is not right.')
             handler.new_cookie = auth.new_session()
-        return {'authenticated': True}
+        return {'authenticated': True, 'password_disabled': False}
 
     @route('POST', '/api/logout', public=True)
     def logout(handler, body, match):
         auth.end(handler.session_token())
         handler.new_cookie = ''
-        return {'authenticated': False}
+        return {'authenticated': auth.password_disabled, 'password_disabled': auth.password_disabled}
 
     @route('POST', '/api/password')
     def change_password(handler, body, match):
+        disable = body.get('disable')
+        if disable is not None and not isinstance(disable, bool):
+            raise ApiError(400, 'disable must be a boolean.')
         with auth.lock:
+            if disable:
+                if auth.password_disabled:
+                    return {'message': 'Bridge password is already disabled.', 'password_disabled': True}
+                if not auth.check(body.get('current')):
+                    raise ApiError(400, 'The current password is not right.')
+                auth.disable_password()
+                handler.new_cookie = ''
+                log({'event': 'password-disabled', 'from': handler.client_address[0]})
+                return {'message': 'Password disabled. Anyone on your network can open this page without signing in.',
+                        'password_disabled': True}
+            if auth.password_disabled:
+                auth.set_password(body.get('password'))
+                token = auth.new_session()
+                auth.keep_session(token)
+                handler.new_cookie = token
+                log({'event': 'password-set', 'from': handler.client_address[0]})
+                return {'message': 'Password enabled.', 'password_disabled': False}
             if not auth.check(body.get('current')): raise ApiError(400, 'The current password is not right.')
             auth.set_password(body.get('password'))
             auth.keep_session(handler.session_token())
-        return {'message': 'Password changed.'}
+        return {'message': 'Password changed.', 'password_disabled': False}
 
     route('GET', '/api/controller-api-tokens')(lambda h, b, m: {'tokens': auth.controller_tokens()})
     route('POST', '/api/controller-api-tokens')(lambda h, b, m: auth.create_controller_token(b.get('name')))
@@ -2238,7 +2291,7 @@ def main():
     bridge.start()
     server = listen(args.port, make_handler(bridge, auth, log))
     log({'event': 'webui-start', 'port': args.port, 'address': server.server_address[0],
-         'password_set': auth.password_set})
+         'password_set': auth.password_set, 'password_disabled': auth.password_disabled})
     # SIGHUP restarts this process in place (same PID for bridge_run.sh), e.g. after an update.
     # Sessions live in memory, so open pages sign in again.
     reload = threading.Event()

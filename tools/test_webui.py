@@ -553,7 +553,8 @@ class Http(Fixture):
         return r.status, (json.loads(data) if r.getheader('Content-Type') == 'application/json' else data)
 
     def test_setup_login_and_guards(self):
-        self.assertEqual(self.call('GET', '/api/session')[1], {'authenticated': False, 'password_set': False})
+        self.assertEqual(self.call('GET', '/api/session')[1],
+                         {'authenticated': False, 'password_set': False, 'password_disabled': False})
         self.assertEqual(self.call('GET', '/api/speakers')[0], 401)
         self.assertEqual(self.call('POST', '/api/setup', {'password': 'short'})[0], 400)
         self.assertEqual(self.call('POST', '/api/setup', {'password': 'long enough'}, header=False)[0], 403)
@@ -622,6 +623,66 @@ class Http(Fixture):
                                                             'password': 'new password'})[0], 200)
         self.assertTrue(self.auth.valid(caller))
         self.assertFalse(self.auth.valid(other))
+
+    def test_setup_without_password(self):
+        self.assertEqual(self.call('POST', '/api/setup', {'disable_password': 'yes'})[0], 400)
+        self.assertEqual(self.call('POST', '/api/setup', {'disable_password': True}, header=False)[0], 403)
+        status, body = self.call('POST', '/api/setup', {'disable_password': True})
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {'authenticated': True, 'password_disabled': True})
+        self.assertEqual(self.call('GET', '/api/session')[1],
+                         {'authenticated': True, 'password_set': False, 'password_disabled': True})
+        self.cookie = None
+        self.assertEqual(self.call('GET', '/api/speakers')[0], 200)
+        self.assertEqual(self.call('POST', '/api/setup', {'password': 'long enough'})[0], 409)
+        self.assertEqual(self.call('POST', '/api/logout')[1],
+                         {'authenticated': True, 'password_disabled': True})
+        self.assertEqual(self.call('GET', '/api/speakers')[0], 200)
+        # Controller API routes still require a bearer token even when web UI password is disabled.
+        self.assertEqual(self.call('GET', '/api/v1/controllers')[0], 401)
+        stored = json.loads((self.dir / 'webui.json').read_text())
+        self.assertEqual(stored.get('password_disabled'), True)
+        self.assertNotIn('password', stored)
+        self.assertEqual(oct((self.dir / 'webui.json').stat().st_mode & 0o777), '0o600')
+        reloaded = webui.Auth(webui.DataFile(self.dir / 'webui.json'))
+        self.assertTrue(reloaded.password_disabled)
+        self.assertFalse(reloaded.password_set)
+        self.assertTrue(reloaded.valid(None))
+
+    def test_disable_and_reenable_password_on_existing_system(self):
+        self.call('POST', '/api/setup', {'password': 'long enough'})
+        other = self.auth.new_session()
+        self.assertEqual(self.call('POST', '/api/password', {'disable': 'yes'})[0], 400)
+        self.assertEqual(self.call('POST', '/api/password', {'current': 'wrong one', 'disable': True})[0], 400)
+        status, body = self.call('POST', '/api/password', {'current': 'long enough', 'disable': True})
+        self.assertEqual(status, 200)
+        self.assertTrue(body['password_disabled'])
+        stored = json.loads((self.dir / 'webui.json').read_text())
+        self.assertTrue(stored.get('password_disabled'))
+        self.assertNotIn('password', stored)
+
+        self.cookie = None
+        self.assertEqual(self.call('GET', '/api/session')[1],
+                         {'authenticated': True, 'password_set': False, 'password_disabled': True})
+        self.assertEqual(self.call('GET', '/api/speakers')[0], 200)
+        self.assertEqual(self.call('POST', '/api/password', {'disable': True})[0], 200)
+
+        # Re-enabling a password requires no current password and signs in the caller.
+        self.assertEqual(self.call('POST', '/api/password', {'password': 'short'})[0], 400)
+        status, body = self.call('POST', '/api/password', {'password': 'new password'})
+        self.assertEqual(status, 200)
+        self.assertFalse(body['password_disabled'])
+        self.assertEqual(self.call('GET', '/api/speakers')[0], 200)
+        self.assertFalse(self.auth.valid(other))
+
+        saved_cookie = self.cookie
+        self.cookie = None
+        self.assertEqual(self.call('GET', '/api/session')[1],
+                         {'authenticated': False, 'password_set': True, 'password_disabled': False})
+        self.assertEqual(self.call('GET', '/api/speakers')[0], 401)
+        self.assertEqual(self.call('POST', '/api/login', {'password': 'new password'})[0], 200)
+        self.cookie = saved_cookie
+        self.assertEqual(self.call('GET', '/api/speakers')[0], 200)
 
     def test_password_change_revokes_a_concurrent_verified_login(self):
         self.call('POST', '/api/setup', {'password': 'long enough'})

@@ -273,14 +273,32 @@ function showGate(setup) {
   $('#title').textContent = 'Bridge';
   $('#gate-title').textContent = setup ? 'Set a password' : 'Sign in';
   $('#gate-text').textContent = setup
-    ? 'This bridge has no password yet. Choose one; anyone on your network who opens this page will need it.'
+    ? 'This bridge has no password yet. Choose one so anyone on your network who opens this page will need it, or select No password to leave it open.'
     : 'Enter the bridge password.';
   $('#gate-confirm-row').hidden = !setup;
   $('#gate-confirm').required = setup;
   $('#gate-password').autocomplete = setup ? 'new-password' : 'current-password';
   $('#gate-error').textContent = '';
-  softkeys([null, null, { label: setup ? 'Set password' : 'Sign in', run: submitGate }]);
+  softkeys([
+    setup ? { label: 'No password', run: disablePasswordOnSetup } : null,
+    null,
+    { label: setup ? 'Set password' : 'Sign in', run: submitGate },
+  ]);
   $('#gate-password').focus();
+}
+
+async function disablePasswordOnSetup() {
+  if (!confirm('Continue without a bridge password? Anyone on your network will be able to open and change bridge settings without signing in.')) {
+    return;
+  }
+  try {
+    await api('POST', '/api/setup', { disable_password: true });
+    $('#gate-password').value = $('#gate-confirm').value = '';
+    $('#gate').hidden = true;
+    start();
+  } catch (error) {
+    $('#gate-error').textContent = error.message;
+  }
 }
 
 async function submitGate() {
@@ -2409,24 +2427,78 @@ views.bridge = {
       }
     }, 2000);
 
-    const form = el(`<form class="popup"><h3>Change the bridge password</h3>
-      <p>Changing your password signs out other browsers.</p>
-      <label class="field"><span>Current password</span><input type="password" id="pw-current" autocomplete="current-password" required></label>
-      <label class="field"><span>New password</span><input type="password" id="pw-new" autocomplete="new-password" minlength="8" required><span class="hint">At least 8 characters</span></label>
-      <label class="field"><span>Type it again</span><input type="password" id="pw-confirm" autocomplete="new-password" required></label>
-      <p class="error" id="pw-error" role="alert"></p><button type="submit" hidden></button></form>`);
-    main.append(form);
-    const change = async () => {
-      const error = $('#pw-error', form);
-      if ($('#pw-new', form).value !== $('#pw-confirm', form).value) { error.textContent = 'The two new passwords are different.'; return; }
-      try {
-        const result = await api('POST', '/api/password', { current: $('#pw-current', form).value, password: $('#pw-new', form).value });
-        form.reset(); error.textContent = ''; toast('Password changed', result.message);
-      } catch (e) { error.textContent = e.message; }
+    const passwordSection = el('<div id="pw-section"></div>');
+    main.append(passwordSection);
+    let passwordDisabled = false;
+    const renderPassword = () => {
+      passwordSection.replaceChildren();
+      if (passwordDisabled) {
+        const form = el(`<form class="popup"><h3>Bridge password</h3>
+          <p>The bridge password is disabled. Anyone on your network can open this page without signing in.</p>
+          <label class="field"><span>New password</span><input type="password" id="pw-new" autocomplete="new-password" minlength="8" required><span class="hint">At least 8 characters</span></label>
+          <label class="field"><span>Type it again</span><input type="password" id="pw-confirm" autocomplete="new-password" required></label>
+          <p class="error" id="pw-error" role="alert"></p><button type="submit" hidden></button></form>`);
+        passwordSection.append(form);
+        const enable = async () => {
+          const error = $('#pw-error', form);
+          if ($('#pw-new', form).value !== $('#pw-confirm', form).value) { error.textContent = 'The two new passwords are different.'; return; }
+          try {
+            const result = await api('POST', '/api/password', { password: $('#pw-new', form).value });
+            passwordDisabled = Boolean(result.password_disabled);
+            toast('Password enabled', result.message);
+            renderPassword();
+          } catch (e) { error.textContent = e.message; }
+        };
+        form.addEventListener('submit', (event) => { event.preventDefault(); enable(); });
+        if (current === 'bridge') softkeys([null, null, { label: 'Set password', run: enable }]);
+        return;
+      }
+      const form = el(`<form class="popup"><h3>Bridge password</h3>
+        <p>Changing your password signs out other browsers.</p>
+        <label class="field"><span>Current password</span><input type="password" id="pw-current" autocomplete="current-password" required></label>
+        <label class="field"><span>New password</span><input type="password" id="pw-new" autocomplete="new-password" minlength="8" required><span class="hint">At least 8 characters</span></label>
+        <label class="field"><span>Type it again</span><input type="password" id="pw-confirm" autocomplete="new-password" required></label>
+        <p class="error" id="pw-error" role="alert"></p>
+        <div class="gap-above"><button type="button" class="inline-button quiet danger" id="pw-disable">Disable password</button></div>
+        <button type="submit" hidden></button></form>`);
+      passwordSection.append(form);
+      const change = async () => {
+        const error = $('#pw-error', form);
+        if ($('#pw-new', form).value !== $('#pw-confirm', form).value) { error.textContent = 'The two new passwords are different.'; return; }
+        try {
+          const result = await api('POST', '/api/password', { current: $('#pw-current', form).value, password: $('#pw-new', form).value });
+          form.reset(); error.textContent = ''; toast('Password changed', result.message);
+        } catch (e) { error.textContent = e.message; }
+      };
+      const disable = async () => {
+        const error = $('#pw-error', form);
+        const currentInput = $('#pw-current', form);
+        if (!currentInput.value) {
+          error.textContent = 'Enter your current password to disable it.';
+          currentInput.focus();
+          return;
+        }
+        if (!confirm('Disable the bridge password? Anyone on your network will be able to open and change bridge settings without signing in.')) {
+          return;
+        }
+        error.textContent = '';
+        try {
+          const result = await api('POST', '/api/password', { current: currentInput.value, disable: true });
+          passwordDisabled = Boolean(result.password_disabled);
+          toast('Password disabled', result.message);
+          renderPassword();
+        } catch (e) { error.textContent = e.message; }
+      };
+      form.addEventListener('submit', (event) => { event.preventDefault(); change(); });
+      $('#pw-disable', form).addEventListener('click', disable);
+      if (current === 'bridge') {
+        softkeys([{ label: 'Sign out', run: async () => { await api('POST', '/api/logout'); showGate(false); } }, null,
+          { label: 'Change password', run: change }]);
+      }
     };
-    form.addEventListener('submit', (event) => { event.preventDefault(); change(); });
-    softkeys([{ label: 'Sign out', run: async () => { await api('POST', '/api/logout'); showGate(false); } }, null,
-      { label: 'Change password', run: change }]);
+    const session = await api('GET', '/api/session').catch(() => ({ password_disabled: false }));
+    passwordDisabled = Boolean(session.password_disabled);
+    renderPassword();
 
     const tokens = el(`<section class="popup">
       <h3>Controller API tokens</h3>
