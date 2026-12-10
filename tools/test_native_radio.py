@@ -140,6 +140,29 @@ class NativeRadioTests(unittest.TestCase):
             'Elements': '<DIDL-Lite><item><res>x-sonosapi-show:F00080004show%3ap17:browse</res></item></DIDL-Lite>'})
         self.assertEqual(result['ObjectID'], 'R:0/1/show%3Ap17')
 
+    def test_show_favorite_browse_and_smapi_round_trip_avoid_unescaped_search_colon(self):
+        from radio_catalog import RadioItem
+        self.assertEqual(ET.fromstring(self.service.entry(RadioItem('show:p17', 'Fresh Air', 'show'))).findtext('id'), 'p17')
+        self.service.store.add_favorite({'id': 'show:p17', 'kind': 'show', 'title': 'Fresh Air'})
+        listing = self.service.native_action('ContentDirectory', 'Browse', {'ObjectID': 'R:0/1'})
+        root = ET.fromstring(listing['Result'])
+        container = root.find('{urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/}container')
+        self.assertIsNotNone(container)
+        res = container.findtext('{urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/}res')
+        self.assertEqual(res, 'x-sonosapi-show:F00080000p17%3Afavorite')
+        self.assertNotIn(':', res.removeprefix('x-sonosapi-show:F00080000'))
+        for idx, show_id in enumerate(('p17:favorite', 'p17')):
+            result = ET.fromstring(self.service.get_metadata({'id': show_id}))
+            self.assertEqual(result.findtext('total'), '1')
+            self.assertEqual(result.findtext('mediaMetadata/id'), 'station:s1')
+            if idx == 0:
+                self.assertTrue(any(query.get('id') == ['p17'] for _, query in self.calls), (show_id, self.calls))
+        self.service.native_action('ContentDirectory', 'DestroyObject', {'ObjectID': 'R:0/1/show%3Ap17'})
+        added = self.service.native_action('ContentDirectory', 'CreateObject', {'ContainerID': 'R:0/1',
+            'Elements': '<DIDL-Lite><item><res>x-sonosapi-show:F00080000p17%3afavorite</res></item></DIDL-Lite>'})
+        self.assertEqual(added['ObjectID'], 'R:0/1/show%3Ap17')
+        self.assertIn('x-sonosapi-show:F00080000p17%3afavorite', added['Result'])
+
     def test_media_uri_stays_in_radio_playback_route_without_tuning_during_browse(self):
         value = self.service.dispatch('getMediaURI', {'id': 'station:s1'})
         self.assertIn('x-rincon-mp3radio://bridge-radio/station%3As1', value)

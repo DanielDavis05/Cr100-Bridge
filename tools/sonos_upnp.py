@@ -312,7 +312,9 @@ def parse_topology(text):
             if member.get('Invisible') == '1' or member.get('IsZoneBridge') == '1': continue
             uuid = member.get('UUID')
             zones[uuid] = {'name': member.get('ZoneName') or uuid, 'base': base_url(member.get('Location') or ''),
-                           'icon': member.get('Icon') or ''}
+                           'icon': member.get('Icon') or '',
+                           'software': member.get('SoftwareVersion') or '',
+                           'sw_gen': member.get('SWGen') or ''}
             members.append(uuid)
         if not members: continue
         members.sort(key=lambda uuid: uuid != coordinator)

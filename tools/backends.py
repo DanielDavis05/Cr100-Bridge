@@ -465,6 +465,23 @@ class Room:
             self.sending.add(name)
         threading.Thread(target=self.send_held, args=(name, send), daemon=True).start()
 
+    def _schedule_hold_release(self, name, since):
+        """Re-publish once VOLUME_HOLD expires so external changes during the hold aren't dropped."""
+        def release():
+            with self.lock:
+                current = self.held.get(name)
+                if name in self.sending or current is None or current[1] != since:
+                    return
+            stop = getattr(self.backend, 'stop', None)
+            if stop is not None and stop.is_set():
+                return
+            changed = getattr(self.backend, 'changed', None)
+            if callable(changed):
+                changed(self.key)
+        timer = threading.Timer(VOLUME_HOLD + 0.05, release)
+        timer.daemon = True
+        timer.start()
+
     def send_held(self, name, send):
         sent = None
         try:
@@ -473,7 +490,10 @@ class Room:
                     value = self.held[name][0]
                     if value == sent:
                         self.sending.discard(name)
-                        self.held[name] = (value, time.monotonic()); return
+                        since = time.monotonic()
+                        self.held[name] = (value, since)
+                        self._schedule_hold_release(name, since)
+                        return
                 try:
                     send(value)
                 except BackendError:

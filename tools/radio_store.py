@@ -201,6 +201,7 @@ class RadioStore:
         if not self.path:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        mode = self.path.stat().st_mode & 0o777 if self.path.exists() else 0o644
         fd, name = tempfile.mkstemp(prefix='.%s.' % self.path.name, dir=self.path.parent)
         try:
             with os.fdopen(fd, 'w') as stream:
@@ -208,6 +209,7 @@ class RadioStore:
                 stream.write('\n')
                 stream.flush()
                 os.fsync(stream.fileno())
+                os.fchmod(stream.fileno(), mode)
             os.replace(name, self.path)
         finally:
             if os.path.exists(name):

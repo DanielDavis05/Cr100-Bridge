@@ -1,0 +1,358 @@
+"""End-to-end Web UI (Playwright Chromium), Auth/Security Perimeter, Swagger, and Controller API v1 tests.
+
+Drives the real tools/webui.py server + tools/webui/{index.html,app.js,app.css,swagger/*} in
+headless Chromium AND over raw HTTP sockets to verify every browser flow, security boundary,
+password-disabled mode, source switching, controller management, and /api/v1/* contract.
+"""
+from __future__ import annotations
+
+import http.client
+import ipaddress
+import json
+from pathlib import Path
+import socket
+import subprocess
+import threading
+import time
+
+import pytest
+
+from tests.e2e.harness.bridge_proc import BridgeStack, free_port
+from tests.e2e.harness.soap_client import build_remote_packet, parse_remote_packet
+
+import controller_remote
+import fake_ha
+import fake_sonos
+import webui
+
+
+def _http_raw(host: str, port: int, method: str, path: str, *, headers: dict | None = None, body: bytes = b''):
+    conn = http.client.HTTPConnection(host, port, timeout=10)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        return resp.status, dict(resp.getheaders()), data
+    finally:
+        conn.close()
+
+
+@pytest.mark.fullstack
+@pytest.mark.browser
+def test_webui_browser_full_user_journey(tmp_path: Path):
+    """Drive the entire Web UI SPA in real Chromium across setup, all 7 tabs, passwordless mode, tokens, and Swagger."""
+    from playwright.sync_api import sync_playwright
+
+    sonos = fake_sonos.FakeHousehold()
+    kitchen = sonos.add('RINCON_E2E00000000101400', 'Kitchen', settings=True)
+    sonos.add('RINCON_E2E00000000201400', 'Office', settings=True)
+
+    ha_server = fake_ha.FakeHA([
+        fake_ha.sonos_state('media_player.living_room', 'Living Room'),
+    ])
+    ha_url = f'http://127.0.0.1:{ha_server.port}'
+    ha_token_file = tmp_path / 'ha-token'
+    ha_token_file.write_text(fake_ha.TOKEN + '\n')
+
+    stack = BridgeStack(
+        work_dir=tmp_path / 'bridge',
+        config={
+            'backend': 'sonos',
+            'sonos': {'hosts': [kitchen.base], 'follow_network': False},
+            'home_assistant': {'url': ha_url, 'token_file': str(ha_token_file)},
+            'rooms': [{'backend': 'sonos', 'id': 'RINCON_E2E00000000101400', 'name': 'Kitchen', 'slot': 0}],
+            'radio': {'enabled': True, 'state_file': str(tmp_path / 'radio-state.json')},
+            'alarms': {'enabled': True, 'state_file': str(tmp_path / 'alarms.sqlite3')},
+            'smart_devices': True,
+        },
+        controllers=[
+            {'mac': '00:0e:58:aa:bb:01', 'key': '00112233445566778899aabbccddeeff', 'aid': 1},
+            {'mac': '00:0e:58:aa:bb:02', 'key': '112233445566778899aabbccddeeff00', 'aid': 2},
+        ],
+    )
+    (stack.run_dir / 'leases').write_text(
+        f'{int(time.time()) + 3600} 00:0e:58:aa:bb:01 192.168.69.51 SonosCR *\n'
+        f'{int(time.time()) + 3600} 00:0e:58:aa:bb:02 192.168.69.52 SonosCR *\n'
+    )
+    (stack.run_dir / 'link.jsonl').write_text(
+        json.dumps({'ts': time.time(), 'event': 'link_up', 'mac': '00:0e:58:aa:bb:01', 'rssi': -45}) + '\n'
+    )
+
+    try:
+        base_url = stack.start_webui()
+        host, port = '127.0.0.1', stack.webui_port
+
+        # Verify app.js syntax cleanly via Node.
+        res = subprocess.run(['node', '--check', 'tools/webui/app.js'], capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+
+        # Security perimeter checks BEFORE auth:
+        # 1. Invalid Host header rejected with 421.
+        st, _, _ = _http_raw(host, port, 'GET', '/api/session', headers={'Host': 'evil.attacker.example:8080'})
+        assert st == 421
+
+        # 2. Public endpoints accessible without auth, security headers set.
+        st, hdrs, body = _http_raw(host, port, 'GET', '/api/session', headers={'Host': f'{host}:{port}'})
+        assert st == 200
+        assert hdrs.get('X-Frame-Options') == 'DENY'
+        assert hdrs.get('X-Content-Type-Options') == 'nosniff'
+        sess = json.loads(body)
+        assert sess.get('authenticated') is False and sess.get('password_set') is False
+
+        # 3. Missing X-Bridge header on POST rejected with 403.
+        st, _, _ = _http_raw(
+            host, port, 'POST', '/api/setup',
+            headers={'Host': f'{host}:{port}', 'Content-Type': 'application/json'},
+            body=json.dumps({'password': 'BridgePassword123!'}).encode(),
+        )
+        assert st == 403
+
+        # 4. /alarm-chime.wav is public and valid RIFF/WAVE.
+        st, _, wav = _http_raw(host, port, 'GET', '/alarm-chime.wav', headers={'Host': f'{host}:{port}'})
+        assert st == 200 and wav[:4] == b'RIFF' and wav[8:12] == b'WAVE'
+
+        # 5. /api/v1/openapi.json is public and valid OpenAPI 3 JSON.
+        st, _, spec_raw = _http_raw(host, port, 'GET', '/api/v1/openapi.json', headers={'Host': f'{host}:{port}'})
+        assert st == 200
+        spec = json.loads(spec_raw)
+        assert '/controllers' in spec.get('paths', {})
+
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            context = browser.new_context(viewport={'width': 1280, 'height': 900})
+            page = context.new_page()
+            page.route('https://fonts.googleapis.com/**', lambda r: r.fulfill(status=200, body='', content_type='text/css'))
+            page.route('https://fonts.gstatic.com/**', lambda r: r.fulfill(status=200, body=b''))
+            page.on('console', lambda m: console_errors.append(m.text) if m.type == 'error' else None)
+            page.on('pageerror', lambda err: page_errors.append(str(err)))
+
+            # 1. First-boot setup gate in real Chromium (submit via Enter / CR100 softkey).
+            page.goto(base_url, wait_until='domcontentloaded')
+            page.locator('#gate:not([hidden])').wait_for(timeout=10000)
+            assert page.locator('#gate-confirm-row').is_visible()
+            page.fill('#gate-password', 'BridgePass123!')
+            page.fill('#gate-confirm', 'BridgePass123!')
+            page.press('#gate-confirm', 'Enter')
+            page.locator('#app:not([hidden])').wait_for(timeout=10000)
+
+            # 2. Visit EVERY single SPA tab and verify clean rendering without JS errors.
+            for tab in ('speakers', 'controllers', 'spotify', 'radio', 'alarms', 'source', 'bridge'):
+                page.click(f'nav.menu a[data-view="{tab}"]')
+                page.wait_for_timeout(350)
+                view_text = page.locator('#view').inner_text()
+                assert view_text.strip(), f'Tab {tab} rendered empty view'
+
+            # 3. Verify legacy #home-assistant hash renders the Speaker Source view.
+            page.goto(base_url + '/#home-assistant', wait_until='domcontentloaded')
+            page.wait_for_timeout(350)
+            assert 'home assistant' in page.locator('#view').inner_text().lower() or 'speaker source' in page.locator('#view').inner_text().lower()
+
+            # 4. Create a Controller API token and verify /api/v1/controllers + 415 check.
+            created = page.evaluate("""async () => {
+                const r = await fetch('/api/controller-api-tokens', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'X-Bridge': '1'},
+                    body: JSON.stringify({name: 'E2E Test Token'})
+                });
+                return {status: r.status, body: await r.json()};
+            }""")
+            assert created['status'] == 200, created
+            api_token = created['body']['token']
+            token_id = created['body'].get('id') or (created['body'].get('item') or {}).get('id')
+            assert api_token.startswith('cr100_') and token_id
+
+            st, _, raw = _http_raw(
+                host, port, 'GET', '/api/v1/controllers',
+                headers={'Host': f'{host}:{port}', 'Authorization': f'Bearer {api_token}'},
+            )
+            assert st == 200
+            ctrls = json.loads(raw)['controllers']
+            assert {c['mac'] for c in ctrls} == {'00:0e:58:aa:bb:01', '00:0e:58:aa:bb:02'}
+
+            st, _, _ = _http_raw(
+                host, port, 'POST', '/api/v1/controllers/00:0e:58:aa:bb:01/remote',
+                headers={'Host': f'{host}:{port}', 'Authorization': f'Bearer {api_token}'},
+                body=b'{"action":"wake"}',
+            )
+            assert st == 415
+
+            # 5. Load Swagger UI in Chromium and verify OpenAPI docs render.
+            swagger_page = context.new_page()
+            swagger_page.goto(base_url + '/swagger/', wait_until='networkidle')
+            swagger_page.locator('.swagger-ui').wait_for(timeout=10000)
+            assert 'controllers' in swagger_page.locator('.swagger-ui').inner_text().lower()
+            swagger_page.close()
+
+            # 6. Switch speaker source Sonos -> HA -> Sonos via browser session & test HA connection.
+            sw_ha = page.evaluate("""async () => {
+                const r = await fetch('/api/source', {
+                    method: 'PUT',
+                    headers: {'Content-Type': 'application/json', 'X-Bridge': '1'},
+                    body: JSON.stringify({source: 'ha'})
+                });
+                return {status: r.status, body: await r.json()};
+            }""")
+            assert sw_ha['status'] == 200, sw_ha
+            assert stack.read_config()['backend'] == 'ha'
+
+            ha_test = page.evaluate("""async (url) => {
+                const r = await fetch('/api/home-assistant/test', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'X-Bridge': '1'},
+                    body: JSON.stringify({url})
+                });
+                return {status: r.status, body: await r.json()};
+            }""", ha_url)
+            assert ha_test['status'] == 200 and ha_test['body']['ok'] is True, ha_test
+
+            sw_sonos = page.evaluate("""async () => {
+                const r = await fetch('/api/source', {
+                    method: 'PUT',
+                    headers: {'Content-Type': 'application/json', 'X-Bridge': '1'},
+                    body: JSON.stringify({source: 'sonos'})
+                });
+                return {status: r.status, body: await r.json()};
+            }""")
+            assert sw_sonos['status'] == 200, sw_sonos
+            assert stack.read_config()['backend'] == 'sonos'
+
+            # 7. Test password-disabled mode (commit abce5c2) and re-enabling password.
+            dis = page.evaluate("""async () => {
+                const r = await fetch('/api/password', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'X-Bridge': '1'},
+                    body: JSON.stringify({current: 'BridgePass123!', disable: true})
+                });
+                return {status: r.status, body: await r.json()};
+            }""")
+            assert dis['status'] == 200, dis
+
+            anon_ctx = browser.new_context()
+            anon_page = anon_ctx.new_page()
+            anon_page.route('https://fonts.googleapis.com/**', lambda r: r.fulfill(status=200, body='', content_type='text/css'))
+            anon_page.route('https://fonts.gstatic.com/**', lambda r: r.fulfill(status=200, body=b''))
+            anon_page.goto(base_url, wait_until='domcontentloaded')
+            anon_page.locator('#app:not([hidden])').wait_for(timeout=10000)
+            assert anon_page.locator('#gate').is_hidden()
+
+            reen = anon_page.evaluate("""async () => {
+                const r = await fetch('/api/password', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'X-Bridge': '1'},
+                    body: JSON.stringify({password: 'NewBridgePass999!'})
+                });
+                return {status: r.status, body: await r.json()};
+            }""")
+            assert reen['status'] == 200, reen
+            anon_ctx.close()
+
+            # 8. Revoke Controller API token and confirm 401.
+            page.evaluate("""async () => {
+                await fetch('/api/login', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'X-Bridge': '1'},
+                    body: JSON.stringify({password: 'NewBridgePass999!'})
+                });
+            }""")
+            rev = page.evaluate("""async (tid) => {
+                const r = await fetch(`/api/controller-api-tokens/${tid}/revoke`, {
+                    method: 'POST',
+                    headers: {'X-Bridge': '1'}
+                });
+                return r.status;
+            }""", token_id)
+            assert rev == 200
+
+            st, _, _ = _http_raw(
+                host, port, 'GET', '/api/v1/controllers',
+                headers={'Host': f'{host}:{port}', 'Authorization': f'Bearer {api_token}'},
+            )
+            assert st == 401
+
+            # 9. Verify login rate limiting (5 failures -> 429 on 6th).
+            for attempt in range(5):
+                st, _, _ = _http_raw(
+                    host, port, 'POST', '/api/login',
+                    headers={'Host': f'{host}:{port}', 'Content-Type': 'application/json', 'X-Bridge': '1'},
+                    body=json.dumps({'password': f'wrong-pass-{attempt}'}).encode(),
+                )
+                assert st == 401
+            st, _, _ = _http_raw(
+                host, port, 'POST', '/api/login',
+                headers={'Host': f'{host}:{port}', 'Content-Type': 'application/json', 'X-Bridge': '1'},
+                body=json.dumps({'password': 'NewBridgePass999!'}).encode(),
+            )
+            assert st == 429
+
+            browser.close()
+
+        assert not page_errors, f'Uncaught page errors in Web UI: {page_errors}'
+        assert not console_errors, f'Console errors in Web UI: {console_errors}'
+    finally:
+        stack.stop()
+        ha_server.close()
+        sonos.close()
+
+
+@pytest.mark.fullstack
+def test_webui_controller_network_block_and_controller_remote_udp_protocol(tmp_path: Path):
+    """Verify CR100_NETWORK (192.168.69.0/24) IP block AND real RCV1 HMAC-SHA256 ControllerRemote UDP protocol."""
+    assert ipaddress.ip_address('192.168.69.50') in webui.CR100_NETWORK
+    assert ipaddress.ip_address('192.168.4.38') not in webui.CR100_NETWORK
+
+    # Test ControllerRemote.response() & execute() end-to-end with signed RCV1 binary packets!
+    key1 = '00112233445566778899aabbccddeeff'
+    mac1 = '00:0e:58:cc:00:01'
+    state = {
+        'household': 'Sonos_REMOTE_E2E',
+        'bssid': '02:00:00:00:00:80',
+        'freq': 2412,
+        'controllers': [{'mac': mac1, 'key': key1, 'aid': 1}],
+    }
+    stop_evt = threading.Event()
+    remote = controller_remote.ControllerRemote(lambda: state, stop_evt, lambda *_a: None, timeout=3.0)
+
+    # 1. Controller polls with signed 'P' packet -> idle RCV1C (code=0) ack and remote marks controller supported!
+    poll_pkt = build_remote_packet(key_hex=key1, kind=b'P', seq=1)
+    idle_reply = remote.response(poll_pkt)
+    assert idle_reply is not None and parse_remote_packet(idle_reply, key1)['code'] == 0
+    assert remote.supported(mac1) is True
+
+    # 2. Controller announces update-prompt capability with 'U' packet.
+    upd_pkt = build_remote_packet(key_hex=key1, kind=b'U', seq=2)
+    remote.response(upd_pkt)
+    assert remote.supports_update_prompt(mac1) is True
+
+    # 3. Execute 'rooms' command from background thread while controller polls & acks!
+    outcome = {}
+
+    def run_exec():
+        try:
+            outcome['res'] = remote.execute(mac1, 'rooms')
+        except Exception as exc:
+            outcome['err'] = exc
+
+    t = threading.Thread(target=run_exec, daemon=True)
+    t.start()
+    time.sleep(0.1)
+
+    # Controller polls -> receives signed 'C' command packet!
+    cmd_wire = remote.response(build_remote_packet(key_hex=key1, kind=b'P', seq=3))
+    assert cmd_wire is not None
+    parsed = parse_remote_packet(cmd_wire, key1)
+    assert parsed['kind'] == b'C' and parsed['code'] == controller_remote.ACTIONS['rooms']
+
+    # Controller acknowledges with status=1 (OK)!
+    remote.response(
+        build_remote_packet(key_hex=key1, kind=b'P', seq=4, cmd_id=parsed['cmd_id'], status=1),
+    )
+    t.join(timeout=3.0)
+    assert 'err' not in outcome and outcome.get('res') is not None
+
+    # 4. Tampered HMAC packet MUST be silently dropped!
+    bad_pkt = bytearray(build_remote_packet(key_hex=key1, kind=b'P', seq=5))
+    bad_pkt[-1] ^= 0xFF
+    assert remote.response(bytes(bad_pkt)) is None

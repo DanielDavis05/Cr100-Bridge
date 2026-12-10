@@ -59,6 +59,33 @@ def radio_id(uri):
     return None
 
 
+_SONOS_RADIO_PREFIXES = ('x-rincon-mp3radio://', 'x-rincon-mp3radio:', 'aac://', 'hls-radio://')
+
+
+def _normalize_stream_uri(uri):
+    uri = str(uri or '')
+    for prefix in _SONOS_RADIO_PREFIXES:
+        if uri.startswith(prefix):
+            rest = uri[len(prefix):]
+            return rest if rest.startswith(('http://', 'https://', 'mms://', 'mmsh://')) else 'http://' + rest
+    return uri
+
+
+def _same_stream_uri(actual, expected):
+    if not actual or not expected:
+        return False
+    if actual == expected:
+        return True
+    norm_a, norm_e = _normalize_stream_uri(actual), _normalize_stream_uri(expected)
+    if norm_a == norm_e:
+        return True
+    if actual.startswith(_SONOS_RADIO_PREFIXES) or expected.startswith(_SONOS_RADIO_PREFIXES):
+        strip = lambda u: u.split('://', 1)[1] if '://' in u else u
+        if strip(norm_a) == strip(norm_e):
+            return True
+    return False
+
+
 class RadioImages:
     def __init__(self):
         self.prepare = lambda data: data
@@ -304,54 +331,84 @@ class RadioPlayback:
         except RadioTimeError as error:
             if error.code not in ('unavailable', 'format'): raise
             streams = []
-        fallback = False
+        transcode_fallback = False
         if not streams and self.transcoder is not None and self.transcoder.available:
             # HLS is a container, even when Tune labels its codec "mp3".
             # Older Sonos renderers cannot play MP3-in-HLS; expose supported
             # audio through the same continuous MP3 route as legacy WMA.
             streams = self.catalog.resolve(item_id, formats=('wma', 'hls'))
-            fallback = bool(streams)
+            transcode_fallback = bool(streams)
         if not streams: raise BackendError('No compatible stream is available')
         failure = None
         ordered = list(enumerate(streams))
         ordered = ordered[start_index % len(ordered):] + ordered[:start_index % len(ordered)]
         for stream_index, stream in ordered:
-            url = item_value(stream, 'url')
-            if not url or not url.startswith(('http://', 'https://', 'mms://', 'mmsh://')): continue
-            stream_format = item_value(stream, 'format') or urllib.parse.urlsplit(url).path.rsplit('.', 1)[-1].lower()
-            convert = fallback and stream_format not in formats
+            raw_url = item_value(stream, 'url')
+            if not raw_url or not raw_url.startswith(('http://', 'https://', 'mms://', 'mmsh://')): continue
+            stream_format = item_value(stream, 'format') or urllib.parse.urlsplit(raw_url).path.rsplit('.', 1)[-1].lower()
+            convert = transcode_fallback and stream_format not in formats
+            wants_https_proxy = bool(room and getattr(room, 'radio_proxy_https', lambda: False)()
+                                     and raw_url.startswith('https://')
+                                     and self.transcoder is not None and self.transcoder.available)
+            used_transcoder = False
             try:
                 with transport_lock:
                     with self.lock:
                         if not self._request_current(player.config.udn, generation):
                             raise BackendError('Radio selection was superseded')
+                    play_url = raw_url
                     # prepare() revokes a previous source of the same identity;
                     # prepare only the alternative being attempted right now.
-                    if convert: url = self.transcoder.prepare(url, identity=generation)
-                    md = self.station_metadata(item, url, stream_format='mp3' if convert else stream_format)
-                    policy_args = {'InstanceID': '0', 'CurrentURI': radio_uri(item_id),
-                                   'CurrentURIMetaData': md}
-                    before = getattr(self.household, 'before_playback_action', None)
-                    if room is not None and callable(before):
-                        intercepted, _ = before(room, 'AVTransport', 'SetAVTransportURI', policy_args)
-                        if intercepted is not None:
-                            raise BackendError('Another playback policy intercepted Radio selection')
-                    if room is not None:
-                        if item_value(item, 'kind') == 'episode':
-                            room.play_item(self._episode_node(player, item, url))
-                        else: room.play_radio(url, md)
-                    else:
+                    if convert:
+                        play_url = self.transcoder.prepare(raw_url, identity=generation)
+                        used_transcoder = True
+                    elif wants_https_proxy:
+                        try:
+                            play_url = self.transcoder.prepare(raw_url, identity=generation)
+                            used_transcoder = True
+                        except RadioTranscodeError:
+                            play_url = raw_url
+
+                    def _start(target_url, is_transcoded):
+                        md = self.station_metadata(item, target_url, stream_format='mp3' if is_transcoded else stream_format)
+                        policy_args = {'InstanceID': '0', 'CurrentURI': radio_uri(item_id),
+                                       'CurrentURIMetaData': md}
+                        before = getattr(self.household, 'before_playback_action', None)
+                        if room is not None and callable(before):
+                            intercepted, _ = before(room, 'AVTransport', 'SetAVTransportURI', policy_args)
+                            if intercepted is not None:
+                                return None, md, policy_args
+                        if room is not None:
+                            if item_value(item, 'kind') == 'episode':
+                                play_ep = getattr(room, 'play_episode', None)
+                                played = play_ep(self._episode_node(player, item, target_url)) if callable(play_ep) else room.play_item(self._episode_node(player, item, target_url))
+                            else:
+                                played = room.play_radio(target_url, md)
+                            return (played or target_url), md, policy_args
                         player.state.transport = 'PLAYING'
-                    session = RadioSession(player.config.udn, item_id, item, url,
+                        return target_url, md, policy_args
+
+                    try:
+                        played_uri, md, policy_args = _start(play_url, used_transcoder)
+                    except BackendError:
+                        if room is not None and not used_transcoder and self.transcoder is not None and self.transcoder.available:
+                            play_url = self.transcoder.prepare(raw_url, identity=generation)
+                            used_transcoder = True
+                            played_uri, md, policy_args = _start(play_url, True)
+                        else:
+                            raise
+                    if played_uri is None:
+                        raise BackendError('Another playback policy intercepted Radio selection')
+                    session = RadioSession(player.config.udn, item_id, item, play_url,
                                            generation=generation, started=self.clock(),
                                            title=item_value(item, 'title'), duration=item_value(item, 'duration', None),
                                            finite=item_value(item, 'kind') == 'episode')
                     session.stream_index, session.retries = stream_index, retry_count
                     data = item_data(item)
                     session.program = data.get('current_track', '')
-                    fallback = data.get('logo') or data.get('image') or item_value(item, 'image') or 'radio:fallback'
-                    session.art = self.art.path_for(fallback, revision='station:' + item_id)
-                    session.backend_uri = url
+                    art_fallback = data.get('logo') or data.get('image') or item_value(item, 'image') or 'radio:fallback'
+                    session.art = self.art.path_for(art_fallback, revision='station:' + item_id)
+                    session.backend_uri = played_uri
                     session.profile_pending = True
                     with self.lock:
                         if not self._request_current(player.config.udn, generation):
@@ -376,7 +433,7 @@ class RadioPlayback:
                 return session.generation
             except (BackendError, ValueError, RadioTranscodeError) as error:
                 failure = error
-                if convert: self.transcoder.stop(generation)
+                if used_transcoder and self.transcoder is not None: self.transcoder.stop(generation)
                 with self.lock:
                     if not self._request_current(player.config.udn, generation): break
         raise BackendError('Station playback failed: %s' % (failure or 'no supported stream'))
@@ -515,7 +572,7 @@ class RadioPlayback:
         room = self.room(session.room)
         if room is None: return
         actual = self.backend_uri(room)
-        if actual and actual not in (session.stream, session.backend_uri) and not session.finite:
+        if actual and not (_same_stream_uri(actual, session.stream) or _same_stream_uri(actual, session.backend_uri)) and not session.finite:
             if self.clock() - session.started > 8: self.cancel(session.room, expected=session)
             return  # Never display metadata belonging to the previous source.
         if session.finite:
@@ -523,7 +580,7 @@ class RadioPlayback:
             attributes = getattr(room, 'attributes', {})
             track_uri = avt.get('CurrentTrackURI', '') if isinstance(avt, dict) else ''
             if not track_uri and isinstance(attributes, dict): track_uri = attributes.get('media_content_id', '')
-            if track_uri and track_uri != session.stream:
+            if track_uri and not (_same_stream_uri(track_uri, session.stream) or _same_stream_uri(track_uri, session.backend_uri)):
                 if self.clock() - session.started > 2: self.cancel(session.room, expected=session)
                 return  # A following queued song must not overwrite this episode's bookmark.
         track = room.track()

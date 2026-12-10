@@ -19,7 +19,7 @@ import xml.etree.ElementTree as ET
 
 BASE_URL = 'https://opml.radiotime.com/'
 USER_AGENT = 'cr100-bridge-radio/1.0'
-PLACEHOLDER_NAMES = ('notcompatible.', 'nostream.', 'notavailable.', 'georestricted.')
+PLACEHOLDER_NAMES = ('notcompatible.', 'nostream.', 'notavailable.', 'georestricted.', 'disabled.')
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
@@ -428,7 +428,12 @@ class RadioTimeClient:
         """Public ZIP lookup is separate from RadioTime's coordinate-only local API."""
         if not re.fullmatch(r'\d{5}', str(zipcode)):
             raise ValueError('Enter a five-digit U.S. ZIP code')
-        _, _, payload = self._raw('https://api.zippopotam.us/us/' + str(zipcode), max_bytes=65536)
+        try:
+            _, _, payload = self._raw('https://api.zippopotam.us/us/' + str(zipcode), max_bytes=65536)
+        except RadioTimeError as error:
+            if error.status == 404:
+                raise RadioTimeError('ZIP code %s was not found' % zipcode, 'not_found', 404) from error
+            raise
         data = _parse(payload)
         places = data.get('places') or []
         if not places:

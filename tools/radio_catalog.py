@@ -133,6 +133,7 @@ class RadioCatalog:
         self._items = collections.OrderedDict()
         self._views = collections.OrderedDict()
         self._cursor_chains = collections.OrderedDict()
+        self._language_labels = {}
         self._directory_revision = self.store.snapshot()['radio_directory_update_id']
 
     def _sync_revision(self, state=None):
@@ -193,8 +194,18 @@ class RadioCatalog:
         title = str(row.get('text') or row.get('name') or row.get('title') or '')
         target = row.get('URL') or row.get('url') or ''
         guide = str(row.get('guide_id') or '')
-        if not guide:
-            parsed_id = dict(parse_qsl(urlsplit(target).query)).get('id', '')
+        parsed = urlsplit(target)
+        query = dict(parse_qsl(parsed.query))
+        endpoint = parsed.path.rsplit('/', 1)[-1].lower()
+        subview = (
+            row.get('key') in ('liveShow', 'streams', 'nowplaying', 'schedule', 'related')
+            or query.get('c') in ('sbrowse', 'ebrowse', 'nowplaying', 'schedule', 'related')
+            or endpoint in ('describe.ashx', 'options.ashx')
+        )
+        if subview and row.get('type') != 'audio':
+            guide = ''
+        elif not guide:
+            parsed_id = query.get('id', '')
             if re.fullmatch(r'[spt]\d+', parsed_id):
                 guide = parsed_id
         metadata = copy.deepcopy(row)
@@ -274,6 +285,11 @@ class RadioCatalog:
             if item and item.id not in seen and item.id not in previous_ids:
                 seen.add(item.id)
                 result.append(item)
+        if flatten_stations and any(item.kind == 'station' for item in result):
+            stations = [item for item in result if item.kind == 'station']
+            others = [item for item in result if item.kind != 'station' and not item.metadata.get('cursor')]
+            cursors = [item for item in result if item.metadata.get('cursor')]
+            result = stations + others + cursors
         with self.lock:
             previous['ids'].update(item.id for item in result if item.kind in ('station', 'show', 'episode'))
         return result
@@ -317,7 +333,11 @@ class RadioCatalog:
             guide = row.get('guide_id') or dict(parse_qsl(urlsplit(row.get('URL', '')).query)).get('filter')
             if guide and re.fullmatch(r'l\d+', guide) and guide not in seen:
                 seen.add(guide)
-                result.append({'id': guide, 'label': row.get('text') or guide})
+                label = row.get('text') or guide
+                result.append({'id': guide, 'label': label})
+        if result:
+            with self.lock:
+                self._language_labels.update({choice['id']: choice['label'] for choice in result})
         return sorted(result, key=lambda choice: choice['label'].casefold())
 
     def validate_language(self, identity):
@@ -368,7 +388,10 @@ class RadioCatalog:
                     for row in outlines(response.body)
                     if row.get('key') in ('nowplaying', 'schedule', 'related') and row.get('URL')]
         if object_id in ROOT_REMOTE:
-            response = self.client.browse(**dict(ROOT_REMOTE[object_id], **self._browse_params()))
+            params = dict(ROOT_REMOTE[object_id])
+            if object_id != 'language':
+                params.update(self._browse_params())
+            response = self.client.browse(**params)
             items = self._convert(response)
             if object_id in ('music', 'talk', 'sports'):
                 # These are taxonomy links; station/editorial collection contents
@@ -411,6 +434,13 @@ class RadioCatalog:
                     and not payload.get('section') and settings['station_order'] == 'popular'):
                 response = self._popular_response(response)
             items = self._convert(response, payload.get('section'), chain=payload.get('chain'))
+            if query.get('pivot') == 'name' and not query.get('filter'):
+                station_buckets = {item.title for item in items
+                                   if dict(parse_qsl(urlsplit(item.url).query)).get('filter', '').startswith('s:')}
+                if station_buckets:
+                    items = [item for item in items
+                             if not (item.title in station_buckets
+                                     and dict(parse_qsl(urlsplit(item.url).query)).get('filter', '').startswith('p:'))]
             # Local broadcast sections preserve frequency ordering; this works
             # on both '88.5 | Name' and older 'Name 88.5' labels.
             with self.lock:
@@ -426,7 +456,7 @@ class RadioCatalog:
                 extras = []
                 supplied = {item.metadata.get('key') for item in items}
                 if settings['station_order'] == 'name' and not query.get('filter'):
-                    response = self.client.request(url, dict(pivot='name'))
+                    response = self.client.request(url, dict(pivot='name', filter='s'))
                     return self._convert(response)
                 # Only expose axes the API actually advertised in this response.
                 # Original raw section wrappers can contain those links.
@@ -525,6 +555,24 @@ class RadioCatalog:
         self.store.add_search(query)
         # Hosts are associated-program matches, not invented host-profile rows.
         if kind == 'hosts':
+            q = query.strip().casefold()
+            tokens = [t for t in re.findall(r'\w+', q) if len(t) > 1] or ([q] if q else [])
+
+            def host_rank(item):
+                title_text = item.title.casefold()
+                bio_text = ' '.join(str(v) for v in (
+                    item.artist,
+                    item.description,
+                    item.metadata.get('subtext', ''),
+                    item.metadata.get('current_artist', ''),
+                    item.metadata.get('hosts', ''),
+                ) if v).casefold()
+                phrase_bio = bool(q and q in bio_text)
+                token_hits = sum(1 for t in tokens if t in bio_text)
+                title_match = bool(q and q in title_text)
+                return (0 if phrase_bio else 1, -token_hits, 1 if title_match else 0)
+
+            items.sort(key=host_rank)
             for item in items:
                 item.metadata.update(search_type='hosts', host_query=query)
         if type(start) is not int or type(count) is not int or start < 0 or count < 0:
@@ -639,9 +687,33 @@ class RadioCatalog:
         result = [RadioItem('settings:location', 'Local Radio Location', 'folder', metadata={'setting': 'location'}),
                   RadioItem('station-info', 'Station Information', 'folder')]
         choices = {'station_order': ('popular', 'name', 'provider'), 'quality': ('auto', 'best', 'low')}
+        labels = {
+            'station_order': {'popular': 'Most Popular', 'name': 'By Name', 'provider': 'Provider Order'},
+            'quality': {'auto': 'Auto', 'best': 'Best Available', 'low': 'Low Bandwidth'},
+        }
         for key, title in values:
             value = settings[key]
-            result.append(RadioItem('settings:' + key, '%s: %s' % (title, 'On' if value is True else 'Off' if value is False else value or 'Controller language'),
+            if value is True:
+                display = 'On'
+            elif value is False:
+                display = 'Off'
+            elif key == 'preferred_language':
+                if not value:
+                    display = 'Controller Language'
+                else:
+                    with self.lock:
+                        cached = self._language_labels.get(value)
+                    if not cached and isinstance(value, str) and re.fullmatch(r'l\d+', value):
+                        try:
+                            self.language_choices()
+                        except RadioTimeError:
+                            pass
+                        with self.lock:
+                            cached = self._language_labels.get(value)
+                    display = cached or value
+            else:
+                display = labels.get(key, {}).get(value, value)
+            result.append(RadioItem('settings:' + key, '%s: %s' % (title, display),
                                     'folder', metadata={'setting': key, 'value': value,
                                                         'choices': list(choices.get(key, (False, True) if type(value) is bool else ())) }))
         for action, title in [('refresh', 'Refresh Radio'), ('clear_history', 'Clear History'),
@@ -708,6 +780,8 @@ class RadioCatalog:
         if identity.startswith('settings-action:'):
             action = identity[len('settings-action:'):]
             if action == 'enter_zip':
+                if value is None or not str(value).strip():
+                    raise ValueError('Enter a five-digit U.S. ZIP code')
                 return self.set_zip(value)
             return self.apply_setting(action)
         raise ValueError('Unknown Radio action')

@@ -96,7 +96,7 @@ def add_root():
     c.add(setmember(var('child'), 'populateChildren', var('RadioUI_populateRoot')))
     c.add(setmember(var('child'), 'async', literal(True)))
     c.add(setmember(var('child'), 'softbuttonPolicies', array([var('SB_inherit'), literal(None), var('SB_radioFavorites')])))
-    c.add(setmember(var('child'), 'softbuttonScrollPolicies', array([literal(None), var('SBS_setLocation'), literal(None)])))
+    c.add(setmember(var('child'), 'softbuttonScrollPolicies', array([literal(None), var('SBS_setLocation'), var('SB_radioFavorites')])))
     c.add(discard(call(var('pArray'), 'push', var('child')))).label('done').add(ret(literal(None)))
     return c.bytes()
 

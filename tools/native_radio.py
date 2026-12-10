@@ -58,7 +58,7 @@ def radio_uri(identity):
 def is_radio_uri(uri):
     if uri.startswith((RADIO_URI_PREFIX, 'x-cr100-radio:')):
         return True
-    if not uri.startswith(('x-sonosapi-stream:', 'x-sonosapi-radio:', 'x-sonos-http:', 'x-sonosapi-rtrecent:')):
+    if not uri.startswith(('x-sonosapi-stream:', 'x-sonosapi-radio:', 'x-sonos-http:', 'x-sonosapi-rtrecent:', 'x-sonosapi-show:')):
         return False
     return parse_qs(urlsplit(uri).query).get('sid') == [str(SERVICE_ID)]
 
@@ -153,7 +153,7 @@ class NativeRadioService(SmapiService):
 
     def get_metadata(self, args):
         index, count = self._paging(args)
-        identity = canonical_id(args.get('id') or '0')
+        identity = self._catalog_identity(canonical_id(args.get('id') or '0'))
         if identity == '0':
             # The native Radio provider injects Favorites Stations/Shows, Search
             # and Local Radio itself. The guarded SWF adapter groups them into
@@ -195,12 +195,15 @@ class NativeRadioService(SmapiService):
             # The original picker closes on a non-generic-container class.
             # A nonplayable, nonenumerable genre collection supplies that stock
             # selection contract without fabricating an audio station.
-            regions = [RadioItem(region, self._picker_labels.get(region, region), 'location')]
+            head = getattr(response, 'head', None) or {}
+            title = self._picker_labels.get(region) or str(head.get('title') or '') or region
+            regions = [RadioItem(region, title, 'location')]
         return SimpleNamespace(items=regions[index:index+count], total=len(regions))
 
     def entry(self, item, wrap=True):
         kind, identity, metadata = _kind(item), _identity(item), _value(item, 'metadata', {}) or {}
-        item_id = _native_id(identity)
+        # CR100's native show-favorite writer splits SMAPI IDs at the first ':', so expose bare p<id> on SMAPI.
+        item_id = identity.split(':', 1)[1] if (kind == 'show' and re.fullmatch(r'show:p\d+', identity)) else _native_id(identity)
         title = _value(item, 'title')
         art = self.image_uri(item)
         art_field = '<albumArtURI>%s</albumArtURI>' % text(art) if art else ''
@@ -239,9 +242,10 @@ class NativeRadioService(SmapiService):
                 raise LookupError('Choose a station or episode')
             return '<getMediaURIResult>%s</getMediaURIResult>' % text(radio_uri(_identity(item)))
         if method in ('createItem', 'deleteItem'):
-            identity = canonical_id(args.get('favorite') if method == 'createItem' else args.get('id'))
-            if method == 'createItem' and not identity:
-                identity = canonical_id(args.get('id'))
+            raw_id = args.get('favorite') if method == 'createItem' else args.get('id')
+            if method == 'createItem' and not raw_id:
+                raw_id = args.get('id')
+            identity = self._catalog_identity(canonical_id(raw_id))
             if method == 'createItem':
                 if identity.startswith(('settings-apply:', 'settings-action:')):
                     self.catalog.apply_action(identity)
@@ -257,6 +261,7 @@ class NativeRadioService(SmapiService):
         result = []
         for item in items:
             identity, kind = _identity(item), _kind(item)
+            is_fav_show = bool(favorite and kind == 'show')
             container = kind in ('folder', 'show', 'action', 'message')
             object_id = _native_id(identity, parent if favorite else '')
             upnp_class = ('object.container.radioShow' if kind == 'show' else
@@ -270,7 +275,16 @@ class NativeRadioService(SmapiService):
             if _value(item, 'album'): fields.append('<upnp:album>%s</upnp:album>' % text(_value(item, 'album')))
             art = self.image_uri(item)
             if art: fields.append('<upnp:albumArtURI>%s</upnp:albumArtURI>' % text(art))
-            if not container:
+            if is_fav_show:
+                meta = _value(item, 'metadata', {}) or {}
+                raw_show_res = str(meta.get('_native_show_res') or '')
+                if re.fullmatch(r'x-sonosapi-show:F[0-9a-fA-F]{8}[^:]+', raw_show_res):
+                    show_res = raw_show_res
+                else:
+                    show_wire = identity.split(':', 1)[1] if re.fullmatch(r'show:p\d+', identity) else identity
+                    show_res = 'x-sonosapi-show:F00080000%s' % quote(show_wire + ':favorite', safe='')
+                fields.append('<res protocolInfo="x-sonosapi-show:*:*:*">%s</res>' % text(show_res))
+            elif not container:
                 uri = radio_uri(identity)
                 fields.append('<res protocolInfo="x-rincon-mp3radio:*:*:*">%s</res>' % text(uri))
             tag = 'container' if container else 'item'
@@ -295,7 +309,14 @@ class NativeRadioService(SmapiService):
         if identity in existing:
             from content import ContentError
             raise ContentError(803, 'This Radio favorite already exists')
-        self.catalog.favorite(identity)
+        entry = item.as_dict() if hasattr(item, 'as_dict') else copy.deepcopy(item)
+        if expected == 'show' and resources[0]:
+            entry.setdefault('metadata', {})['_native_show_res'] = resources[0]
+            if hasattr(item, 'metadata') and isinstance(item.metadata, dict):
+                item.metadata['_native_show_res'] = resources[0]
+            elif isinstance(item, dict):
+                item.setdefault('metadata', {})['_native_show_res'] = resources[0]
+        self.store.add_favorite(entry)
         self.on_change({'ContentDirectory'})
         folder = args['ContainerID']
         return {'ObjectID': _native_id(identity, folder), 'Result': self.didl([item], folder, favorite=True)}
@@ -304,7 +325,7 @@ class NativeRadioService(SmapiService):
         """Return (SOAP outputs, changed-services) or None for unrelated actions."""
         if service == 'ContentDirectory':
             object_id = str(args.get('ObjectID', ''))
-            if action == 'Browse' and object_id.startswith('R:0'):
+            if action == 'Browse' and object_id.startswith(('R:0', 'radio:', 'show:')):
                 identity = canonical_id(object_id)
                 flag = args.get('BrowseFlag', 'BrowseDirectChildren')
                 index = max(0, int(args.get('StartingIndex', 0)))
@@ -336,8 +357,13 @@ class NativeRadioService(SmapiService):
         if identity.startswith('S') and re.match(r'S[0-9a-fA-F]{8}', identity):
             identity = identity[1:]
         identity = re.sub(r'^[0-9a-fA-F]{8}', '', identity)
-        identity = unquote(identity.removesuffix(':browse'))
-        return canonical_id(identity)
+        identity = unquote(identity)
+        for suffix in (':browse', ':favorite'):
+            identity = identity.removesuffix(suffix)
+        identity = canonical_id(identity)
+        if re.fullmatch(r'[spt]\d+', identity):
+            return {'s': 'station:', 'p': 'show:', 't': 'episode:'}[identity[0]] + identity
+        return identity
 
     @staticmethod
     def _wire_parts(value):

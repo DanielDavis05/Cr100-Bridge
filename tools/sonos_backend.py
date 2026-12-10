@@ -79,6 +79,7 @@ class Speaker:
         self.audio_in = {'connected': False, 'name': 'Line-In', 'icon': ''}
         self.audio_subscription = None
         self.audio_checked = False
+        self.software, self.sw_gen = '', ''
 
     @property
     def healthy(self):
@@ -226,6 +227,8 @@ class SonosBackend(Backend):
                 elif (speaker.base, speaker.name) != (zone['base'], zone['name']):
                     if speaker.base != zone['base']: added.append(speaker)   # moved: subscribe there
                     speaker.base, speaker.name = zone['base'], zone['name']; changed = True
+                if zone.get('software'): speaker.software = zone['software']
+                if zone.get('sw_gen'): speaker.sw_gen = zone['sw_gen']
         for speaker in removed:
             for subscription in speaker.subscriptions: self.listener.unsubscribe(subscription)
             if speaker.audio_subscription: self.listener.unsubscribe(speaker.audio_subscription)
@@ -826,11 +829,31 @@ class SonosRoom(NativeSettingsRoom):
             self.replace_queue(uri, metadata)
 
     def play_radio(self, uri, metadata=''):
+        if uri.startswith('http://'):
+            uri = 'x-rincon-mp3radio://' + uri[len('http://'):]
         self.transport_call('SetAVTransportURI', [('CurrentURI', uri), ('CurrentURIMetaData', metadata)])
         self.transport_call('Play', [('Speed', 1)])
+        return uri
+
+    def radio_proxy_https(self):
+        """Proactively proxy HTTPS streams for S1 Sonos firmware lacking modern TLS."""
+        speaker = self.coordinator
+        if not speaker:
+            return False
+        if speaker.sw_gen == '1':
+            return True
+        software = speaker.software or (self.backend.identity_inventory.identity(speaker.uuid) or {}).get('software', '')
+        match = re.match(r'(\d+)\.', str(software))
+        return bool(match and int(match.group(1)) <= 57)
 
     def radio_formats(self):
         return ('mp3', 'aac', 'wma')
+
+    def play_episode(self, node):
+        uri, metadata = self.item_uri(node)
+        self.transport_call('SetAVTransportURI', [('CurrentURI', uri), ('CurrentURIMetaData', metadata)])
+        self.play()
+        return uri
 
     def enqueue_item(self, node, as_next=False):
         uri, metadata = self.item_uri(node)

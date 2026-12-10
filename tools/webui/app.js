@@ -142,7 +142,12 @@ function duration(seconds) {
 
 const clock = (epoch) => new Date(epoch * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
-class ApiError extends Error {}
+class ApiError extends Error {
+  constructor(message, status = 0) {
+    super(message);
+    this.status = status;
+  }
+}
 
 async function api(method, path, body) {
   const options = { method, headers: { 'X-Bridge': '1' }, credentials: 'same-origin' };
@@ -159,9 +164,9 @@ async function api(method, path, body) {
   const data = await response.json().catch(() => ({}));
   if (response.status === 401 && !path.startsWith('/api/login') && !path.startsWith('/api/session')) {
     showGate(false);
-    throw new ApiError('Sign in again to continue.');
+    throw new ApiError('Sign in again to continue.', 401);
   }
-  if (!response.ok) throw new ApiError(data.error || `The bridge answered ${response.status}.`);
+  if (!response.ok) throw new ApiError(data.error || `The bridge answered ${response.status}.`, response.status);
   return data;
 }
 
@@ -323,6 +328,7 @@ const views = {};
 let current = null;
 let dirty = false;
 let pollTimer = null;
+let viewToken = 0;
 
 function setDirty(value) { dirty = value; }
 window.addEventListener('beforeunload', (event) => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
@@ -336,7 +342,9 @@ async function show(name) {
     return;
   }
   setDirty(false);
+  const token = ++viewToken;
   clearInterval(pollTimer);
+  pollTimer = null;
   current = name;
   const view = views[name];
   $('#title').textContent = view.title;
@@ -345,13 +353,15 @@ async function show(name) {
     if (a.dataset.view === name) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
   const main = $('#view');
-  main.innerHTML = '<p class="lede">Loading…</p>';
+  const stage = el('<div class="view-stage"><p class="lede">Loading…</p></div>');
+  main.replaceChildren(stage);
   softkeys([null, null, null]);
   try {
-    await view.open(main);
+    await view.open(stage);
   } catch (error) {
+    if (token !== viewToken || !stage.isConnected) return;
     if (!$('#gate').hidden) return;   // signed out: the sign-in screen owns the soft keys
-    main.innerHTML = `<div class="popup"><h3>Could not load this page</h3><p>${escapeHtml(error.message)}</p></div>`;
+    stage.innerHTML = `<div class="popup"><h3>Could not load this page</h3><p>${escapeHtml(error.message)}</p></div>`;
     softkeys([{ label: 'Try again', run: () => show(name) }, null, null]);
   }
 }
@@ -361,6 +371,7 @@ views.speakers = {
   title: 'Speakers',
   async open(main) {
     let data = await api('GET', '/api/speakers');
+    if (!main.isConnected) return;
     const rows = data.speakers.map((s) => ({ ...s, airplay: Boolean(s.airplay) }));
     let library = data.library || '';
     const airplayDefaults = (info) => ({
@@ -532,6 +543,7 @@ views.speakers = {
     };
 
     const changed = () => {
+      if (!main.isConnected) return;
       const isDirty = saved() !== baseline;
       setDirty(isDirty);
       softkeys([
@@ -554,13 +566,14 @@ views.speakers = {
     };
 
     render();
+    if (!main.isConnected) return;
     let refreshing = false;
     pollTimer = setInterval(async () => {
-      if (refreshing || document.hidden || current !== 'speakers' || dirty || main.contains(document.activeElement)) return;
+      if (refreshing || document.hidden || current !== 'speakers' || !main.isConnected || dirty || main.contains(document.activeElement)) return;
       refreshing = true;
       try {
         const fresh = await api('GET', '/api/speakers');
-        if (current !== 'speakers' || dirty || main.contains(document.activeElement) || JSON.stringify(fresh) === JSON.stringify(data)) return;
+        if (current !== 'speakers' || !main.isConnected || dirty || main.contains(document.activeElement) || JSON.stringify(fresh) === JSON.stringify(data)) return;
         data = fresh;
         rows.splice(0, rows.length, ...data.speakers.map((speaker) => ({ ...speaker, airplay: Boolean(speaker.airplay) })));
         library = data.library || '';
@@ -1436,8 +1449,9 @@ views.controllers = {
       render(data);
     };
     await refresh();
+    if (!main.isConnected) return;
     softkeys([{ label: 'Refresh', run: refresh }, null, null]);
-    pollTimer = setInterval(() => { if (!document.hidden && current === 'controllers') refresh(true).catch(() => {}); }, 3000);
+    pollTimer = setInterval(() => { if (!document.hidden && current === 'controllers' && main.isConnected) refresh(true).catch(() => {}); }, 3000);
   },
 };
 
@@ -1723,6 +1737,7 @@ views.spotify = {
   title: 'Spotify',
   async open(main) {
     const data = await api('GET', '/api/spotify');
+    if (!main.isConnected) return;
     let menuDirty = false, menuEditor = null, playbackConnected = !!data.autoplay_connected;
     main.innerHTML = '';
     main.append(el('<p class="lede">Spotify Premium is required.</p>'));
@@ -1808,6 +1823,7 @@ views.spotify = {
       client_id: clientId.value.trim(), autoplay: $('#sp-autoplay', playback).checked });
     const baseline = JSON.stringify(values());
     const update = () => {
+      if (!main.isConnected) return;
       const isDirty = JSON.stringify(values()) !== baseline;
       setDirty(isDirty || menuDirty);
       softkeys([
@@ -1844,6 +1860,7 @@ views.source = {
   title: 'Speaker source',
   async open(main) {
     const data = await api('GET', '/api/source');
+    if (!main.isConnected) return;
     const labels = Object.fromEntries(data.sources.map((s) => [s.name, s.label]));
     let chosen = data.source;
     main.innerHTML = '';
@@ -1896,6 +1913,7 @@ views.source = {
     };
 
     const update = () => {
+      if (!main.isConnected) return;
       const isDirty = chosen !== data.source || JSON.stringify([haValues(), sonosValues()]) !== baseline;
       setDirty(isDirty);
       softkeys([
@@ -1939,6 +1957,7 @@ views.radio = {
   title: 'Radio',
   async open(main) {
     const data = await api('GET', '/api/radio');
+    if (!main.isConnected) return;
     const s = data.settings;
     const place = s.location?.label || s.location?.name || '';
     main.innerHTML = `<div class="radio-page">
@@ -2015,8 +2034,11 @@ views.radio = {
       baseline = snapshot(); setDirty(false); keys(); toast('Saved', 'Radio preferences updated.');
     };
     const act = async (command, body) => { await api('POST', '/api/radio/' + command, body); setDirty(false); await show('radio'); };
-    const keys = () => softkeys([{ label: 'Refresh Radio', run: () => act('refresh', {}) }, null,
-      { label: 'Save changes', disabled: !dirty, run: save }]);
+    const keys = () => {
+      if (!main.isConnected) return;
+      softkeys([{ label: 'Refresh Radio', run: () => act('refresh', {}) }, null,
+        { label: 'Save changes', disabled: !dirty, run: save }]);
+    };
     baseline = snapshot();
     const changed = () => { setDirty(snapshot() !== baseline); keys(); };
     form.addEventListener('input', changed);
@@ -2148,7 +2170,17 @@ views.radio = {
       $('.edit', row).addEventListener('click', (event) => editStation(item, event.currentTarget));
       $('.delete', row).addEventListener('click', async () => {
         if (!confirm(`Delete ${item.title}?`)) return;
-        try { await act('custom', { operation: 'delete', id: item.id }); } catch (e) { toast('Not deleted', e.message, true); }
+        try {
+          await act('custom', { operation: 'delete', id: item.id });
+        } catch (e) {
+          if (e instanceof ApiError && (e.status === 400 || e.status === 409) && /alarm/i.test(e.message)) {
+            if (!confirm(`${e.message}\n\nDisable its alarms and delete ${item.title}?`)) return;
+            try { await act('custom', { operation: 'delete', id: item.id, disable_alarms: true }); }
+            catch (e2) { toast('Not deleted', e2.message, true); }
+            return;
+          }
+          toast('Not deleted', e.message, true);
+        }
       });
       custom.append(row);
     }
@@ -2185,6 +2217,7 @@ views.alarms = {
   title: 'Alarms',
   async open(main) {
     const data = await api('GET', '/api/alarms');
+    if (!main.isConnected) return;
     const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const roomName = (key) => data.rooms.find((room) => room.key === key || room.udn === key)?.name || 'Unavailable room';
     main.innerHTML = `<div class="alarm-list" id="alarm-list"></div>
@@ -2286,7 +2319,7 @@ views.alarms = {
       });
       list.append(card);
     }
-    softkeys([{ label: 'Refresh', run: refresh }, null, { label: 'Add alarm', run: () => editor() }]);
+    if (main.isConnected) softkeys([{ label: 'Refresh', run: refresh }, null, { label: 'Add alarm', run: () => editor() }]);
   },
 };
 
@@ -2421,16 +2454,19 @@ views.bridge = {
       });
     });
     refreshBridge().catch((error) => { updateError.textContent = error.message; });
-    pollTimer = setInterval(() => {
-      if (!document.hidden && $('#gate').hidden && current === 'bridge' && !busy && phases[bridge?.update?.status]) {
-        refreshBridge().catch(() => {});
-      }
-    }, 2000);
+    if (main.isConnected) {
+      pollTimer = setInterval(() => {
+        if (!document.hidden && $('#gate').hidden && current === 'bridge' && main.isConnected && !busy && phases[bridge?.update?.status]) {
+          refreshBridge().catch(() => {});
+        }
+      }, 2000);
+    }
 
     const passwordSection = el('<div id="pw-section"></div>');
     main.append(passwordSection);
     let passwordDisabled = false;
     const renderPassword = () => {
+      if (!main.isConnected) return;
       passwordSection.replaceChildren();
       if (passwordDisabled) {
         const form = el(`<form class="popup"><h3>Bridge password</h3>
@@ -2450,7 +2486,7 @@ views.bridge = {
           } catch (e) { error.textContent = e.message; }
         };
         form.addEventListener('submit', (event) => { event.preventDefault(); enable(); });
-        if (current === 'bridge') softkeys([null, null, { label: 'Set password', run: enable }]);
+        if (current === 'bridge' && main.isConnected) softkeys([null, null, { label: 'Set password', run: enable }]);
         return;
       }
       const form = el(`<form class="popup"><h3>Bridge password</h3>
@@ -2491,12 +2527,13 @@ views.bridge = {
       };
       form.addEventListener('submit', (event) => { event.preventDefault(); change(); });
       $('#pw-disable', form).addEventListener('click', disable);
-      if (current === 'bridge') {
+      if (current === 'bridge' && main.isConnected) {
         softkeys([{ label: 'Sign out', run: async () => { await api('POST', '/api/logout'); showGate(false); } }, null,
           { label: 'Change password', run: change }]);
       }
     };
     const session = await api('GET', '/api/session').catch(() => ({ password_disabled: false }));
+    if (!main.isConnected) return;
     passwordDisabled = Boolean(session.password_disabled);
     renderPassword();
 
