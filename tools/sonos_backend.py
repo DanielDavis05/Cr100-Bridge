@@ -897,6 +897,61 @@ class SonosRoom(NativeSettingsRoom):
             return up_next.add(self, uri, as_next)
         return self._enqueue_provider_plan(self.backend.playback_adapters.prepare(uri, kind), as_next)
 
+    def _enqueue_native_plan(self, plan, as_next=False):
+        try:
+            return self._enqueue_provider_plan(plan.candidates, as_next)
+        except BackendError as error:
+            # A timeout may mean the speaker already committed the entire album.
+            if not sonos_upnp.container_rejected(error) or not callable(plan.expand_tracks):
+                raise
+            expanded = plan.expand_tracks()
+            if not expanded:
+                raise
+            first_result = None
+            added = 0
+            last_length = '0'
+            insert_pos = (number(self.avt.get('CurrentTrack')) + 1) if as_next and self.playing_queue() else 0
+            for offset, item in enumerate(expanded):
+                if as_next and insert_pos:
+                    res = self.transport_call('AddURIToQueue', [
+                        ('EnqueuedURI', item.uri), ('EnqueuedURIMetaData', item.metadata),
+                        ('DesiredFirstTrackNumberEnqueued', insert_pos + offset),
+                        ('EnqueueAsNext', 1 if offset == 0 else 0)])
+                    self.queue_edited()
+                    result = {k: res[k] for k in ('FirstTrackNumberEnqueued', 'NumTracksAdded', 'NewQueueLength')
+                              if k in res}
+                else:
+                    result = self.add_to_queue(item.uri, item.metadata, as_next=False)
+                if first_result is None:
+                    first_result = result.get('FirstTrackNumberEnqueued', '1')
+                added += number(result.get('NumTracksAdded'), 1)
+                last_length = result.get('NewQueueLength', last_length)
+            return {'FirstTrackNumberEnqueued': str(first_result or '1'),
+                    'NumTracksAdded': str(added), 'NewQueueLength': str(last_length)}
+
+    def play_native_smapi(self, plan):
+        if plan.direct:
+            error = None
+            for item in plan.candidates:
+                try:
+                    self.transport_call('SetAVTransportURI', [
+                        ('CurrentURI', item.uri), ('CurrentURIMetaData', item.metadata)])
+                    self.play()
+                    return
+                except BackendError as failure:
+                    error = failure
+            raise error or BackendError('Unable to play %s stream' % plan.service_name)
+        self.clear_queue()
+        self._enqueue_native_plan(plan, as_next=False)
+        self.play_track(1)
+
+    def enqueue_native_smapi(self, plan, as_next=False):
+        if plan.direct:
+            self.play_native_smapi(plan)
+            return {'FirstTrackNumberEnqueued': '1', 'NumTracksAdded': '1',
+                    'NewQueueLength': self.avt.get('NumberOfTracks') or '1'}
+        return self._enqueue_native_plan(plan, as_next=as_next)
+
     def send_volume(self, value):
         self.require('volume')
         self.call(self.speaker, 'RenderingControl', 'SetVolume', [('Channel', 'Master'), ('DesiredVolume', value)])

@@ -367,6 +367,13 @@ def build_classes(zp):
                     if backend is None:
                         raise BackendError('This room has no Sonos playback backend')
                     policy = self.household.playback_policy_for(uri, metadata)
+                    from sonos_smapi import NativeSmapiPlan
+                    if isinstance(kind, NativeSmapiPlan):
+                        if action == 'AddURIToQueue':
+                            as_next = args.get('EnqueueAsNext') in ('1', 'true')
+                            return backend.enqueue_native_smapi(kind, as_next)
+                        backend.play_native_smapi(kind)
+                        return {}
                     if action == 'AddURIToQueue':
                         as_next = args.get('EnqueueAsNext') in ('1', 'true')
                         result = backend.enqueue_provider(provider_uri, kind, as_next)
@@ -1689,12 +1696,13 @@ def music_service_playback_policies(service):
     return found
 
 
-def load_music_service(config_path, listen_ip, log, rooms=None):
+def load_music_service(config_path, listen_ip, log, rooms=None, backends=None, reload_event=None):
     """Construct registered providers while retaining existing configuration."""
     if config_path is None: return None
     from music_service_registry import load_services
     config_path = Path(config_path)
-    return load_services(json.loads(config_path.read_text()), config_path, listen_ip, log, rooms)
+    return load_services(json.loads(config_path.read_text()), config_path, listen_ip, log, rooms,
+                         backends=backends, reload_event=reload_event)
 
 
 def main():
@@ -1748,7 +1756,8 @@ def main():
             if first <= ipaddress.IPv4Address(address) < first + MAX_SLOTS and address not in addresses:
                 subprocess.run(['ip', 'addr', 'del', f'{address}/{args.prefix}', 'dev', args.iface])
 
-    stub = load_music_service(args.config, args.listen_ip, log, rooms=lambda: house.settings_rooms())
+    stub = load_music_service(args.config, args.listen_ip, log, rooms=lambda: house.settings_rooms(),
+                              backends=connected, reload_event=reload)
     scoped_services = music_service_controllers(stub)
     from spotify_controllers import ControllerRegistry
     registry = ControllerRegistry(args.state, args.leases_file, args.iface)

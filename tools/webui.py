@@ -305,7 +305,7 @@ class DataFile:
 class Bridge:
     def __init__(self, config_path, state_path, run_dir, players_pid, data, log=print, ha_factory=None,
                  token_exchange=None, profile_fetch=None, managed=False, spotify_factory=None,
-                 folder_factory=None):
+                 folder_factory=None, smapi_discover=None):
         self.config_path, self.state_path = Path(config_path), Path(state_path)
         self.run_dir = Path(run_dir) if run_dir else None
         self.players_pid, self.data, self.log = Path(players_pid), data, log
@@ -315,6 +315,8 @@ class Bridge:
         self.profile_fetch = profile_fetch or default_profile_fetch
         self.ha, self.ha_info, self.registry = None, {}, (None, {})
         self.sonos_cache, self.sonos_lock = (0, None), threading.Lock()
+        self.smapi_discover = smapi_discover
+        self.smapi_cache, self.smapi_lock = (0, '', None), threading.Lock()
         self.details, self.known_ips = {}, {}
         self.spotify_pending = None
         self.spotify_folder_pending = None
@@ -1507,6 +1509,7 @@ class Bridge:
                                  'spotify-folders-token.json')
         playback_status = status(FOLDER_CLIENT_ID, playback_token)
         return {'enabled': bool(settings) and settings.get('enabled', True), 'name': settings.get('name', 'Spotify'),
+                'mode': str(settings.get('mode') or 'bridge').strip().lower(),
                 'client_id': client_id, 'redirect_uri': settings.get('redirect_uri', DEFAULT_REDIRECT_URI),
                 'authorized': authorized, 'account': account,
                 'autoplay': settings.get('autoplay') is True,
@@ -1759,9 +1762,16 @@ class Bridge:
         if 'autoplay' in payload and not isinstance(payload['autoplay'], bool):
             raise ApiError(400, 'Autoplay must be on or off.')
         previous, _ = self.spotify_settings()
+        previous_mode = str(previous.get('mode') or 'bridge').strip().lower()
+        if 'mode' in payload:
+            mode = str(payload.get('mode') or '').strip().lower()
+            if mode not in ('bridge', 'sonos'):
+                raise ApiError(400, 'Spotify mode must be bridge or sonos.')
+        else:
+            mode = previous_mode
         # An Autoplay-only request is a live preference update. Older setup
         # requests retain their original replacement/default semantics.
-        defaults = previous if 'autoplay' in payload else {}
+        defaults = previous if 'autoplay' in payload or 'mode' in payload else {}
         client_id = (payload.get('client_id', defaults.get('client_id')) or '').strip()
         name = (payload.get('name', defaults.get('name')) or '').strip() or 'Spotify'
         if client_id and not re.fullmatch(r'[0-9a-fA-F]{32}', client_id):
@@ -1769,11 +1779,14 @@ class Bridge:
         if len(name) > 24: raise ApiError(400, 'Keep the service name to 24 characters.')
         enabled = bool(payload.get('enabled', defaults.get('enabled', bool(defaults))))
         live_preference_only = ('autoplay' in payload
+            and mode == previous_mode
             and enabled == (bool(previous) and previous.get('enabled', True))
             and name == previous.get('name', 'Spotify') and client_id == previous.get('client_id', ''))
         def change(config):
             settings = provider_settings(config, 'spotify', create=True)
             settings.update(enabled=enabled, name=name, client_id=client_id)
+            if 'mode' in payload or 'mode' in settings:
+                settings['mode'] = mode
             if 'autoplay' in payload:
                 settings['autoplay'] = payload['autoplay']
         self.update_config(change)
@@ -1827,6 +1840,144 @@ class Bridge:
         self.data.update(spotify_account=None)
         self.log({'event': 'spotify-signed-out'})
         return {'message': 'Signed out of Spotify.'}
+
+    # Sonos SMAPI forwarding -------------------------------------------------------
+    def _ha_sonos_speaker_ip(self, config):
+        if not self.ha_connected():
+            return ''
+        try:
+            entities = self.ha.call({'type': 'config/entity_registry/list'}, 4)
+            devices = self.ha.call({'type': 'config/device_registry/list'}, 4)
+        except Exception:
+            return ''
+        if not isinstance(entities, list) or not isinstance(devices, list):
+            return ''
+        from sonos_queue_art import _device_base
+        from sonos_smapi import _host_from_url
+        by_id = {d.get('id'): d for d in devices if isinstance(d, dict)}
+        preferred = (config.get('music_menu') or {}).get('library_entity')
+        candidates = []
+        for entry in entities:
+            if not isinstance(entry, dict) or entry.get('platform') != 'sonos':
+                continue
+            entity_id = entry.get('entity_id') or ''
+            if not entity_id.startswith('media_player.'):
+                continue
+            base = _device_base((by_id.get(entry.get('device_id')) or {}).get('configuration_url'))
+            host = _host_from_url(base or '')
+            if host:
+                if entity_id == preferred:
+                    return host
+                candidates.append(host)
+        return candidates[0] if candidates else ''
+
+    def _smapi_speaker(self, config, *, fresh=False):
+        from sonos_smapi import _host_from_url, resolve_sonos_speaker
+        smapi = config.get('sonos_smapi') or {}
+        explicit = _host_from_url(smapi.get('host', ''))
+        if explicit:
+            return explicit, 'configured'
+        source = self.source()
+        if source == 'ha':
+            ha_ip = self._ha_sonos_speaker_ip(config)
+            if ha_ip:
+                return ha_ip, 'home-assistant'
+        else:
+            household = self.sonos_household(fresh=fresh)
+            for zone in household.get('zones') or ():
+                host = _host_from_url(zone.get('base', ''))
+                if host:
+                    return host, 'sonos-backend'
+        return resolve_sonos_speaker(config, allow_ssdp=fresh and self.smapi_discover is None)
+
+    def music_services(self, fresh=False):
+        from sonos_smapi import SPOTIFY_UPSTREAM_ID, discover_sonos_services
+        config = self.config()
+        smapi = config.get('sonos_smapi') or {}
+        sp_settings = provider_settings(config, 'spotify')
+        sp_mode = str(sp_settings.get('mode') or 'bridge').strip().lower()
+        sp_enabled = bool(sp_settings) and sp_settings.get('enabled', True)
+        disabled = {int(v) for v in (smapi.get('disabled_services') or []) if str(v).isdecimal()}
+        speaker_ip, speaker_source = self._smapi_speaker(config, fresh=fresh)
+        discovered, error = [], None
+        speaker_name = ''
+        if speaker_ip:
+            with self.smapi_lock:
+                cached_at, cached_ip, cached = self.smapi_cache
+                if not fresh and cached is not None and cached_ip == speaker_ip and time.monotonic() - cached_at < SONOS_FRESH:
+                    discovered, error = cached
+                else:
+                    try:
+                        reader = self.smapi_discover or discover_sonos_services
+                        discovered = list(reader(speaker_ip))
+                        error = None
+                    except Exception as exc:
+                        discovered, error = [], str(exc)
+                    self.smapi_cache = (time.monotonic(), speaker_ip, (discovered, error))
+        services = []
+        for entry in discovered:
+            sid = int(entry['id'])
+            if not speaker_name and entry.get('speaker_name'):
+                speaker_name = entry['speaker_name']
+            is_spotify = sid == SPOTIFY_UPSTREAM_ID
+            services.append({
+                'id': sid,
+                'name': entry['name'],
+                'auth_type': entry.get('auth_type', ''),
+                'active': bool(entry.get('active', False)),
+                'needs_reauth': bool(entry.get('needs_reauth', False)),
+                'enabled': (sp_mode == 'sonos' and sp_enabled) if is_spotify else (sid not in disabled),
+                'is_spotify': is_spotify,
+            })
+        return {
+            'enabled': bool(smapi.get('enabled', False)),
+            'host': smapi.get('host', ''),
+            'disabled_services': sorted(disabled),
+            'backend': self.source(),
+            'spotify_mode': sp_mode,
+            'spotify_enabled': sp_enabled,
+            'speaker_ip': speaker_ip,
+            'speaker_name': speaker_name,
+            'speaker_source': speaker_source,
+            'error': error,
+            'services': services,
+        }
+
+    def save_music_services(self, payload):
+        if not isinstance(payload, dict):
+            raise ApiError(400, 'Expected a music services settings object.')
+        enabled = bool(payload.get('enabled', False))
+        host = str(payload.get('host') or '').strip()
+        if host:
+            if any(ch.isspace() for ch in host) or '/' in host or len(host) > 253:
+                raise ApiError(400, 'Enter a Sonos speaker IP address or hostname, without http:// or paths.')
+        raw_disabled = payload.get('disabled_services', [])
+        if not isinstance(raw_disabled, list):
+            raise ApiError(400, 'disabled_services must be a list of service IDs.')
+        disabled = []
+        for value in raw_disabled:
+            if isinstance(value, bool) or not str(value).isdecimal() or int(value) <= 0:
+                raise ApiError(400, 'Each disabled service ID must be a positive integer.')
+            disabled.append(int(value))
+        disabled = sorted(set(disabled))
+
+        def change(config):
+            smapi = dict(config.get('sonos_smapi') or {})
+            smapi['enabled'] = enabled
+            if host:
+                smapi['host'] = host
+            else:
+                smapi.pop('host', None)
+            if disabled:
+                smapi['disabled_services'] = disabled
+            else:
+                smapi.pop('disabled_services', None)
+            config['sonos_smapi'] = smapi
+
+        self.update_config(change)
+        with self.smapi_lock:
+            self.smapi_cache = (0, '', None)
+        return self.reload_players()
 
     # overview --------------------------------------------------------------------
     def overview(self):
@@ -2178,6 +2329,9 @@ def make_handler(bridge, auth, log):
             return bridge.stock_bootstrap(mac, 'stage', upload=package_path,
                                           filename=filename, key_path=key_path)
     route('GET', '/api/spotify')(lambda h, b, m: bridge.spotify())
+    route('GET', '/api/music-services')(lambda h, b, m: bridge.music_services(
+        fresh=urllib.parse.parse_qs(urllib.parse.urlsplit(h.path).query).get('fresh') == ['1']))
+    route('PUT', '/api/music-services')(lambda h, b, m: bridge.save_music_services(b))
     route('GET', '/api/radio')(lambda h, b, m: bridge.radio_request())
     route('PUT', '/api/radio')(lambda h, b, m: bridge.radio_request('settings', b))
     route('POST', r'/api/radio/([a-z-]+)')(lambda h, b, m: bridge.radio_request(m.group(1), b))

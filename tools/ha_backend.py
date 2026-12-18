@@ -17,6 +17,7 @@ from ha_content import Content
 from ha_linein import SonosLineIn, source_uuid
 from room_capabilities import RoomBinding
 import sonos_settings
+import sonos_upnp
 
 STARTUP_WAIT = 15      # s to wait for Home Assistant before naming rooms
 
@@ -598,6 +599,120 @@ class HARoom(NativeSettingsRoom):
         # Sonos expands albums/playlists, so use the actual resulting queue length.
         return {'FirstTrackNumberEnqueued': str(current + 1 if as_next and current else before + 1),
                 'NumTracksAdded': str(max(0, after - before)), 'NewQueueLength': str(after)}
+
+    def _native_sonos_coordinator(self):
+        """Return (base_url, uuid) for this HA Sonos room's group coordinator."""
+        coordinator = self.backend.settings_coordinator(self.entity_id) or self.entity_id
+        binding = self.backend.binding(coordinator)
+        if binding.native_sonos:
+            return binding.native_url, binding.native_id
+        return '', ''
+
+    def _sonos_upnp_avt(self, base, action, args=(), *, ignore=()):
+        try:
+            return sonos_upnp.soap(base, 'AVTransport', action, [('InstanceID', 0)] + list(args))
+        except sonos_upnp.UPnPFault as fault:
+            if fault.code in ignore:
+                return {}
+            raise BackendError('Sonos speaker rejected %s (UPnP %s)' % (action, fault.code)) from fault
+        except OSError as error:
+            raise BackendError('Could not reach Sonos speaker: %s' % error) from error
+
+    def _ha_enqueue_native_plan(self, base, plan, as_next=False):
+        current = int(self.attributes.get('queue_position') or 0)
+        desired = current + 1 if as_next and current else 0
+
+        def try_candidates():
+            error = None
+            for item in plan.candidates:
+                try:
+                    res = self._sonos_upnp_avt(base, 'AddURIToQueue', [
+                        ('EnqueuedURI', item.uri), ('EnqueuedURIMetaData', item.metadata),
+                        ('DesiredFirstTrackNumberEnqueued', desired),
+                        ('EnqueueAsNext', int(bool(as_next)))])
+                    return {k: res[k] for k in ('FirstTrackNumberEnqueued', 'NumTracksAdded', 'NewQueueLength')
+                            if k in res}
+                except BackendError as failure:
+                    error = failure
+            raise error or BackendError('Unable to enqueue %s item' % plan.service_name)
+
+        try:
+            return try_candidates()
+        except BackendError as error:
+            # A timeout may mean the speaker already committed the entire album.
+            if not sonos_upnp.container_rejected(error) or not callable(plan.expand_tracks):
+                raise
+            expanded = plan.expand_tracks()
+            if not expanded:
+                raise
+            first_result = None
+            added = 0
+            last_length = '0'
+            for offset, item in enumerate(expanded):
+                pos = (desired + offset) if (as_next and desired) else 0
+                res = self._sonos_upnp_avt(base, 'AddURIToQueue', [
+                    ('EnqueuedURI', item.uri), ('EnqueuedURIMetaData', item.metadata),
+                    ('DesiredFirstTrackNumberEnqueued', pos),
+                    ('EnqueueAsNext', 1 if (as_next and offset == 0) else 0)])
+                if first_result is None:
+                    first_result = res.get('FirstTrackNumberEnqueued', '1')
+                added += int(res.get('NumTracksAdded') or 1)
+                last_length = res.get('NewQueueLength', last_length)
+            return {'FirstTrackNumberEnqueued': str(first_result or '1'),
+                    'NumTracksAdded': str(added), 'NewQueueLength': str(last_length)}
+
+    def play_native_smapi(self, plan):
+        binding = self.backend.binding(self.entity_id)
+        if not binding.is_sonos:
+            if plan.fallback_uri and plan.fallback_kind and self.bridge is not None:
+                self.play_provider(plan.fallback_uri, plan.fallback_kind)
+                return
+            raise BackendError('%s playback requires a Sonos speaker.' % plan.service_name)
+        base, coord_uuid = self._native_sonos_coordinator()
+        if not base:
+            if plan.fallback_uri and plan.fallback_kind:
+                self.play_uri(plan.fallback_uri, plan.fallback_kind, 'replace')
+                self.queue_edited()
+                return
+            raise BackendError('Sonos speaker local address is unavailable for %s playback.' % plan.service_name)
+        if plan.direct:
+            error = None
+            for item in plan.candidates:
+                try:
+                    self._sonos_upnp_avt(base, 'SetAVTransportURI', [
+                        ('CurrentURI', item.uri), ('CurrentURIMetaData', item.metadata)])
+                    self._sonos_upnp_avt(base, 'Play', [('Speed', 1)])
+                    self.queue_edited()
+                    return
+                except BackendError as failure:
+                    error = failure
+            raise error or BackendError('Unable to play %s stream' % plan.service_name)
+        self._sonos_upnp_avt(base, 'RemoveAllTracksFromQueue', ignore=(804,))
+        self._ha_enqueue_native_plan(base, plan, as_next=False)
+        self._sonos_upnp_avt(base, 'SetAVTransportURI', [
+            ('CurrentURI', 'x-rincon-queue:%s#0' % coord_uuid), ('CurrentURIMetaData', '')])
+        self._sonos_upnp_avt(base, 'Seek', [('Unit', 'TRACK_NR'), ('Target', 1)])
+        self._sonos_upnp_avt(base, 'Play', [('Speed', 1)])
+        self.queue_edited()
+
+    def enqueue_native_smapi(self, plan, as_next=False):
+        binding = self.backend.binding(self.entity_id)
+        if not binding.is_sonos:
+            if plan.fallback_uri and plan.fallback_kind and self.bridge is not None:
+                return self.enqueue_provider(plan.fallback_uri, plan.fallback_kind, as_next)
+            raise BackendError('%s playback requires a Sonos speaker.' % plan.service_name)
+        base, _ = self._native_sonos_coordinator()
+        if not base:
+            if plan.fallback_uri and plan.fallback_kind:
+                return self.enqueue_provider(plan.fallback_uri, plan.fallback_kind, as_next)
+            raise BackendError('Sonos speaker local address is unavailable for %s playback.' % plan.service_name)
+        if plan.direct:
+            self.play_native_smapi(plan)
+            return {'FirstTrackNumberEnqueued': '1', 'NumTracksAdded': '1',
+                    'NewQueueLength': str(self.queue_length() or 1)}
+        result = self._ha_enqueue_native_plan(base, plan, as_next=as_next)
+        self.queue_edited()
+        return result
 
     def send_volume(self, value):
         self.require('volume')

@@ -2126,15 +2126,33 @@ views.spotify = {
     const data = await api('GET', '/api/spotify');
     if (!main.isConnected) return;
     let menuDirty = false, menuEditor = null, playbackConnected = !!data.autoplay_connected;
+    let selectedMode = data.mode === 'sonos' ? 'sonos' : 'bridge';
     main.innerHTML = '';
-    main.append(el('<p class="lede">Spotify Premium is required.</p>'));
+    main.append(el('<p class="lede">Spotify Premium is required. Choose whether the bridge manages Spotify directly or forwards it from your Sonos household.</p>'));
 
+    const modeBox = el(`<div class="popup"><div class="settings-list flush">
+      <label class="setting check"><span class="what"><span class="main">Bridge-managed</span>
+        <span class="sub">Bridge OAuth with custom CR100 menus, playlist folders, Autoplay, and non-Sonos playback.</span></span>
+        <input type="radio" name="sp-mode" value="bridge" ${selectedMode === 'bridge' ? 'checked' : ''}><span class="box"></span></label>
+      <label class="setting check"><span class="what"><span class="main">Sonos-managed</span>
+        <span class="sub">Forwards Spotify directly from your Sonos household via SMAPI. Uses the account linked in your Sonos app with no Developer Client ID.</span></span>
+        <input type="radio" name="sp-mode" value="sonos" ${selectedMode === 'sonos' ? 'checked' : ''}><span class="box"></span></label>
+    </div></div>`);
+    main.append(el('<h2 class="group-title">Management mode</h2>'), modeBox);
+
+    const sonosInfo = el(`<div class="popup">
+      <div class="row"><div class="what"><div class="main"><span class="dot good"></span>Managed by Sonos household</div>
+        <div class="sub">Sonos speakers use the account configured in your Sonos app. Non-Sonos rooms still need the bridge Spotify account and playback sign-ins. Set those up in Bridge-managed mode first. Manage other forwarded Sonos services under <a href="#music-services">Music Services</a>.</div></div></div>
+    </div>`);
+    main.append(sonosInfo);
+
+    const accountHeading = el('<h2 class="group-title">Account</h2>');
     const account = data.authorized
       ? el(`<div class="line"><div class="tile">${ICONS.note}<span class="name">${escapeHtml(data.account?.name || 'Spotify')}</span></div>
           <div class="row"><div class="what"><div class="main"><span class="dot good"></span>Signed in to Spotify</div><div class="sub">${escapeHtml(data.account?.plan ? `${data.account.plan.charAt(0).toUpperCase()}${data.account.plan.slice(1)} plan` : 'Account details appear after the next sign-in')}</div></div></div></div>`)
       : el(`<div class="line"><div class="tile off">${ICONS.note}<span class="name">Spotify</span></div>
           <div class="row"><div class="what"><div class="main"><span class="dot bad"></span>Not signed in</div><div class="sub">${data.client_id ? 'Choose Sign in to Spotify below.' : 'Add your Client ID first.'}</div></div></div></div>`);
-    main.append(el('<h2 class="group-title">Account</h2>'), account);
+    main.append(accountHeading, account);
 
     const accountSettings = el(`<div class="popup">
       <label class="field"><span>Client ID</span><input type="text" id="sp-client" maxlength="32" spellcheck="false" autocomplete="off" value="${escapeHtml(data.client_id)}">
@@ -2183,6 +2201,7 @@ views.spotify = {
       toast(copied ? 'Copied' : 'Select and copy', copied ? 'The redirect URI is on the clipboard.' : 'The address is selected; copy it with your keyboard.', !copied);
     });
 
+    const autoplayHeading = el('<h2 class="group-title">Autoplay</h2>');
     const playback = el(`<section class="popup">
       <div class="settings-list flush">
         <label class="setting check"><span class="what"><span class="main">Autoplay similar music</span>
@@ -2203,17 +2222,36 @@ views.spotify = {
       button.disabled = !menuEditor;
     };
     $('.sp-connect-playback', playback).addEventListener('click', () => menuEditor?.connectPlayback());
-    main.append(el('<h2 class="group-title">Autoplay</h2>'), playback);
+    main.append(autoplayHeading, playback);
     renderPlaybackConnection();
 
-    const values = () => ({ enabled: $('#sp-enabled', form).checked, name: $('#sp-name', form).value.trim(),
-      client_id: clientId.value.trim(), autoplay: $('#sp-autoplay', playback).checked });
+    const menuHost = el('<div></div>');
+    main.append(menuHost);
+
+    const syncModeVisibility = () => {
+      const sonosManaged = selectedMode === 'sonos';
+      sonosInfo.hidden = !sonosManaged;
+      accountHeading.hidden = sonosManaged;
+      account.hidden = sonosManaged;
+      accountSettings.hidden = sonosManaged;
+      autoplayHeading.hidden = sonosManaged;
+      playback.hidden = sonosManaged;
+      menuHost.hidden = sonosManaged;
+      if (sonosManaged) signIn.hidden = true;
+    };
+    syncModeVisibility();
+
+    const values = () => ({ mode: selectedMode, enabled: $('#sp-enabled', form).checked,
+      name: $('#sp-name', form).value.trim(), client_id: clientId.value.trim(),
+      autoplay: $('#sp-autoplay', playback).checked });
     const baseline = JSON.stringify(values());
+    const hasMenuChanges = () => selectedMode === 'bridge' && menuDirty;
     const update = () => {
       if (!main.isConnected) return;
       const isDirty = JSON.stringify(values()) !== baseline;
-      setDirty(isDirty || menuDirty);
-      softkeys([
+      const effMenuDirty = hasMenuChanges();
+      setDirty(isDirty || effMenuDirty);
+      const leftKey = selectedMode === 'sonos' ? null : (
         data.authorized
           ? { label: 'Sign out', run: async () => {
               if (!confirm('Sign the bridge out of Spotify? Spotify disappears from the controller until you sign in again.')) return;
@@ -2222,25 +2260,157 @@ views.spotify = {
               const tab = window.open('about:blank', '_blank');
               const { url } = await api('POST', '/api/spotify/sign-in');
               if (tab) { tab.opener = null; tab.location = url; } else { location.assign(url); }
-              signIn.hidden = false; $('#sp-address', signIn).focus(); } },
+              signIn.hidden = false; $('#sp-address', signIn).focus(); } }
+      );
+      softkeys([
+        leftKey,
         null,
-        { label: 'Save changes', disabled: (!isDirty && !menuDirty) || (menuDirty && !menuEditor), run: async () => {
-            let result = menuDirty ? await menuEditor.save() : null;
-            if (!main.isConnected || menuDirty) return;
+        { label: 'Save changes', disabled: (!isDirty && !effMenuDirty) || (effMenuDirty && !menuEditor), run: async () => {
+            let result = effMenuDirty ? await menuEditor.save() : null;
+            if (!main.isConnected || hasMenuChanges()) return;
             if (isDirty) result = await api('PUT', '/api/spotify', values());
-            if (!main.isConnected || menuDirty) return;
+            if (!main.isConnected || hasMenuChanges()) return;
             setDirty(false); toast('Saved', result?.message); show('spotify'); } },
       ]);
     };
+    let loadingMenu = false;
+    const loadMenu = async () => {
+      if (selectedMode !== 'bridge' || menuEditor || loadingMenu) return;
+      loadingMenu = true;
+      try {
+        menuEditor = await spotifyMenuEditor(menuHost, value => {
+          if (current === 'spotify' && form.isConnected) { menuDirty = value; update(); }
+        }, renderPlaybackConnection, () => $('#sp-name', form).value.trim() || 'Spotify');
+        if (form.isConnected) { renderPlaybackConnection(); update(); }
+      } finally { loadingMenu = false; }
+    };
+    modeBox.addEventListener('change', async (event) => {
+      if (event.target.name === 'sp-mode') {
+        if (menuDirty && event.target.value === 'sonos' && !confirm('Discard unsaved menu edits if you save Sonos-managed mode?')) {
+          $('input[value="bridge"]', modeBox).checked = true;
+          return;
+        }
+        selectedMode = event.target.value;
+        syncModeVisibility();
+        update();
+        await loadMenu();
+      }
+    });
     form.addEventListener('input', () => { update(); menuEditor?.refreshPreview(); });
     form.addEventListener('change', update);
     clientId.addEventListener('input', update);
     clientId.addEventListener('change', update);
     playback.addEventListener('change', update);
     update();
-    menuEditor = await spotifyMenuEditor(main, value => { if (current === 'spotify' && form.isConnected) { menuDirty = value; update(); } },
-      renderPlaybackConnection, () => $('#sp-name', form).value.trim() || 'Spotify');
-    if (form.isConnected) { renderPlaybackConnection(); update(); }
+    await loadMenu();
+  },
+};
+
+views['music-services'] = {
+  title: 'Music Services',
+  async open(main, fresh = false) {
+    const data = await api('GET', fresh ? '/api/music-services?fresh=1' : '/api/music-services');
+    if (!main.isConnected) return;
+    main.innerHTML = '';
+    const haNote = data.backend === 'ha'
+      ? ' In Home Assistant mode, Sonos speakers are detected automatically from Home Assistant; Sonos-only services play on Sonos rooms, while non-Sonos rooms need both bridge Spotify sign-ins for playback.'
+      : '';
+    main.append(el(`<p class="lede">Forward music services already configured in your Sonos household directly to the CR100 controller.${haNote}</p>`));
+
+    const sourceLabels = {
+      configured: 'configured host',
+      'sonos-backend': 'Sonos household',
+      'home-assistant': 'Home Assistant Sonos registry',
+      'sonos-hosts': 'Sonos host list',
+      ssdp: 'local network discovery',
+    };
+    const speakerDot = data.error ? 'bad' : (data.speaker_ip ? 'good' : 'wait');
+    const speakerTitle = data.speaker_ip
+      ? `${data.speaker_name ? `${data.speaker_name} (${data.speaker_ip})` : data.speaker_ip}`
+      : 'No Sonos speaker detected';
+    const speakerSub = data.error
+      ? data.error
+      : (data.speaker_ip
+          ? `Discovered via ${sourceLabels[data.speaker_source] || data.speaker_source}`
+          : 'Enter a Sonos speaker IP below or make sure a Sonos speaker is reachable on the network.');
+    const statusCard = el(`<div class="line"><div class="tile ${data.speaker_ip && !data.error ? '' : 'off'}">${ICONS.speaker}<span class="name">Sonos</span></div>
+      <div class="row"><div class="what"><div class="main"><span class="dot ${speakerDot}"></span>${escapeHtml(speakerTitle)}</div>
+        <div class="sub">${escapeHtml(speakerSub)}</div></div></div></div>`);
+    main.append(el('<h2 class="group-title">Sonos household source</h2>'), statusCard);
+
+    const settingsBox = el(`<div class="popup">
+      <div class="settings-list flush">
+        <label class="setting check"><span class="what"><span class="main">Forward Sonos music services to the CR100</span>
+          <span class="sub">Expose active household services (such as Plex, Apple Music, Sonos Radio) in the CR100 Music menu.</span></span>
+          <input type="checkbox" id="ms-enabled" ${data.enabled ? 'checked' : ''}><span class="box"></span></label>
+      </div>
+      <label class="field gap-above"><span>Sonos speaker IP (optional)</span>
+        <input type="text" id="ms-host" spellcheck="false" autocomplete="off" placeholder="Automatic" value="${escapeHtml(data.host || '')}">
+        <span class="hint">Leave blank to auto-detect from your Sonos household or Home Assistant.</span></label>
+    </div>`);
+    main.append(el('<h2 class="group-title">Forwarding</h2>'), settingsBox);
+
+    const disabledSet = new Set((data.disabled_services || []).map(Number));
+    const listBox = el('<div class="popup"><div class="settings-list flush" id="ms-list"></div></div>');
+    const listEl = $('#ms-list', listBox);
+    if (!data.services || !data.services.length) {
+      listEl.append(el('<div class="row"><div class="what"><div class="sub">No configured Sonos music services found yet. Use Refresh after connecting a Sonos speaker.</div></div></div>'));
+    } else {
+      for (const svc of data.services) {
+        if (svc.is_spotify) {
+          const modeText = data.spotify_mode === 'sonos'
+            ? (svc.needs_reauth || !svc.active ? 'Reauthorize Spotify in the Sonos app'
+              : data.spotify_enabled ? 'Sonos-managed (shown on CR100)' : 'Sonos-managed (hidden)')
+            : (data.spotify_enabled ? 'Bridge-managed (custom menus & Autoplay)' : 'Bridge-managed (hidden)');
+          listEl.append(el(`<div class="row"><div class="what"><div class="main">${escapeHtml(svc.name)}</div>
+            <div class="sub">${escapeHtml(modeText)} — <a href="#spotify">Change in Spotify settings</a></div></div></div>`));
+        } else if (svc.needs_reauth || !svc.active) {
+          listEl.append(el(`<div class="row"><div class="what"><div class="main"><span class="dot wait"></span>${escapeHtml(svc.name)}</div>
+            <div class="sub">Needs re-authorization in the official Sonos app before it can be browsed.</div></div></div>`));
+        } else {
+          listEl.append(el(`<label class="setting check"><span class="what"><span class="main">${escapeHtml(svc.name)}</span>
+            <span class="sub">${escapeHtml(svc.auth_type || 'SMAPI')} · ID ${svc.id}</span></span>
+            <input type="checkbox" class="ms-service-toggle" data-sid="${svc.id}" ${disabledSet.has(svc.id) ? '' : 'checked'}><span class="box"></span></label>`));
+        }
+      }
+    }
+    main.append(el('<h2 class="group-title">Configured household services</h2>'), listBox);
+
+    const values = () => {
+      const nextDisabled = new Set(disabledSet);
+      for (const input of listBox.querySelectorAll('.ms-service-toggle')) {
+        const sid = Number(input.dataset.sid);
+        if (input.checked) nextDisabled.delete(sid);
+        else nextDisabled.add(sid);
+      }
+      return {
+        enabled: $('#ms-enabled', settingsBox).checked,
+        host: $('#ms-host', settingsBox).value.trim(),
+        disabled_services: [...nextDisabled].sort((a, b) => a - b),
+      };
+    };
+    const baseline = JSON.stringify(values());
+    const update = () => {
+      if (!main.isConnected) return;
+      const isDirty = JSON.stringify(values()) !== baseline;
+      setDirty(isDirty);
+      softkeys([
+        { label: 'Refresh', run: async () => {
+          if (!dirty || confirm('Discard your unsaved Music Services changes?')) await views['music-services'].open(main, true);
+        } },
+        null,
+        { label: 'Save changes', disabled: !isDirty, run: async () => {
+            const result = await api('PUT', '/api/music-services', values());
+            if (!main.isConnected) return;
+            setDirty(false);
+            toast('Saved', result?.message);
+            show('music-services'); } },
+      ]);
+    };
+    settingsBox.addEventListener('input', update);
+    settingsBox.addEventListener('change', update);
+    listBox.addEventListener('change', update);
+    update();
   },
 };
 

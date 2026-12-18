@@ -49,6 +49,14 @@ The first command with `install.sh` checks the Pi and its network setup. The sec
 
 Each CR100 shows all available rooms by default. To choose a room list for one CR100, open **Controllers**, find its **Rooms shown** row, and select **Choose rooms**.
 
+## Music services
+
+Open **Music Services** to forward accounts already linked in the Sonos app. Choose the services to show and save. If automatic discovery selects the wrong household, enter a speaker IP. After a discovery failure the bridge retries five times over about nine minutes and reloads the players when discovery recovers.
+
+Choose **Spotify → Sonos-managed** and enable **Show Spotify on the controller** to use your Sonos Spotify account independently of the other services. For non-Sonos rooms, complete both bridge Spotify sign-ins in **Bridge-managed** mode first. Other forwarded services require a Sonos room.
+
+Artwork from private addresses is blocked by default. For a trusted local artwork server, add its exact scheme, IP address and port to `sonos_smapi.trusted_art_origins` in the bridge configuration, for example `["http://192.168.1.20:32400"]`. Only add servers you trust to receive artwork requests.
+
 ## Controller firmware
 
 This will be released separately.

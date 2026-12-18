@@ -59,6 +59,12 @@ class UPnPFault(Exception):
         self.code = code
 
 
+def container_rejected(error):
+    """Only retry a rejected format, never an ambiguous transport failure."""
+    fault = error.__cause__
+    return isinstance(fault, UPnPFault) and fault.code in (714, 800)
+
+
 def base_url(location):
     """http://ip:1400 from a device description URL."""
     parts = urlsplit(location)

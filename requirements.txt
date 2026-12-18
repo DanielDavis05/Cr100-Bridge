@@ -7,3 +7,5 @@ cffi==2.1.1
 pycparser==3.12
 # Native control session is loaded only for bridge-controlled Spotify Autoplay.
 librespot==0.0.10
+# Forked SoCo with configured household music-service browsing and Plex/redaction fixes.
+soco @ git+https://github.com/DanielDavis05/SoCo-music-services-and-more.git@4a0fd86

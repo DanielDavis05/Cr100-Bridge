@@ -433,6 +433,14 @@ class Room:
         AddURIToQueue results."""
         self.unsupported('enqueue_provider')
 
+    def play_native_smapi(self, plan):
+        """Play a forwarded Sonos SMAPI plan (direct stream or queue replace)."""
+        self.unsupported('play_native_smapi')
+
+    def enqueue_native_smapi(self, plan, as_next=False):
+        """Enqueue a forwarded Sonos SMAPI plan; returns AddURIToQueue results."""
+        self.unsupported('enqueue_native_smapi')
+
     def send_volume(self, value): self.unsupported('send_volume')
     def send_mute(self, value): self.unsupported('send_mute')
 

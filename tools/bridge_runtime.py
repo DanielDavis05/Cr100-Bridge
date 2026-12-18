@@ -48,13 +48,23 @@ def configure(house, backends, config_path, listen_ip, *, streamer=None, browse=
     if settings.get('enabled', True) is False: return None
     sources, connect, autoplay = MediaSources(), None, None
     if spotify is not None:
-        from spotify_connect import SpotifyConnect
-        from spotify_media import SpotifySource
-        connect = SpotifyConnect(spotify.client, spotify.folder_provider, log=house.log, device_id=DEVICE_ID)
-        sources.register(SpotifySource(spotify.client, connect, log=house.log))
-        # The provider's Autoplay setting also lets Connect playback continue past the queue.
+        client, folders = spotify.client, spotify.folder_provider
         autoplay = getattr(getattr(spotify, 'playback_policy', None), 'is_enabled', None)
-    if not sources: return None
+    else:
+        from music_service_registry import ServiceContext, provider_settings, spotify_playback_clients
+        from sonos_smapi import SPOTIFY_UPSTREAM_ID
+        services = getattr(house.music_service, 'services', [house.music_service])
+        if not any(getattr(s, 'upstream_service_id', None) == SPOTIFY_UPSTREAM_ID for s in services):
+            return None
+        sp_settings = provider_settings(config, 'spotify')
+        if not sp_settings.get('client_id'):
+            return None
+        context = ServiceContext(config_path, listen_ip, house.log, house.settings_rooms)
+        client, folders = spotify_playback_clients(sp_settings, context)
+    from spotify_connect import SpotifyConnect
+    from spotify_media import SpotifySource
+    connect = SpotifyConnect(client, folders, log=house.log, device_id=DEVICE_ID)
+    sources.register(SpotifySource(client, connect, log=house.log))
     if streamer is None and settings.get('relay', True):
         from radio_runtime import renderer_stream_host
         from relay_stream import RelayStreamer
