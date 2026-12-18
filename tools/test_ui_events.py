@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
 import zoneplayers
+from content import ContentSource, Node
 from test_zoneplayers import HOUSEHOLD, soap, zp
 from ui_events import (UIEventError, UIEventGateway, UIResult, decode_params,
                        encode_request)
@@ -255,6 +256,64 @@ class UIEventsHTTP(unittest.TestCase):
             self.house.ui_events = original
             state.backend = None
             del state.backend_values
+
+    def test_queue_source_read_and_avtransport_event_follow_the_queue_provider(self):
+        variable = {'VariableName': 'CR100_QueueSource'}
+        state = self.player.state
+        route = types.SimpleNamespace(active=False)
+        up_next = types.SimpleNamespace(applies=lambda room: route.active)
+        room = types.SimpleNamespace(backend=types.SimpleNamespace(spotify_up_next=up_next),
+                                     binding=types.SimpleNamespace(is_sonos=True),
+                                     valid_play_modes=lambda: 'NORMAL', settings_values=lambda: {})
+        self.assertEqual(ET.fromstring(self.request('GetString', variable)[1])
+                         .findtext('.//StringValue'), 'other')
+        state.backend = room
+        state.backend_values = lambda: {key: '' for key in zoneplayers.AVT_EVENT_KEYS}
+        try:
+            for active, native, expected in ((False, True, 'sonos'), (True, True, 'spotify'),
+                                             (False, True, 'sonos'), (False, False, 'other')):
+                route.active, room.binding.is_sonos = active, native
+                status, document = self.request('GetString', variable)
+                self.assertEqual(status, 200, document)
+                self.assertEqual(ET.fromstring(document).findtext('.//StringValue'), expected)
+                event = ET.fromstring(state.last_change())
+                marker = event.find('.//{urn:schemas-rinconnetworks-com:metadata-1-0/}CR100QueueSource')
+                self.assertIsNotNone(marker)
+                self.assertEqual(marker.get('val'), expected)
+            self.assertEqual(self.request('SetString', {**variable, 'StringValue': 'spotify'})[0], 500)
+        finally:
+            state.backend = None
+            del state.backend_values
+
+    def test_empty_sonos_queue_metadata_has_source_and_child_page_is_unchanged(self):
+        content = ContentSource()
+        content.metadata = lambda key, ident: Node(ident, 'Q:', 'Queue', None, None, True,
+                                                   'object.container', child_count=0)
+        content.children = lambda key, ident: []
+        backend = types.SimpleNamespace(content=content)
+        self.house.backends['sonos'] = backend
+        self.player.state.backend = types.SimpleNamespace(ref=('sonos', 'room'), backend=backend,
+                                                          binding=types.SimpleNamespace(is_sonos=True),
+                                                          require=lambda op: None, queue_version=lambda: 7)
+        try:
+            for flag in ('BrowseMetadata', 'BrowseDirectChildren'):
+                status, document = soap(self.player, '/MediaServer/ContentDirectory/Control', 'ContentDirectory', 'Browse',
+                    '<ObjectID>Q:0</ObjectID><BrowseFlag>%s</BrowseFlag><Filter>*</Filter>'
+                    '<StartingIndex>0</StartingIndex><RequestedCount>0</RequestedCount><SortCriteria/>'
+                    % flag)
+                self.assertEqual(status, 200, document)
+                response = ET.fromstring(document)
+                didl = response.findtext('.//Result')
+                if flag == 'BrowseMetadata':
+                    marker = ET.fromstring(didl).find('.//{urn:schemas-rinconnetworks-com:metadata-1-0/}CR100QueueSource')
+                    self.assertEqual(marker.get('val'), 'sonos')
+                    self.assertEqual(response.findtext('.//NumberReturned'), '1')
+                else:
+                    self.assertEqual(didl, content.didl([], self.player.config.udn))
+                    self.assertEqual(response.findtext('.//NumberReturned'), '0')
+        finally:
+            self.player.state.backend = None
+            del self.house.backends['sonos']
 
     def test_v3_room_capabilities_use_current_verified_room_not_virtual_model(self):
         def read():

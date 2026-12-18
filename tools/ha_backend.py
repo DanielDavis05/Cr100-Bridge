@@ -40,6 +40,7 @@ class HomeAssistantDisconnected(BackendError):
 class HABackend(Backend):
     """One Home Assistant connection (an ha_client.HomeAssistant); rooms are entity_ids."""
     name = 'ha'
+    spotify_up_next = None
 
     def __init__(self, ha, log=print, line_in=None, settings=None):
         super().__init__(log)
@@ -125,6 +126,7 @@ class HABackend(Backend):
             if entity.startswith('media_player.'): self.changed(entity)
 
     def close(self):
+        if self.spotify_up_next: self.spotify_up_next.close()
         self.settings.close()
         self.line_in.close()
         if self._ha_listener in self.ha.listeners: self.ha.listeners.remove(self._ha_listener)
@@ -334,6 +336,9 @@ class HARoom(NativeSettingsRoom):
         return '%s:%s' % (self.entity_id, self.attributes.get('media_content_id') or '')
 
     def queue_numbers(self):
+        up_next = self.backend.spotify_up_next
+        if up_next and (count := up_next.count(self)) is not None:
+            return 1, count
         bridge = self.playing_bridge()
         if bridge is not None: return bridge.queue.numbers()
         if self.line_in_source() is not None: return 0, 0
@@ -344,6 +349,9 @@ class HARoom(NativeSettingsRoom):
         return 1, 1
 
     def queue_token(self):
+        up_next = self.backend.spotify_up_next
+        if up_next and up_next.applies(self):
+            return ('spotify', up_next.token(self))
         bridge = self.bridge
         if bridge is not None: return 'bridge', bridge.queue.version, bridge.queue.numbers()
         return self.attributes.get('queue_size')
@@ -573,6 +581,9 @@ class HARoom(NativeSettingsRoom):
 
     def enqueue_provider(self, uri, kind, as_next=False):
         self.require('provider_enqueue')
+        up_next = self.backend.spotify_up_next
+        if up_next and up_next.applies(self):
+            return up_next.add(self, uri, as_next)
         bridge = self.bridge
         if bridge is not None:
             try: result = bridge.enqueue(uri, kind, as_next)

@@ -33,6 +33,13 @@ def _spotify(music_service):
 
 def configure(house, backends, config_path, listen_ip, *, streamer=None, browse=None):
     """Attach a BridgePlayback to every backend that accepts one; returns it or None."""
+    spotify = _spotify(house.music_service)
+    if spotify is not None:
+        from spotify_up_next import SpotifyUpNext
+        for backend in backends:
+            if hasattr(backend, 'spotify_up_next'):
+                backend.spotify_up_next = SpotifyUpNext(
+                    spotify.client, spotify.folder_provider, spotify.playback_policy, log=house.log)
     targets = [backend for backend in backends if hasattr(backend, 'attach_bridge_playback')]
     if not targets: return None
     config_path = Path(config_path)
@@ -40,7 +47,6 @@ def configure(house, backends, config_path, listen_ip, *, streamer=None, browse=
     settings = config.get('bridge_playback') or {}
     if settings.get('enabled', True) is False: return None
     sources, connect, autoplay = MediaSources(), None, None
-    spotify = _spotify(house.music_service)
     if spotify is not None:
         from spotify_connect import SpotifyConnect
         from spotify_media import SpotifySource

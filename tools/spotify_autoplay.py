@@ -184,6 +184,13 @@ class SpotifyAutoplay:
     def _key(self, room):
         return target(room)
 
+    def owns_native_queue(self, room):
+        try:
+            run = self.runs.get(self._key(room))
+        except BackendError:
+            return False
+        return run is not None and run.mode == 'native' and not run.cancelled.is_set()
+
     def _cancel(self, room):
         try:
             key = self._key(room)

@@ -1,5 +1,48 @@
 # Starting Spotify Connect autoplay from the bridge
 
+## Spotify Up Next on the CR100
+
+Open the room's **Queue** on the CR100 during Spotify Connect playback. The
+bridge shows the current track followed by Spotify's upcoming tracks when the
+active receiver matches the Spotify account connected under **Spotify Playback**
+in bridge setup. Playback started in the Spotify app works with this account
+and with rooms exposed through either the Sonos or Home Assistant backend.
+
+Use **Add to Queue** or **Play Next** on a Spotify track to add it to the live
+session. Use the queue controls to remove, reorder, or clear explicitly queued
+tracks. Tracks coming from the Spotify album, playlist, or recommendations
+remain in their playback context. If the queue changes while you are editing
+it, reopen the queue before retrying the edit.
+
+Each bridge uses its configured Spotify account for this view. A Spotify Connect
+session from another account needs that account's authorization in bridge setup.
+
+### Queue source for controller firmware
+
+On the selected virtual player, read `SystemProperties.GetString` with
+`VariableName=CR100_QueueSource`. For changes, listen for
+`r:CR100QueueSource` under `InstanceID val="0"` in AVTransport
+`LastChange`, using the same event namespace as `r:CR100Autoplay`.
+The query's `StringValue` and the event's `val` are identical:
+
+| Value | Queue shown by the selected virtual player |
+| --- | --- |
+| `sonos` | The native Sonos queue. |
+| `spotify` | Spotify Connect Up Next. Queue access still depends on verification of the active Spotify account. |
+| `other` | A bridge-owned queue, a room without a native queue, or an informational player. |
+
+The same value is available in a queue request. Use `ContentDirectory.Browse`
+with `ObjectID=Q:0` and `BrowseFlag=BrowseMetadata`. Inside the returned
+DIDL-Lite queue container, read `desc[@id="CR100QueueSource"]/r:CR100QueueSource/@val`.
+This metadata request works for empty queues. Queue child pages use the existing
+item schema, IDs, ordering, and counts.
+
+Read the value on room selection and update it on each AVTransport event
+that carries the field. For an older bridge with no field and no supported
+query, use the usual queue label. Both queue providers still use `Q:0`.
+
+## Autoplay research
+
 Verified on Bedroom, a Sonos ZP80 running S1, on November 3, 2026.
 The Pi can activate the native Spotify Connect receiver, start one chosen track,
 and let Spotify supply subsequent tracks. This works with the CR100's existing

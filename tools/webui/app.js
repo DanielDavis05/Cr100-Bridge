@@ -4,15 +4,17 @@
 
 const $ = (selector, root = document) => root.querySelector(selector);
 
-// --- icons (drawn after the CR100's own glyphs) --------------------------------------------
+const glyph = (shape) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${shape}</svg>`;
 const ICONS = {
-  speaker: `<svg viewBox="0 0 40 40" aria-hidden="true"><defs><linearGradient id="sp" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#bfe7ff"/><stop offset="1" stop-color="#3f9be0"/></linearGradient></defs><path d="M6 15 22 7l12 6-16 9z" fill="#e9f7ff"/><path d="M6 15l12 7v11L6 26z" fill="url(#sp)"/><path d="M18 22l16-9v11l-16 9z" fill="#5fb2ea"/><circle cx="26" cy="22" r="3" fill="#2d79c4" opacity=".7"/></svg>`,
-  controller: `<svg viewBox="0 0 40 40" aria-hidden="true"><rect x="11" y="3" width="18" height="34" rx="6" fill="#3a4250" stroke="#cfd6e0" stroke-width="1.5"/><rect x="14" y="7" width="12" height="11" rx="1.5" fill="#8fc0ee"/><circle cx="20" cy="27" r="4.2" fill="none" stroke="#cfd6e0" stroke-width="1.6"/></svg>`,
-  note: `<svg viewBox="0 0 40 40" aria-hidden="true"><path d="M16 9l15-4v20" fill="none" stroke="#e9f7ff" stroke-width="3" stroke-linejoin="round"/><path d="M16 9v21" stroke="#e9f7ff" stroke-width="3"/><ellipse cx="11.5" cy="30" rx="5" ry="4" fill="#5fb2ea"/><ellipse cx="26.5" cy="25" rx="5" ry="4" fill="#5fb2ea"/></svg>`,
-  house: `<svg viewBox="0 0 40 40" aria-hidden="true"><path d="M5 19 20 6l15 13" fill="none" stroke="#e9f7ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 17v16h20V17" fill="#5fb2ea"/><rect x="17" y="24" width="6" height="9" fill="#e9f7ff"/></svg>`,
-  key: `<svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="13" cy="20" r="7" fill="none" stroke="#e9f7ff" stroke-width="3.2"/><path d="M20 20h15M30 20v6M35 20v5" stroke="#5fb2ea" stroke-width="3.2" stroke-linecap="round"/></svg>`,
-  radio: `<svg viewBox="0 0 40 40" aria-hidden="true"><path d="M12 13 29 6" stroke="#e9f7ff" stroke-width="2.6" stroke-linecap="round"/><rect x="5" y="13" width="30" height="21" rx="4" fill="#5fb2ea"/><circle cx="14.5" cy="23.5" r="5.5" fill="none" stroke="#e9f7ff" stroke-width="2.6"/><rect x="23" y="18" width="8" height="3" rx="1.2" fill="#e9f7ff"/><rect x="23" y="24" width="8" height="3" rx="1.2" fill="#e9f7ff"/></svg>`,
-  clock: `<svg viewBox="0 0 40 40" aria-hidden="true"><path d="M7 10l5-4.5M33 10l-5-4.5" stroke="#e9f7ff" stroke-width="2.8" stroke-linecap="round"/><circle cx="20" cy="22" r="13" fill="#5fb2ea"/><circle cx="20" cy="22" r="10" fill="none" stroke="#e9f7ff" stroke-width="1.6" opacity=".7"/><path d="M20 15v7l5 3" fill="none" stroke="#e9f7ff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  speaker: glyph('<rect x="5" y="2" width="14" height="20" rx="3"/><circle cx="12" cy="14" r="4"/><circle cx="12" cy="6.5" r=".8"/>'),
+  controller: glyph('<rect x="1.5" y="5" width="21" height="14" rx="3"/><rect x="5" y="8.5" width="8" height="6" rx="1"/><circle cx="17.6" cy="12" r="2"/>'),
+  note: glyph('<circle cx="12" cy="12" r="10"/><path d="M5.8 9q7-2.2 12.4.9M7 12.5q5-1.9 10 .7M8 15.7q4-1.3 8 .5"/>'),
+  house: glyph('<path d="M3 5h6m6 0h6M3 12h12m6 0h0M3 19h2m6 0h10"/><circle cx="12" cy="5" r="2.5"/><circle cx="18" cy="12" r="2.5"/><circle cx="8" cy="19" r="2.5"/>'),
+  key: glyph('<rect x="2" y="6" width="20" height="12" rx="3"/><path d="M6 12h.1m4 0h.1m5 0h3"/>'),
+  radio: glyph('<path d="m4 8 14-6"/><rect x="2" y="8" width="20" height="13" rx="2"/><circle cx="8.5" cy="14.5" r="3"/><path d="M15 13h4m-4 3h2"/>'),
+  clock: glyph('<path d="m2 6 4-4m12 0 4 4M12 9v4l3 1M5 21l1-1m12 0 1 1"/><circle cx="12" cy="13" r="8"/>'),
+  refresh: glyph('<path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/>'),
+  undo: glyph('<path d="M9 5 3 11l6 6M4 11h10q7 0 7 8"/>'),
   tick: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3.2 3L13 4.5" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   // Small line glyphs for the round mini buttons; they take the text colour.
   pencil: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13l1-3.5 7-7 2.5 2.5-7 7z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>`,
@@ -68,8 +70,6 @@ function bars(lit, colour = '#a6d84a') {
   return `<svg viewBox="0 0 30 15" aria-hidden="true">${heights.map((h, i) =>
     `<rect x="${3 + i * 7}" y="${15 - h}" width="5" height="${h}" rx="1" fill="${i < lit ? colour : 'rgba(255,255,255,.25)'}"/>`).join('')}</svg>`;
 }
-const houseBadge = (on) => `<svg viewBox="0 0 30 15" aria-hidden="true"><path d="M8 7.5 15 2l7 5.5V14H8z" fill="${on ? '#f3c24a' : 'rgba(255,255,255,.3)'}"/><rect x="13.3" y="9" width="3.4" height="5" fill="#545b69"/></svg>`;
-
 // --- small helpers --------------------------------------------------------------------------
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -94,16 +94,21 @@ function downloadJson(filename, value) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+let closeModal;
 function openModal(overlay, trigger, initialFocus, onClose) {
+  closeModal?.({ restoreFocus: false });
   const close = ({ restoreFocus = true } = {}) => {
+    if (!overlay.isConnected) return;
+    closeModal = null;
+    $('#app').inert = false;
     overlay.remove();
     document.removeEventListener('keydown', onKey, true);
     overlay.removeEventListener('click', onClick);
     onClose?.();
-    if (restoreFocus && trigger.isConnected) trigger.focus();
+    if (restoreFocus && trigger?.isConnected) trigger.focus();
   };
   const onKey = (event) => {
-    if (event.key === 'Escape') { event.preventDefault(); close(); }
+    if (event.key === 'Escape' && !event.target.closest?.('.virtual .cr100-device')) { event.preventDefault(); close(); }
     if (event.key === 'Tab') {
       const controls = [...overlay.querySelectorAll('button, input, select, textarea, a[href], [tabindex]')]
         .filter((item) => !item.disabled && item.tabIndex >= 0 && !item.closest('[hidden]') && item.getClientRects().length);
@@ -118,6 +123,8 @@ function openModal(overlay, trigger, initialFocus, onClose) {
   };
   overlay.addEventListener('click', onClick);
   document.addEventListener('keydown', onKey, true);
+  closeModal = close;
+  $('#app').inert = true;
   document.body.append(overlay);
   initialFocus?.focus();
   return { close, overlay };
@@ -249,9 +256,13 @@ function toast(title, text, bad = false) {
 let softkeyActions = [null, null, null];
 function softkeys(keys) {
   softkeyActions = keys;
+  $('#softkeys').hidden = !keys.some(Boolean);
   document.querySelectorAll('#softkeys button').forEach((button, slot) => {
     const key = keys[slot];
-    button.textContent = key ? key.label : '';
+    button.hidden = !key;
+    const icon = key && (/^Refresh/.test(key.label) ? ICONS.refresh : /^Undo/.test(key.label) ? ICONS.undo :
+      /^Save/.test(key.label) ? ICONS.tick : /^Add/.test(key.label) ? ICONS.plus : '');
+    button.innerHTML = key ? icon + escapeHtml(key.label) : '';
     button.disabled = !key || !!key.disabled;
     button.setAttribute('aria-hidden', key ? 'false' : 'true');
     button.tabIndex = key ? 0 : -1;
@@ -272,8 +283,15 @@ document.querySelectorAll('#softkeys button').forEach((button, slot) => {
 let gateMode = 'login';
 function showGate(setup) {
   gateMode = setup ? 'setup' : 'login';
+  closeModal?.({ restoreFocus: false });
+  clearInterval(pollTimer);
+  clearInterval(statusTimer);
+  $('#view').replaceChildren();
+  current = null;
+  setDirty(false);
   $('#app').hidden = true;
   $('#status').hidden = true;
+  $('#toast').hidden = true;
   $('#gate').hidden = false;
   $('#title').textContent = 'Bridge';
   $('#gate-title').textContent = setup ? 'Set a password' : 'Sign in';
@@ -284,11 +302,8 @@ function showGate(setup) {
   $('#gate-confirm').required = setup;
   $('#gate-password').autocomplete = setup ? 'new-password' : 'current-password';
   $('#gate-error').textContent = '';
-  softkeys([
-    setup ? { label: 'No password', run: disablePasswordOnSetup } : null,
-    null,
-    { label: setup ? 'Set password' : 'Sign in', run: submitGate },
-  ]);
+  $('#no-password').hidden = !setup;
+  $('#gate-submit').textContent = setup ? 'Set password' : 'Sign in';
   $('#gate-password').focus();
 }
 
@@ -321,7 +336,15 @@ async function submitGate() {
     $('#gate-error').textContent = error.message;
   }
 }
-$('#gate-form').addEventListener('submit', (event) => { event.preventDefault(); submitGate(); });
+async function gateAction(action) {
+  const submit = $('#gate-submit'), skip = $('#no-password');
+  if (submit.disabled) return;
+  submit.disabled = skip.disabled = true;
+  try { await action(); }
+  finally { submit.disabled = skip.disabled = false; }
+}
+$('#no-password').addEventListener('click', () => gateAction(disablePasswordOnSetup));
+$('#gate-form').addEventListener('submit', (event) => { event.preventDefault(); gateAction(submitGate); });
 
 // --- views ----------------------------------------------------------------------------------
 const views = {};
@@ -330,18 +353,27 @@ let dirty = false;
 let pollTimer = null;
 let viewToken = 0;
 
-function setDirty(value) { dirty = value; }
+function setDirty(value) {
+  dirty = value;
+  $('#changes').textContent = dirty ? 'Unsaved changes' : '';
+}
 window.addEventListener('beforeunload', (event) => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
 
 async function show(name) {
   if (name === 'home-assistant') name = 'source';   // the page's earlier name
   if (name === 'password') name = 'bridge';
-  if (!views[name]) name = 'speakers';
+  if (!Object.hasOwn(views, name)) name = 'speakers';
+  if ($('#app').hidden) return;
   if (dirty && current && current !== name && !confirm('Leave without saving your changes?')) {
     history.replaceState(null, '', '#' + current);
     return;
   }
   setDirty(false);
+  closeModal?.({ restoreFocus: false });
+  if (current !== name) {
+    window.scrollTo(0, 0);
+    $('#toast').hidden = true;
+  }
   const token = ++viewToken;
   clearInterval(pollTimer);
   pollTimer = null;
@@ -353,7 +385,7 @@ async function show(name) {
     if (a.dataset.view === name) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
   const main = $('#view');
-  const stage = el('<div class="view-stage"><p class="lede">Loading…</p></div>');
+  const stage = el('<div class="view-stage"><p class="loading" role="status">Loading…</p></div>');
   main.replaceChildren(stage);
   softkeys([null, null, null]);
   try {
@@ -361,7 +393,7 @@ async function show(name) {
   } catch (error) {
     if (token !== viewToken || !stage.isConnected) return;
     if (!$('#gate').hidden) return;   // signed out: the sign-in screen owns the soft keys
-    stage.innerHTML = `<div class="popup"><h3>Could not load this page</h3><p>${escapeHtml(error.message)}</p></div>`;
+    stage.innerHTML = `<div class="popup notice" role="alert"><h3>Could not load this page</h3><p>${escapeHtml(error.message)}</p></div>`;
     softkeys([{ label: 'Try again', run: () => show(name) }, null, null]);
   }
 }
@@ -397,27 +429,29 @@ views.speakers = {
     const render = () => {
       const shown = rows.filter((r) => r.shown).sort(byName), hidden = rows.filter((r) => !r.shown).sort(byName);
       main.innerHTML = '';
-      main.append(el('<p class="lede">To choose rooms for a specific CR100, open <a href="#controllers">Controllers</a>.</p>'));
+      main.append(el('<p class="lede">Choose which rooms appear on your CR100s. Set individual room lists in <a href="#controllers">Controllers</a>.</p>'));
       if (data.speaker_health && !data.speaker_health.healthy) {
-        main.append(el(`<div class="popup" role="status"><h3>Controller speakers need attention</h3><p>${escapeHtml(data.speaker_health.message)}</p><p>Saved selection: ${escapeHtml(data.speaker_health.selected.join(', ') || 'None')}. Save your changes below to update it.</p></div>`));
+        main.append(el(`<div class="popup notice" role="status"><h3>Controller speakers need attention</h3><p>${escapeHtml(data.speaker_health.message)}</p><p>Saved selection: ${escapeHtml(data.speaker_health.selected.join(', ') || 'None')}. Save your changes below to update it.</p></div>`));
       }
       if (!data.source_connected) {
         const problem = data.source === 'sonos' ? 'The Sonos speakers are not answering' : 'Home Assistant is not connected';
-        main.append(el(`<div class="popup"><h3>${problem}</h3><p>The list may be out of date. Check the Speaker source page.</p></div>`));
+        main.append(el(`<div class="popup notice"><h3>${problem}</h3><p>The list may be out of date. Check the Speaker source page.</p></div>`));
       }
       const anyAirplay = shown.some((r) => r.airplay);
       const airplayProbe = data.airplay && data.airplay.probe;
       if (anyAirplay && airplayProbe && !airplayProbe.available) {
-        main.append(el(`<div class="popup" role="status"><h3>AirPlay 2 needs setup on the bridge</h3>
+        main.append(el(`<div class="popup notice" role="status"><h3>AirPlay 2 needs setup on the bridge</h3>
           <p>${escapeHtml(airplayProbe.reason || 'AirPlay 2 binaries are not installed yet.')}</p>
           <p>Run <code>sudo /opt/cr100-bridge/current/scripts/install-airplay2.sh</code> on the Raspberry Pi, then restart the bridge.</p></div>`));
       }
-      main.append(el('<h2 class="group-title">Available to controllers</h2>'));
-      if (!shown.length) main.append(el(`<p class="empty">${hidden.length ? 'Check Available on a speaker below to make it available.' : 'No speakers found. Check Speaker source.'}</p>`));
-      shown.forEach((row) => main.append(line(row)));
-      main.append(el('<h2 class="group-title">Hidden from all controllers</h2>'));
-      if (!hidden.length) main.append(el('<p class="empty">No speakers are hidden.</p>'));
-      hidden.forEach((row) => main.append(line(row)));
+      const rooms = (title, entries, empty) => {
+        const group = el(`<section class="rooms"><h2 class="group-title">${title}<span class="count">${entries.length}</span></h2></section>`);
+        if (entries.length) group.append(...entries.map(line));
+        else group.append(el(`<p class="empty">${empty}</p>`));
+        main.append(group);
+      };
+      rooms('Available to controllers', shown, hidden.length ? 'Turn on Available for a hidden speaker below.' : 'No speakers found. Check <a href="#source">Speaker source</a>.');
+      rooms('Hidden from controllers', hidden, 'No speakers are hidden.');
 
       const sonos = shown.filter((r) => r.sonos);
       const panel = el(`<div class="popup"><label class="field flush"><span>Read Favourites, playlists and the library from</span><select id="library"></select>
@@ -434,8 +468,8 @@ views.speakers = {
           <option value="wav">Lossless WAV (lowest latency, recommended for Sonos S1)</option>
           <option value="mp3">MP3 320 kbps (fallback for speakers that reject live WAV)</option>
         </select><span class="hint">Creates an AirPlay 2 receiver for each speaker with AirPlay 2 checked above. Grouped Sonos rooms play in sync through their coordinator.</span></label>
-        <label class="check"><input type="checkbox" id="airplay-volume-sync" ${airplaySettings.volume_sync ? 'checked' : ''}><span class="box">${ICONS.tick}</span><span>Sync AirPlay volume with the speaker</span></label>
-        <label class="field flush"><span>Maximum AirPlay volume (%)</span><input type="number" id="airplay-max-volume" min="1" max="100" value="${escapeHtml(String(airplaySettings.max_volume))}">
+        <label class="check"><input type="checkbox" id="airplay-volume-sync" ${airplaySettings.volume_sync ? 'checked' : ''}><span class="box"></span><span>Sync AirPlay volume with the speaker</span></label>
+        <label class="field flush"><span>Maximum AirPlay volume (%)</span><input type="number" id="airplay-max-volume" required min="1" max="100" value="${escapeHtml(String(airplaySettings.max_volume))}">
           <span class="hint">Limits how loud an iPhone or Mac volume slider can set the speaker (1–100).</span></label>
       </div>`);
       const apFmt = $('#airplay-format', apPanel);
@@ -467,7 +501,7 @@ views.speakers = {
         ? `<span class="chip">AirPlay · ${escapeHtml(row.airplay_session.client_name || 'Active')}</span>`
         : (row.shown && row.airplay_running ? '<span class="chip">AirPlay 2</span>' : '');
       const apToggle = row.shown
-        ? `<label class="check"><input type="checkbox" class="airplay-toggle" aria-label="AirPlay 2 for ${escapeHtml(row.name)}" ${row.airplay ? 'checked' : ''}><span class="box">${ICONS.tick}</span><span>AirPlay 2</span></label>`
+        ? `<label class="check"><input type="checkbox" class="airplay-toggle" aria-label="AirPlay 2 for ${escapeHtml(row.name)}" ${row.airplay ? 'checked' : ''}><span class="box"></span><span>AirPlay 2</span></label>`
         : '';
       const node = el(`<div class="line">
         <div class="tile${row.shown ? '' : ' off'}">${row.shown
@@ -477,9 +511,11 @@ views.speakers = {
           <div class="what"><div class="main">${escapeHtml(text.main)}${source}${apChip}</div><div class="sub">${escapeHtml(text.sub)}</div></div>
           <div class="tools"></div>
           ${apToggle}
-          <label class="check"><input type="checkbox" class="avail-toggle" aria-label="${escapeHtml(row.name)} available to controllers" ${row.shown ? 'checked' : ''}><span class="box">${ICONS.tick}</span><span>Available</span></label>
+          <label class="check"><input type="checkbox" class="avail-toggle" aria-label="${escapeHtml(row.name)} available to controllers" ${row.shown ? 'checked' : ''}><span class="box"></span><span>Available</span></label>
         </div></div>`);
       const tools = $('.tools', node);
+      $('.tile', node).append(tools);
+      node.classList.toggle('playing', row.state === 'playing');
       $('button.room-icon', node)?.addEventListener('click', (event) => pickIcon(row, event.currentTarget));
       if (row.shown) {
         const rename = el(mini('pencil', `Rename ${row.name}`));
@@ -505,7 +541,7 @@ views.speakers = {
       if (node) $(selector, node)?.focus();
     };
 
-    // The CR100's 21 room icons in a grey popup; the current one is a slate tile.
+    // Show the room glyphs on the same slate backing as the controller.
     const pickIcon = (row, trigger) => {
       const overlay = el(`<div class="picker" role="dialog" aria-modal="true" aria-labelledby="picker-title">
         <div class="popup"><h2 id="picker-title">Icon for ${escapeHtml(row.name)}</h2>
@@ -554,13 +590,16 @@ views.speakers = {
     };
 
     const save = async () => {
+      if (!$('#airplay-max-volume', main).reportValidity()) return;
+      const submitted = saved();
       const shown = rows.filter((r) => r.shown).sort(byName);
       const result = await api('PUT', '/api/speakers', {
         rooms: shown.map((r) => ({ key: r.key, name: r.custom_name, icon: r.custom_icon, airplay: Boolean(r.airplay) })),
         library: library || null,
         airplay_settings: airplaySettings,
       });
-      baseline = saved();
+      if (!main.isConnected) return;
+      baseline = submitted;
       changed();
       toast('Saved', result.message);
     };
@@ -627,6 +666,7 @@ views.controllers = {
     const openLogs = new Set();
     let renaming = false;
     let importing = false;
+    let reconnectPending = 0;
     let controllerDialogOpen = false;
 
     const remoteStatus = (ready, identity) => ready ? 'Controller is responding'
@@ -654,10 +694,10 @@ views.controllers = {
       main.append(el('<section class="panel smart-device-status" hidden></section>'));
       updateDevicesStatus(data);
       if (!data.radio_running) {
-        main.append(el(`<div class="popup"><h3>The bridge radio is not running</h3><p>Controllers cannot connect until the bridge is started on the Pi.</p></div>`));
+        main.append(el(`<div class="popup notice"><h3>The bridge radio is not running</h3><p>Controllers cannot connect until the bridge is started on the Pi.</p></div>`));
       }
       if (data.speaker_health && !data.speaker_health.healthy) {
-        main.append(el(`<div class="popup" role="status"><h3>Controller speakers need attention</h3><p>${escapeHtml(data.speaker_health.message)}</p><p>A working radio connection does not mean the controller’s speakers are ready.</p></div>`));
+        main.append(el(`<div class="popup notice" role="status"><h3>Controller speakers need attention</h3><p>${escapeHtml(data.speaker_health.message)}</p><p>A working radio connection does not mean the controller’s speakers are ready.</p></div>`));
       }
       const pairingRunning = Boolean(data.pairing?.running);
       const last = data.controllers.length === 1;
@@ -766,13 +806,10 @@ views.controllers = {
           <ul class="timeline">${events.slice().reverse().map((e) =>
             `<li><span class="dot ${EVENT_TONE[e.event] || 'bad'}"></span><time>${clock(e.time)}</time><span>${escapeHtml(text(e))}</span></li>`).join('')}</ul></details>
       </figure>`);
-      const track = el('<span class="rail"></span>');
-      $('.track', node).append(track);
-      for (const e of events) {
-        const mark = el(`<span class="mark ${EVENT_TONE[e.event] || 'bad'}" title="${escapeHtml(`${clock(e.time)} · ${text(e)}`)}"></span>`);
-        mark.style.left = `${Math.min(100, Math.max(0, (e.time - start) / span * 100))}%`;
-        track.append(mark);
-      }
+      $('.track', node).innerHTML = `<svg class="rail" aria-hidden="true">${events.map(e => {
+        const position = Math.min(100, Math.max(0, (e.time - start) / span * 100));
+        return `<circle class="mark ${EVENT_TONE[e.event] || 'bad'}" cx="${position}%" cy="50%" r="6"><title>${escapeHtml(clock(e.time) + ' · ' + text(e))}</title></circle>`;
+      }).join('')}</svg>`;
       $('.event-log', node).addEventListener('toggle', (event) => {
         if (event.currentTarget.open) openLogs.add(c.mac); else openLogs.delete(c.mac);
       });
@@ -801,6 +838,7 @@ views.controllers = {
           <dl class="meta-grid">
             <div><dt>Address</dt><dd>${escapeHtml(c.ip || 'Not known yet')}</dd></div>
             <div><dt>Wi‑Fi address</dt><dd>${escapeHtml(c.mac)}</dd></div>
+            <div><dt>Battery</dt><dd>${Number.isFinite(c.battery_percent) ? escapeHtml(c.battery_percent) + '%' : 'Not reported'}</dd></div>
             <div><dt>Details from</dt><dd>${c.details_at ? escapeHtml(clock(c.details_at)) : 'Once connected'}</dd></div>
           </dl>
           <div class="settings-list">
@@ -810,6 +848,9 @@ views.controllers = {
             <div class="setting"><span class="what"><span class="main">Rooms shown</span>
               <span class="sub">${c.visible_components == null ? 'All available rooms' : 'Custom selection'}</span></span>
               <button type="button" class="inline-button quiet choose-rooms" aria-label="Choose rooms for ${escapeHtml(c.name)}">Choose rooms</button></div>
+            <label class="setting check"><span class="what"><span class="main">Reconnect automatically</span>
+              <span class="sub">Retry when this controller loses its radio link.</span></span>
+              <input type="checkbox" class="reconnect" ${c.auto_reconnect !== false ? 'checked' : ''} aria-label="Reconnect ${escapeHtml(c.name)} automatically"><span class="box"></span></label>
             <div class="setting"><span class="what"><span class="main">Forget this controller</span>
               <span class="sub">Removes it and its settings from the bridge. Pair it again to bring it back.</span></span>
               <button type="button" class="inline-button quiet forget-controller" ${pairingRunning ? 'disabled' : ''}>Forget</button></div>
@@ -823,16 +864,37 @@ views.controllers = {
       $('.remote-controller', node).addEventListener('click', async (event) => {
         const trigger = event.currentTarget;
         trigger.disabled = true;
-        try { openRemote(await api('GET', `/api/controllers/${c.mac}/remote`), trigger); }
+        try {
+          const data = await api('GET', `/api/controllers/${c.mac}/remote`);
+          if (main.isConnected) openRemote(data, trigger);
+        }
         catch (error) { toast('Remote control unavailable', error.message, true); }
         finally { trigger.disabled = false; }
       });
       $('.choose-rooms', node).addEventListener('click', async (event) => {
         const trigger = event.currentTarget;
         trigger.disabled = true;
-        try { chooseRooms(await api('GET', `/api/controllers/${c.mac}/components`), trigger); }
+        try {
+          const data = await api('GET', `/api/controllers/${c.mac}/components`);
+          if (main.isConnected) chooseRooms(data, trigger);
+        }
         catch (error) { toast('Room selection unavailable', error.message, true); }
         finally { trigger.disabled = false; }
+      });
+      $('.reconnect', node).addEventListener('change', async ({ currentTarget: input }) => {
+        reconnectPending++;
+        input.disabled = true;
+        try {
+          const result = await api('PUT', `/api/controllers/${c.mac}/reconnect`, { enabled: input.checked });
+          input.checked = result.auto_reconnect;
+          toast('Reconnect settings saved', result.message);
+        } catch (error) {
+          input.checked = !input.checked;
+          toast('Reconnect setting unchanged', error.message, true);
+        } finally {
+          reconnectPending--;
+          input.disabled = false;
+        }
       });
       $('.forget-controller', node).addEventListener('click', async (event) => {
         const effect = last
@@ -1057,7 +1119,7 @@ views.controllers = {
             <button type="button" class="install-change-package" hidden>Use another .upd package</button>
             <div class="bootstrap-identity" hidden><dl class="meta-grid"><div><dt>Package</dt><dd class="bootstrap-filename"></dd></div><div class="bootstrap-version-row" hidden><dt>Firmware version</dt><dd class="bootstrap-version"></dd></div><div><dt>SHA-256</dt><dd class="bootstrap-sha hash"></dd></div><div class="bootstrap-key-row" hidden><dt>Public key SHA-256</dt><dd class="bootstrap-key-sha hash"></dd></div></dl></div>
             <div class="bootstrap-destination" hidden><p>Flash destination</p><dl class="meta-grid"><div><dt>Controller</dt><dd class="bootstrap-controller"></dd></div><div><dt>Firmware bank</dt><dd class="bootstrap-bank"></dd></div><div><dt>Generation</dt><dd class="bootstrap-generation"></dd></div></dl></div>
-            <label class="check install-review" hidden><input type="checkbox" class="bootstrap-reviewed"><span class="box">${ICONS.tick}</span><span>I checked this package and flash destination.</span></label>
+            <label class="check install-review" hidden><input type="checkbox" class="bootstrap-reviewed"><span class="box"></span><span>I checked this package and flash destination.</span></label>
             <p class="bootstrap-error error" role="alert"></p></div>
             <figure class="install-figure"><div class="install-device"><div class="install-screen"><img class="install-image" alt=""><span class="install-image-fallback" hidden>Controller screen example unavailable</span></div><div class="install-device-controls" aria-hidden="true"><i></i><i></i><i></i></div></div><figcaption class="install-caption"></figcaption></figure></div>
           <footer class="install-footer"><p class="bootstrap-status" role="status" aria-live="polite"></p>
@@ -1386,7 +1448,7 @@ views.controllers = {
         if (!item.enabled && !selected.has(item.key)) continue;
         const detail = !item.enabled ? 'Currently unavailable to controllers'
           : item.parent_names?.length ? `Shown with ${item.parent_names.join(' or ')}` : '';
-        const row = el(`<label class="check controller-component-option"><input type="checkbox"><span class="box">${ICONS.tick}</span>
+        const row = el(`<label class="check controller-component-option"><input type="checkbox"><span class="box"></span>
           <span><strong>${escapeHtml(item.name)}</strong>${detail ? `<span class="sub">${escapeHtml(detail)}</span>` : ''}</span></label>`);
         const input = $('input', row);
         input.addEventListener('change', () => {
@@ -1438,7 +1500,8 @@ views.controllers = {
         }
         catch (error) { controller.bootstrap_error = error.message; }
       }));
-      if (passive && (renaming || importing || controllerDialogOpen || document.activeElement?.id === 'pairing-import' || document.activeElement?.id === 'radio-channel' || document.activeElement?.closest('.firmware-entry') || [...firmwarePanels.values()].some((panel) => panel.isBusy()) || [...bootstrapPanels.values()].some((panel) => panel.isBusy() || panel.isOpen()))) {
+      if (!main.isConnected) return;
+      if (passive && (reconnectPending || main.querySelector(':focus-visible') || renaming || importing || controllerDialogOpen || document.activeElement?.id === 'pairing-import' || document.activeElement?.id === 'radio-channel' || document.activeElement?.closest('.firmware-entry') || [...firmwarePanels.values()].some((panel) => panel.isBusy()) || [...bootstrapPanels.values()].some((panel) => panel.isBusy() || panel.isOpen()))) {
         for (const controller of data.controllers) {
           bootstrapPanels.get(controller.mac)?.update(controller.bootstrap, controller.bootstrap_error, controller.firmware_identity, controller.default_cfw);
           firmwarePanels.get(controller.mac)?.update(controller.update, controller.firmware, controller.firmware_identity);
@@ -1468,9 +1531,13 @@ function cr100Screen() {
         <ul class="cr100-list"></ul>
         <div class="cr100-keys"><span></span><span class="cr100-middle"></span><span>View Queue</span></div>
       </div>
-      <div class="cr100-wheel" aria-hidden="true"><span></span></div>
+      <div class="cr100-wheel">
+        <button type="button" data-step="-1" aria-label="Previous menu entry">${ICONS.up}</button>
+        <button type="button" data-jump aria-label="Go to selected menu entry">OK</button>
+        <button type="button" data-step="1" aria-label="Next menu entry">${ICONS.down}</button>
+      </div>
     </div>
-    <figcaption class="hint">Preview of the controller. Locks show only when an entry is opened.</figcaption>
+    <figcaption class="hint">Use the arrows to preview an entry. Press OK to edit it.</figcaption>
   </figure>`);
   const list = $('.cr100-list', node);
   const update = ({ room, service, items, selected }) => {
@@ -1495,6 +1562,303 @@ function cr100Screen() {
   return { node, update, describe };
 }
 
+const RUFFLE_PATH = '/static/vendor/ruffle/';
+let rufflePlayer;
+function loadRuffle() {
+  if (!rufflePlayer) rufflePlayer = new Promise((resolve, reject) => {
+    window.RufflePlayer = window.RufflePlayer || {};
+    window.RufflePlayer.config = { publicPath: RUFFLE_PATH, polyfills: false, autoplay: 'on', unmuteOverlay: 'hidden',
+      splashScreen: false, contextMenu: 'off', letterbox: 'off', logLevel: 'error', allowScriptAccess: false,
+      openUrlMode: 'deny', showSwfDownload: false, warnOnUnsupportedContent: false };
+    const script = document.createElement('script');
+    script.src = RUFFLE_PATH + 'ruffle.js';
+    script.addEventListener('load', () => resolve(window.RufflePlayer.newest()));
+    script.addEventListener('error', () => { rufflePlayer = null; reject(new ApiError('The preview player did not load.')); });
+    document.head.append(script);
+  });
+  return rufflePlayer;
+}
+
+// One player per visible screen. Removing the custom element disconnects its WASM runtime.
+let previewFetchPromise = null;
+function fetchPreviewFirmware(mac) {
+  if (!previewFetchPromise) {
+    previewFetchPromise = api('POST', '/api/spotify/preview/' + encodeURIComponent(mac) + '/fetch', {})
+      .finally(() => { previewFetchPromise = null; });
+  }
+  return previewFetchPromise;
+}
+
+function controllerPreview(drawing, virtual = false) {
+  const { node } = drawing, screen = $('.cr100-screen', node), wheel = $('.cr100-wheel', node);
+  const caption = $('figcaption', node), draftHint = caption.textContent;
+  const display = el('<div class="cr100-display"></div>');
+  const live = el('<div class="cr100-live" hidden></div>');
+  const status = el('<div class="preview-status" role="status"></div>');
+  screen.before(display);
+  display.append(screen, live, status);
+  const mode = el('<select class="preview-mode" aria-label="Preview mode" hidden><option value="live">Saved menu</option><option value="draft">Draft menu</option></select>');
+  const restart = el('<button type="button" class="inline-button quiet small" hidden>Restart</button>');
+  const download = el('<button type="button" class="inline-button quiet small" hidden>Retry download</button>');
+  if (virtual) {
+    $('.virtual-head [data-close]', node.parentElement).before(download, restart);
+  } else {
+    node.prepend(mode);
+    node.append(download, restart);
+  }
+  function loading(message) {
+    status.textContent = message;
+    caption.textContent = '';
+    download.hidden = true;
+  }
+  let request = 0, run = 0, info, player, activeMac = '';
+  function stop() {
+    run++;
+    player?.remove();
+    player = null;
+    live.hidden = true;
+    screen.hidden = false;
+    wheel.hidden = false;
+    restart.hidden = true;
+    download.hidden = true;
+  }
+  function draw(offline = false) {
+    stop();
+    status.textContent = '';
+    caption.textContent = virtual ? '' : (offline ? 'Offline preview · ' : '') + draftHint;
+    download.hidden = !(offline && !info?.available && info?.can_fetch && activeMac);
+    if (virtual && activeMac && !info?.available && download.hidden) {
+      caption.append(el('<a href="#controllers" data-close>Stage firmware in Controllers</a>'));
+    }
+    drawing.redraw?.();
+    if (virtual && document.activeElement === document.body) screen.focus({ preventScroll: true });
+  }
+  async function start() {
+    stop();
+    const version = run;
+    loading('Starting controller…');
+    try {
+      const ruffle = await loadRuffle();
+      if (run !== version || !node.isConnected) return;
+      player = ruffle.createPlayer();
+      player.className = 'cr100-player';
+      player.tabIndex = 0;
+      player.setAttribute('aria-label', 'Live CR100 controller screen');
+      screen.hidden = true;
+      wheel.hidden = !virtual;
+      live.hidden = false;
+      live.replaceChildren(player);
+      const instance = player.ruffle ? player.ruffle(1) : player;
+      await instance.load({ url: info.movie, fontSources: info.fonts,
+        parameters: { smapiUrl: info.smapi_url, serviceName: info.service_name } });
+      if (version !== run || !node.isConnected) return;
+      restart.hidden = false;
+      status.textContent = '';
+      if (!virtual) caption.textContent = 'After saving, reopen the service to see changes.';
+      if (virtual && (document.activeElement === document.body || node.contains(document.activeElement)
+          || [download, restart].includes(document.activeElement))) player.focus({ preventScroll: true });
+    } catch (error) {
+      if (version !== run) return;
+      mode.value = 'draft';
+      draw(true);
+      restart.hidden = false;
+    }
+  }
+  async function pullFromSonos(mac, version) {
+    loading('Downloading controller display…');
+    try {
+      const fetched = await fetchPreviewFirmware(mac);
+      if (version !== request || !node.isConnected) return null;
+      info = fetched;
+      if (info.available) {
+        mode.hidden = virtual;
+        await start();
+        return info;
+      }
+      draw(true);
+      return info;
+    } catch (error) {
+      if (version !== request || !node.isConnected) return null;
+      draw(true);
+      return info;
+    }
+  }
+  async function load(mac) {
+    const version = ++request;
+    activeMac = mac || '';
+    stop();
+    mode.hidden = true;
+    mode.value = 'live';
+    loading('Preparing controller preview…');
+    let result;
+    try {
+      result = mac ? await api('GET', '/api/spotify/preview/' + encodeURIComponent(mac)) : {};
+    } catch {
+      result = {};
+    }
+    if (version !== request || !node.isConnected) return;
+    info = result;
+    if (!info.available && info.can_fetch && mac) {
+      return await pullFromSonos(mac, version);
+    }
+    if (!info.available) { draw(true); return info; }
+    mode.hidden = virtual;
+    await start();
+    return info;
+  }
+  mode.addEventListener('change', () => mode.value === 'live' ? start() : draw());
+  restart.addEventListener('click', () => { mode.value = 'live'; start(); });
+  download.addEventListener('click', () => { if (activeMac) pullFromSonos(activeMac, request); });
+  return { load, dispose() { request++; stop(); }, get player() { return player; } };
+}
+
+async function openControllerPreview() {
+  const trigger = menuButton.offsetWidth ? menuButton : $('.hardware');
+  menuOpen(false);
+  const overlay = el(`<div class="picker">
+    <section class="popup virtual" role="dialog" aria-modal="true" aria-labelledby="virtual-title">
+      <div class="virtual-head">
+        <h2 id="virtual-title">Virtual CR100</h2>
+        <select aria-label="Controller" disabled><option>Loading…</option></select>
+        <button type="button" class="inline-button quiet small" data-close>Close</button>
+      </div>
+    </section></div>`);
+  const select = $('select', overlay), drawing = cr100Screen(), { node } = drawing;
+  $('.virtual', overlay).append(node);
+  const device = $('.cr100-device', node), screen = $('.cr100-screen', node);
+  screen.removeAttribute('aria-hidden');
+  screen.tabIndex = 0;
+  screen.setAttribute('aria-live', 'polite');
+  $('figcaption', node).after(el(`<div class="shortcuts">
+    <span><kbd>↑</kbd> <kbd>↓</kbd> Browse</span><span><kbd>Enter</kbd> Select</span>
+    <span><kbd>Esc</kbd> Back</span><span><kbd>1–3</kbd> Soft keys</span>
+  </div>`));
+  device.prepend(el(`<div class="volume-keys" aria-hidden="true">
+    <span class="pearl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      <path d="M4 8h5l8-5v18l-8-5H4zM3 2l18 20"/>
+    </svg></span>
+    <span class="pearl rocker"><span>+</span>vol<span>−</span></span>
+  </div>`));
+  $('.cr100-wheel', node).innerHTML = `
+    <div class="deck-row">
+      <span class="pearl" aria-hidden="true">zones</span>
+      <button class="pearl return-key" data-key="Escape" aria-label="Back">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M1 8l8-6v4.5h6a7 7 0 0 1 0 14H4v-3h11a4 4 0 0 0 0-8H9V14z"/>
+        </svg>
+      </button>
+      <span class="pearl" aria-hidden="true">music</span>
+    </div>
+    <div class="dial">
+      <button data-key="ArrowUp" aria-label="Scroll up"></button>
+      <button class="pearl" data-key="Enter" aria-label="Select"></button>
+      <button data-key="ArrowDown" aria-label="Scroll down"></button>
+    </div>
+    <div class="deck-row transport" aria-hidden="true">
+      <span class="pearl"><svg viewBox="0 0 24 24"><path d="M1 6h3v12H1zM4 12l9-6v12zm9 0 9-6v12z"/></svg></span>
+      <span class="pearl"><svg viewBox="0 0 24 24"><path d="M2 6v12l10-6zm12 0h3v12h-3zm6 0h3v12h-3z"/></svg></span>
+      <span class="pearl"><svg viewBox="0 0 24 24"><path d="M23 6h-3v12h3zM20 12l-9-6v12zm-9 0L2 6v12z"/></svg></span>
+    </div>`;
+  device.append(el('<div class="physical-keys"><button data-key="1" aria-label="Soft key 1"></button><button data-key="2" aria-label="Soft key 2"></button><button data-key="3" aria-label="Soft key 3"></button></div>'));
+  const preview = controllerPreview(drawing, true);
+  $('.preview-status', node).textContent = 'Preparing controller preview…';
+  let generation = 0, items = [], selected = 0, details = false, service;
+  function render() {
+    const entry = items[selected];
+    drawing.update({ room: 'Offline preview', service, items, selected });
+    if (details && entry) {
+      const detail = el('<li class="entry-detail"></li>');
+      detail.textContent = entry.label + (entry.locked ? ' · Locked by administrator' : ' · ' + (entry.target || 'Saved menu entry'));
+      $('.cr100-list', node).replaceChildren(detail);
+    }
+    const keys = $('.cr100-keys', node).children;
+    keys[0].textContent = 'First';
+    keys[1].textContent = details ? 'Back' : 'Details';
+    keys[2].textContent = 'Last';
+  }
+  function navigate(key) {
+    if (!items.length) return;
+    if (key === 'Enter' || key === '2') details = !details;
+    else {
+      details = false;
+      if (key === 'ArrowUp') selected = (selected + items.length - 1) % items.length;
+      if (key === 'ArrowDown') selected = (selected + 1) % items.length;
+      if (key === '1') selected = 0;
+      if (key === '3') selected = items.length - 1;
+    }
+    render();
+  }
+  const codes = { ArrowUp: 38, ArrowDown: 40, Enter: 13, Escape: 27, 1: 49, 2: 50, 3: 51 };
+  function press(key) {
+    if ($('.preview-status', device).textContent) return;
+    const player = preview.player;
+    if (!player) { screen.focus(); navigate(key); return; }
+    player.focus({ preventScroll: true });
+    for (const type of ['keydown', 'keyup']) {
+      player.dispatchEvent(new KeyboardEvent(type, { key, code: key.length === 1 ? 'Digit' + key : key,
+        keyCode: codes[key], which: codes[key], bubbles: true, composed: true, cancelable: true }));
+    }
+  }
+  let lastStep = -Infinity;
+  $('.dial', device).addEventListener('wheel', event => {
+    if (event.ctrlKey || !event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+    event.preventDefault();
+    if (event.timeStamp - lastStep < 110) return;
+    lastStep = event.timeStamp;
+    press(event.deltaY < 0 ? 'ArrowUp' : 'ArrowDown');
+  }, { passive: false });
+  device.addEventListener('click', event => {
+    const key = event.target.closest('[data-key]')?.dataset.key;
+    if (key) press(key);
+  });
+  device.addEventListener('keydown', event => {
+    // Let the player handle its own events, including those sent by press().
+    if (event.target.closest('.cr100-live') || !Object.hasOwn(codes, event.key) || event.altKey || event.metaKey || event.ctrlKey) return;
+    if (event.key === 'Enter' && event.target.closest('button')) return;
+    event.preventDefault();
+    press(event.key);
+  });
+  async function choose() {
+    const version = ++generation, mac = select.value;
+    items = []; selected = 0; details = false; service = 'Spotify';
+    render();
+    // Restart can also fall back after a successful first load.
+    drawing.redraw = async () => {
+      if (items.length) return render();
+      try {
+        const menu = mac ? await api('GET', '/api/spotify/menu/' + encodeURIComponent(mac)) :
+          { items: ['Search', 'Playlists', 'Albums', 'Artists'].map(label => ({ label })) };
+        if (version !== generation) return;
+        items = menu.items;
+        if (!items.length) items = [{ label: 'No saved entries' }];
+      } catch (error) {
+        if (version !== generation) return;
+        items = [{ label: 'Saved menu unavailable' }];
+      }
+      render();
+    };
+    const loading = preview.load(mac);
+    screen.focus({ preventScroll: true });
+    const info = await loading;
+    if (version !== generation || !overlay.isConnected) return;
+    service = info?.service_name;
+    if (!preview.player) render();
+  }
+  select.addEventListener('change', choose);
+  openModal(overlay, trigger, screen, () => { generation++; preview.dispose(); });
+  try {
+    const { controllers } = await api('GET', '/api/controllers');
+    if (!overlay.isConnected) return;
+    select.replaceChildren(...controllers.map(c => new Option(c.name || c.mac, c.mac)));
+    select.disabled = controllers.length < 2;
+    if (!controllers.length) select.append(new Option('Sample controller', ''));
+    await choose();
+  } catch (error) {
+    select.replaceChildren(new Option('Controllers unavailable', ''));
+    await choose();
+  }
+}
+
 async function spotifyMenuEditor(main, onDirty, onConnectionStatus = () => {}, serviceName = () => 'Spotify') {
   const box = el(`<section class="popup spotify-menu-editor">
     <label class="field"><span>Controller</span><select class="sp-controller" aria-label="Controller to edit"></select></label>
@@ -1517,6 +1881,7 @@ async function spotifyMenuEditor(main, onDirty, onConnectionStatus = () => {}, s
   </section>`);
   const preview = cr100Screen();
   $('.menu-workbench', box).append(preview.node);
+  const livePreview = controllerPreview(preview);
   const folders = el(`<section class="popup spotify-folder-panel">
     <div class="strip-head"><span class="dot sp-folder-dot"></span><span class="sp-folder-status" role="status">Loading folder status…</span></div>
     <p class="hint">Pin a Spotify folder to mirror its playlists and subfolders on this controller. What is inside follows Spotify and refreshes by itself; if Spotify is unavailable, the last complete tree is kept.</p>
@@ -1541,7 +1906,21 @@ async function spotifyMenuEditor(main, onDirty, onConnectionStatus = () => {}, s
     selected = Math.min(selected, Math.max(0, items.length - 1));
     preview.update({ room: select.selectedOptions[0]?.textContent, service: serviceName(), items, selected });
     preview.node.setAttribute('aria-label', preview.describe(items));
+    preview.node.querySelectorAll('.cr100-wheel button').forEach(button => { button.disabled = !items.length; });
+    $('[data-jump]', preview.node).setAttribute('aria-label', 'Edit ' + (items[selected]?.label || 'selected entry'));
+    [...list.children].forEach((entry, index) => entry.classList.toggle('selected', index === selected));
   };
+  preview.redraw = showPreview;
+  $('.cr100-wheel', preview.node).addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button || !items.length) return;
+    if (button.hasAttribute('data-jump')) {
+      list.children[selected]?.querySelector('.entry-label:enabled, .lock-toggle')?.focus();
+    } else {
+      selected = (selected + Number(button.dataset.step) + items.length) % items.length;
+      showPreview();
+    }
+  });
   const changed = () => {
     const value = JSON.stringify(items) !== baseline;
     saveButton.disabled = !activeMac || !value;
@@ -1604,6 +1983,7 @@ async function spotifyMenuEditor(main, onDirty, onConnectionStatus = () => {}, s
     if (version !== generation) return;
     activeMac = mac; items = editorItems(result.items); baseline = JSON.stringify(items); selected = 0;
     renderItems(); changed(); addControls.hidden = false;
+    livePreview.load(mac);
   };
   select.addEventListener('change', async () => {
     const mac = select.value;
@@ -1612,8 +1992,13 @@ async function spotifyMenuEditor(main, onDirty, onConnectionStatus = () => {}, s
   });
   const save = async () => {
     if (!activeMac || JSON.stringify(items) === baseline) return null;
+    const version = generation, submitted = JSON.stringify(items);
     const result = await api('PUT', '/api/spotify/menu/' + encodeURIComponent(activeMac), { items });
-    items = editorItems(result.items); baseline = JSON.stringify(items); renderItems(); changed();
+    if (version !== generation || !box.isConnected) return result;
+    const stored = editorItems(result.items);
+    baseline = JSON.stringify(stored);
+    if (JSON.stringify(items) === submitted) { items = stored; renderItems(); }
+    changed();
     menuStatus.textContent = result.message;
     return result;
   };
@@ -1629,8 +2014,10 @@ async function spotifyMenuEditor(main, onDirty, onConnectionStatus = () => {}, s
   });
   $('.sp-add-link', box).addEventListener('click', async event => {
     const button = event.currentTarget; button.disabled = true; $('.sp-add-error', box).textContent = '';
+    const version = generation;
     try {
       const result = await api('POST', '/api/spotify/resolve', { uri: $('.sp-link', box).value.trim() });
+      if (version !== generation || !box.isConnected) return;
       add('spotify', result.uri, result.name); $('.sp-link', box).value = '';
     } catch (error) { $('.sp-add-error', box).textContent = error.message; }
     finally { button.disabled = false; }
@@ -1772,14 +2159,14 @@ views.spotify = {
       try {
         const result = await api('POST', '/api/spotify/finish', { address: $('#sp-address', signIn).value });
         toast('Signed in', result.message);
-        show('spotify');
+        if (main.isConnected) show('spotify');
       } catch (error) { $('#sp-error', signIn).textContent = error.message; }
     });
 
     const form = el(`<div class="popup">
       <div class="settings-list flush">
         <label class="setting check"><span class="what"><span class="main">Show Spotify on the controller</span></span>
-          <input type="checkbox" id="sp-enabled" ${data.enabled ? 'checked' : ''}><span class="box">${ICONS.tick}</span></label>
+          <input type="checkbox" id="sp-enabled" ${data.enabled ? 'checked' : ''}><span class="box"></span></label>
       </div>
       <label class="field gap-above"><span>Name on the controller</span><input type="text" id="sp-name" maxlength="24" value="${escapeHtml(data.name)}"></label>
     </div>`);
@@ -1800,7 +2187,7 @@ views.spotify = {
       <div class="settings-list flush">
         <label class="setting check"><span class="what"><span class="main">Autoplay similar music</span>
           <span class="sub">When music started from this bridge ends, keep playing related tracks outside the Sonos queue. Music you queue comes first. Turning it off lets the current track finish; Spotify’s own Autoplay setting is unchanged.</span></span>
-          <input type="checkbox" id="sp-autoplay" ${data.autoplay ? 'checked' : ''}><span class="box">${ICONS.tick}</span></label>
+          <input type="checkbox" id="sp-autoplay" ${data.autoplay ? 'checked' : ''}><span class="box"></span></label>
       </div>
       <div class="strip-head gap-above"><span class="dot sp-playback-dot"></span><span class="sp-playback-status" role="status"></span>
         <button type="button" class="inline-button quiet sp-connect-playback" disabled>Connect playback</button></div>
@@ -1830,7 +2217,7 @@ views.spotify = {
         data.authorized
           ? { label: 'Sign out', run: async () => {
               if (!confirm('Sign the bridge out of Spotify? Spotify disappears from the controller until you sign in again.')) return;
-              const result = await api('POST', '/api/spotify/sign-out'); toast('Signed out', result.message); show('spotify'); } }
+              const result = await api('POST', '/api/spotify/sign-out'); toast('Signed out', result.message); if (main.isConnected) show('spotify'); } }
           : { label: 'Sign in to Spotify', disabled: !data.client_id || isDirty, run: async () => {
               const tab = window.open('about:blank', '_blank');
               const { url } = await api('POST', '/api/spotify/sign-in');
@@ -1839,7 +2226,9 @@ views.spotify = {
         null,
         { label: 'Save changes', disabled: (!isDirty && !menuDirty) || (menuDirty && !menuEditor), run: async () => {
             let result = menuDirty ? await menuEditor.save() : null;
+            if (!main.isConnected || menuDirty) return;
             if (isDirty) result = await api('PUT', '/api/spotify', values());
+            if (!main.isConnected || menuDirty) return;
             setDirty(false); toast('Saved', result?.message); show('spotify'); } },
       ]);
     };
@@ -1888,7 +2277,9 @@ views.source = {
     const sonosValues = () => ({ hosts: $('#sonos-hosts', sonosForm).value.trim() });
     const baseline = JSON.stringify([haValues(), sonosValues()]);
 
+    let live = data;
     const status = (name) => {
+      const { sonos, home_assistant: ha } = live;
       if (name === 'sonos') {
         if (!sonos.connected) return { dot: 'bad', text: escapeHtml(sonos.error || 'The Sonos speakers are not answering.') };
         const count = sonos.speakers.length;
@@ -1899,16 +2290,17 @@ views.source = {
       return { dot: 'bad', text: escapeHtml(ha.error || 'Not connected.') };
     };
 
-    const render = () => {
-      settings.innerHTML = '';
+    const statusPanel = () => {
       const state = status(chosen);
-      const health = chosen === data.source ? data.speaker_health : null;
+      const health = chosen === live.source ? live.speaker_health : null;
       const chips = (names) => `<ul class="area-map">${names.length ? names.map((name) => `<li>${escapeHtml(name)}</li>`).join('') : '<li class="muted">None</li>'}</ul>`;
-      settings.append(el(`<div class="popup source-status" role="status"><div class="state-line"><span class="dot ${state.dot}"></span><span>${state.text}</span></div>
+      return el(`<div class="popup source-status" role="status"><div class="state-line"><span class="dot ${state.dot}"></span><span>${state.text}</span></div>
         ${state.rooms ? chips(state.rooms) : ''}
         ${health ? `<div class="selected-rooms"><span class="meta">Available to controllers</span>${chips(health.selected)}
-          <p class="hint">${escapeHtml(health.message)} <a href="#speakers">Change on Speakers</a></p></div>` : ''}</div>`));
-      settings.append(chosen === 'sonos' ? sonosForm : haForm);
+          <p class="hint">${escapeHtml(health.message)} <a href="#speakers">Change on Speakers</a></p></div>` : ''}</div>`);
+    };
+    const render = () => {
+      settings.replaceChildren(statusPanel(), chosen === 'sonos' ? sonosForm : haForm);
       update();
     };
 
@@ -1934,22 +2326,36 @@ views.source = {
       if (JSON.stringify(haNow) !== JSON.stringify(haThen)) result = await api('PUT', '/api/home-assistant', haNow);
       if (JSON.stringify(sonosNow) !== JSON.stringify(sonosThen)) result = await api('PUT', '/api/sonos', sonosNow);
       if (chosen !== data.source) result = await api('PUT', '/api/source', { source: chosen });
+      if (!main.isConnected) return;
       setDirty(false);
       toast('Saved', result ? result.message : '');
-      setTimeout(() => show('source'), 1500);
+      setTimeout(() => { if (main.isConnected && !dirty) show('source'); }, 1500);
     };
 
     choices.addEventListener('change', (event) => { chosen = event.target.value; render(); });
     haForm.addEventListener('input', update);
     sonosForm.addEventListener('input', update);
     render();
+    let polling = false;
+    pollTimer = setInterval(async () => {
+      if (polling || document.hidden || !main.isConnected || dirty) return;
+      polling = true;
+      try {
+        const fresh = await api('GET', '/api/source');
+        if (!main.isConnected || dirty || fresh.source !== data.source) return;
+        live = fresh;
+        const old = $('.source-status', settings), next = statusPanel();
+        if (!old.contains(document.activeElement) && !old.isEqualNode(next)) old.replaceWith(next);
+      } catch { /* Keep the last reading until the next poll. */ }
+      finally { polling = false; }
+    }, 15000);
   },
 };
 
 // Radio ------------------------------------------------------------------------------------
 // One settings row: a CR100 check box, or a select on the right.
 const settingCheck = (name, label, checked, sub = '') => `<label class="setting check"><span class="what"><span class="main">${label}</span>${
-  sub ? `<span class="sub">${sub}</span>` : ''}</span><input type="checkbox" name="${name}" ${checked ? 'checked' : ''}><span class="box">${ICONS.tick}</span></label>`;
+  sub ? `<span class="sub">${sub}</span>` : ''}</span><input type="checkbox" name="${name}" ${checked ? 'checked' : ''}><span class="box"></span></label>`;
 const settingSelect = (name, label, options, sub = '') => `<label class="setting"><span class="what"><span class="main">${label}</span>${
   sub ? `<span class="sub">${sub}</span>` : ''}</span><select name="${name}">${options.map(([value, text]) => `<option value="${escapeHtml(value)}">${escapeHtml(text)}</option>`).join('')}</select></label>`;
 
@@ -2030,13 +2436,16 @@ views.radio = {
     const save = async () => {
       const settings = {};
       for (const field of form.elements) if (field.name) settings[field.name] = field.type === 'checkbox' ? field.checked : field.value;
+      const submitted = snapshot();
       await api('PUT', '/api/radio', { settings });
-      baseline = snapshot(); setDirty(false); keys(); toast('Saved', 'Radio preferences updated.');
+      if (!main.isConnected) return;
+      baseline = submitted; changed(); toast('Saved', 'Radio preferences updated.');
     };
-    const act = async (command, body) => { await api('POST', '/api/radio/' + command, body); setDirty(false); await show('radio'); };
+    const reload = () => main.isConnected && show('radio');
+    const act = async (command, body) => { await api('POST', '/api/radio/' + command, body); await reload(); };
     const keys = () => {
       if (!main.isConnected) return;
-      softkeys([{ label: 'Refresh Radio', run: () => act('refresh', {}) }, null,
+      softkeys([{ label: 'Refresh Radio', run: () => { if (!dirty || confirm('Discard your unsaved Radio preferences?')) return act('refresh', {}); } }, null,
         { label: 'Save changes', disabled: !dirty, run: save }]);
     };
     baseline = snapshot();
@@ -2049,7 +2458,7 @@ views.radio = {
     $('#radio-location', main).addEventListener('submit', async (event) => {
       event.preventDefault();
       if (dirty && !confirm('Discard your unsaved Radio preferences?')) return;
-      try { await api('POST', '/api/radio/location', { zip: event.target.elements.zip.value }); toast('Location updated'); setDirty(false); await show('radio'); }
+      try { await api('POST', '/api/radio/location', { zip: event.target.elements.zip.value }); toast('Location updated'); await reload(); }
       catch (e) { toast('Location not changed', e.message, true); }
     });
 
@@ -2102,7 +2511,7 @@ views.radio = {
         try {
           const here = trail[trail.length - 1];
           await api('POST', '/api/radio/location-select', { id: here.id, label: here.label, ancestors: trail.slice(0, -1).map((step) => step.id) });
-          modal.close(); setDirty(false); toast('Location updated'); await show('radio');
+          modal.close(); toast('Location updated'); await reload();
         } catch (e) { if (overlay.isConnected) { $('.error', overlay).textContent = e.message; use.disabled = false; } }
       });
       load();
@@ -2123,8 +2532,8 @@ views.radio = {
           if (action === 'up') await act('favorite-edit', { id: item.id, index: index - 1 });
           if (action === 'rename') {
             editInPlace($('.main', row), { value: item.title, label: `Name for ${item.title}`, maxlength: 250 }, async (title) => {
-              if (!title) { await show('radio'); return; }
-              try { await act('favorite-edit', { id: item.id, title }); } catch (e) { toast('Not renamed', e.message, true); await show('radio'); }
+              if (!title) { await reload(); return; }
+              try { await act('favorite-edit', { id: item.id, title }); } catch (e) { toast('Not renamed', e.message, true); await reload(); }
             });
           }
         } catch (e) { toast('Not changed', e.message, true); }
@@ -2155,7 +2564,7 @@ views.radio = {
         try {
           await api('POST', '/api/radio/custom', { operation: item ? 'edit' : 'add', id: item?.id,
             name: editor.elements.name.value, url: editor.elements.url.value, logo: editor.elements.logo.value });
-          modal.close(); setDirty(false); await show('radio');
+          modal.close(); await reload();
         } catch (e) { $('.error', editor).textContent = e.message; }
       });
     };
@@ -2224,7 +2633,7 @@ views.alarms = {
       <p class="hint clock-tip">For Snooze and Stop on a CR100, edit the alarm on that controller and set
         <span class="menu-path"><kbd>Advanced</kbd>${CHEVRON}<kbd>Show Clock on this controller</kbd>${CHEVRON}<kbd>Yes</kbd></span>, then save. Do this on each controller.</p>`;
     const list = $('#alarm-list', main);
-    const refresh = () => show('alarms');
+    const refresh = () => main.isConnected && show('alarms');
     const addKey = () => document.querySelector('#softkeys button[data-slot="2"]');
 
     const editor = (alarm = null, trigger = addKey()) => {
@@ -2236,8 +2645,8 @@ views.alarms = {
       const sourceOptions = [{ title: 'Chime', media_ref: { provider: 'chime', content_id: 'default', account_ref: null } }, ...sources];
       if (!sourceOptions.some((source) => JSON.stringify(source.media_ref) === JSON.stringify(selected))) sourceOptions.push({ title: alarm.title, media_ref: selected });
       const recurrence = alarm?.recurrence || 'DAILY';
-      const repeats = Object.entries(RECURRENCE);
-      if (!RECURRENCE[recurrence]) repeats.push([recurrence, `Custom: ${ALARM_DAYS.filter(([d]) => alarmDays(recurrence).includes(d)).map(([, , name]) => name.slice(0, 3)).join(' ') || recurrence}`]);
+      const repeats = [...Object.entries(RECURRENCE), ['custom', 'Custom']];
+      const repeatMode = RECURRENCE[recurrence] ? recurrence : 'custom';
       const minutes = Math.round((alarm?.duration || 3600) / 60);
       const lengths = [15, 30, 45, 60, 90, 120, 180, 240];
       if (!lengths.includes(minutes)) lengths.push(minutes), lengths.sort((a, b) => a - b);
@@ -2247,7 +2656,11 @@ views.alarms = {
         <h2 id="alarm-editor-title">${alarm ? 'Edit' : 'Add'} alarm</h2>
         <label class="field"><span>Time</span><input name="time" type="time" class="time-input" required value="${escapeHtml((alarm?.time || '07:00').slice(0, 5))}"></label>
         <fieldset class="field segmented"><legend>Repeat</legend><div class="segments">${repeats.map(([value, label]) =>
-          `<label><input type="radio" name="recurrence" value="${escapeHtml(value)}" ${value === recurrence ? 'checked' : ''}><span>${escapeHtml(label)}</span></label>`).join('')}</div></fieldset>
+          `<label><input type="radio" name="recurrence" value="${escapeHtml(value)}" ${value === repeatMode ? 'checked' : ''}><span>${escapeHtml(label)}</span></label>`).join('')}</div></fieldset>
+        <fieldset class="field segmented custom-days"><legend>Repeat on</legend>
+          <div class="segments">${ALARM_DAYS.map(([day, letter, name]) =>
+            `<label><input type="checkbox" name="day" value="${day}" aria-label="${name}" ${alarmDays(recurrence).includes(day) ? 'checked' : ''}><span>${letter}</span></label>`).join('')}</div>
+        </fieldset>
         <div class="field-pair">
           <label class="field"><span>Room</span><select name="room" required>${roomOptions.map((r) => `<option value="${escapeHtml(r.key)}">${escapeHtml(r.name)}</option>`).join('')}</select></label>
           <label class="field"><span>Play</span><select name="source">${sourceOptions.map((source, i) => `<option value="${i}">${escapeHtml(source.title)}</option>`).join('')}</select></label>
@@ -2267,24 +2680,45 @@ views.alarms = {
       if (alarm) form.elements.room.value = selectedRoom?.key || alarm.room;
       form.elements.source.value = String(sourceOptions.findIndex((source) => JSON.stringify(source.media_ref) === JSON.stringify(selected)));
       const range = form.elements.volume;
-      const paint = () => { $('.volume-value', form).textContent = range.value; range.style.setProperty('--fill', `${range.value}%`); };
+      const updateDays = () => { $('.custom-days', form).hidden = form.elements.recurrence.value !== 'custom'; };
+      form.addEventListener('change', updateDays);
+      updateDays();
+      const paint = () => { $('.volume-value', form).textContent = range.value; };
       range.addEventListener('input', paint); paint();
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
+        let repeat = form.elements.recurrence.value;
+        if (repeat === 'custom') {
+          const days = new FormData(form).getAll('day').sort();
+          if (!days.length) {
+            $('.error', form).textContent = 'Choose at least one day.';
+            $('input[name="day"]', form).focus();
+            return;
+          }
+          repeat = 'ON_' + days.join('');
+        }
+        const submit = $('button[type="submit"]', form);
+        submit.disabled = true;
         try {
           await api('PUT', '/api/alarms', { ...(alarm || {}), time: form.elements.time.value, timezone: form.elements.timezone.value.trim(),
-            recurrence: form.elements.recurrence.value, room: form.elements.room.value, volume: Number(range.value),
+            recurrence: repeat, room: form.elements.room.value, volume: Number(range.value),
             duration: Number(form.elements.duration.value) * 60, enabled: form.elements.enabled.checked,
             include_linked: form.elements.include_linked.checked, media_ref: sourceOptions[Number(form.elements.source.value)].media_ref });
           modal.close(); await refresh();
-        } catch (e) { $('.error', form).textContent = e.message; }
+        } catch (e) { $('.error', form).textContent = e.message; submit.disabled = false; }
       });
     };
 
-    if (!data.alarms.length) list.append(el('<p class="empty">No alarms yet. Add one with Add alarm; save a Radio station to Favorites to wake up to it.</p>'));
+    if (!data.alarms.length) {
+      const empty = el(`<div class="popup alarm-empty">${ICONS.clock}<h2>No alarms yet</h2>
+        <p>Wake up to a chime or a station from your Radio favorites.</p>
+        <button class="inline-button quiet" type="button">Add alarm</button></div>`);
+      $('button', empty).addEventListener('click', event => editor(null, event.currentTarget));
+      list.append(empty);
+    }
     for (const alarm of data.alarms) {
       const days = alarmDays(alarm.recurrence);
-      const repeat = RECURRENCE[alarm.recurrence] || 'Custom days';
+      const repeat = RECURRENCE[alarm.recurrence] || ALARM_DAYS.filter(([day]) => days.includes(day)).map(([, , name]) => name).join(', ');
       const meta = [roomName(alarm.room), `${minutesText(alarm.duration || 3600)}`];
       if (alarm.timezone && alarm.timezone !== localZone) meta.push(alarm.timezone.replace(/_/g, ' '));
       if (alarm.last_run) meta.push(`Last: ${alarm.last_run.status}`);
@@ -2298,10 +2732,10 @@ views.alarms = {
           <div class="sub">${escapeHtml(meta.join(' · '))}</div>
           <div class="alarm-volume">${levelBar(Math.round((alarm.volume ?? 0) / 10), 10, `Volume ${alarm.volume}`)}<span class="meta">${escapeHtml(alarm.volume ?? '')}</span></div></div>
         <div class="alarm-tools">
-          <label class="check" title="${alarm.enabled ? 'Turn off' : 'Turn on'}"><input type="checkbox" class="alarm-enabled" ${alarm.enabled ? 'checked' : ''} aria-label="Alarm at ${escapeHtml(alarm.time.slice(0, 5))} on"><span class="box">${ICONS.tick}</span></label>
+          <label class="check" title="${alarm.enabled ? 'Turn off' : 'Turn on'}"><input type="checkbox" class="alarm-enabled" ${alarm.enabled ? 'checked' : ''} aria-label="Alarm at ${escapeHtml(alarm.time.slice(0, 5))} on"><span class="box"></span></label>
           ${mini('pencil', 'Edit alarm', 'edit')}${mini('trash', 'Delete alarm', 'delete')}
         </div>
-        <div class="alarm-now"><span class="meta">If it is sounding now</span>
+        <div class="alarm-now"><button type="button" class="inline-button quiet small" data-test>Test alarm</button><span class="meta">While playing</span>
           <button type="button" class="inline-button quiet small" data-snooze>Snooze</button><button type="button" class="inline-button quiet small" data-stop>Stop</button></div>
       </article>`);
       $('.alarm-what .main', card).textContent = alarm.title;
@@ -2312,10 +2746,16 @@ views.alarms = {
         try { await api('PUT', '/api/alarms', { ...alarm, enabled: input.checked }); await refresh(); }
         catch (e) { input.checked = !input.checked; input.disabled = false; toast('Alarm not changed', e.message, true); }
       });
-      for (const [selector, action] of [['[data-snooze]', 'snooze'], ['[data-stop]', 'stop'], ['.delete', 'delete']]) $(selector, card).addEventListener('click', async () => {
+      for (const [selector, action] of [['[data-test]', 'test'], ['[data-snooze]', 'snooze'], ['[data-stop]', 'stop'], ['.delete', 'delete']]) $(selector, card).addEventListener('click', async ({ currentTarget: button }) => {
+        if (action === 'test' && !confirm(`Play this alarm in ${roomName(alarm.room)} now at ${alarm.volume}% volume?`)) return;
         if (action === 'delete' && !confirm(`Delete the ${alarm.time.slice(0, 5)} alarm?`)) return;
-        try { await api('POST', '/api/alarms/' + action, { id: alarm.id, room: alarm.room }); await refresh(); }
-        catch (e) { toast('Alarm not changed', e.message, true); }
+        button.disabled = true;
+        try {
+          await api('POST', '/api/alarms/' + action, { id: alarm.id, room: alarm.room });
+          if (action === 'test') toast('Alarm test requested', 'Use Stop to end playback.');
+          await refresh();
+        }
+        catch (e) { button.disabled = false; toast('Alarm not changed', e.message, true); }
       });
       list.append(card);
     }
@@ -2611,28 +3051,66 @@ views.bridge = {
 async function refreshStatus() {
   try {
     const o = await api('GET', '/api/overview');
+    if ($('#app').hidden) return;
     const lit = { connected: 4, dozing: 3, searching: 1 }[o.controller] ?? 0;
     const controllerText = { connected: 'Controller radio connected', dozing: 'Controller radio connected, idle',
       searching: 'Controller reconnecting', away: 'Controller asleep or out of range',
       'radio-off': 'Bridge radio is not running', none: 'No controller paired' }[o.controller];
     const badge = $('#badge-controller');
-    badge.innerHTML = bars(lit, o.controller === 'searching' ? '#f3c24a' : '#a6d84a');
+    const state = { connected: 'Online', dozing: 'Idle', searching: 'Searching', away: 'Away',
+      'radio-off': 'Radio off', none: 'Unpaired' }[o.controller] || 'Unknown';
+    badge.innerHTML = `${bars(lit, lit > 1 ? '#a6d84a' : '#f3c24a')}<span>CR100 · ${state}</span>`;
     badge.setAttribute('aria-label', controllerText); badge.title = controllerText;
     const source = $('#badge-source');
-    source.innerHTML = houseBadge(o.speaker_health ? o.speaker_health.healthy : o.source_connected);
-    const sourceText = o.speaker_health?.message || (o.source === 'Sonos' ? (o.source_connected ? 'Sonos speakers answering' : 'Sonos speakers not answering')
+    const healthy = o.source_connected && o.speaker_health?.healthy !== false;
+    source.innerHTML = `<span class="dot ${healthy ? 'good' : 'wait'}"></span>${escapeHtml(o.source)}${healthy ? '' : o.source_connected ? ' · Check rooms' : ' · Offline'}`;
+    const sourceText = (o.source_connected && o.speaker_health?.message) || (o.source === 'Sonos' ? (o.source_connected ? 'Sonos speakers answering' : 'Sonos speakers not answering')
       : (o.source_connected ? 'Home Assistant connected' : 'Home Assistant not connected'));
     source.setAttribute('aria-label', sourceText); source.title = sourceText;
     $('#status').hidden = false;
-  } catch { /* the next refresh tries again */ }
+  } catch {
+    if (!$('#app').hidden) {
+      $('#status').hidden = false;
+      for (const link of $('#status').children) {
+        link.textContent = link.id === 'badge-source' ? 'Source unknown' : 'Radio unknown';
+        link.removeAttribute('aria-label');
+        link.title = 'Cannot reach bridge';
+      }
+    }
+  }
 }
 
 // --- start ----------------------------------------------------------------------------------
 document.querySelectorAll('.menu .icon').forEach((span) => { span.innerHTML = ICONS[span.dataset.icon]; });
-window.addEventListener('hashchange', () => show(location.hash.slice(1)));
+const menuButton = $('#menu-toggle');
+$('.hardware').addEventListener('click', openControllerPreview);
+function menuOpen(open) {
+  menuButton.setAttribute('aria-expanded', String(open));
+  menuButton.textContent = open ? 'Close' : 'Menu';
+}
+menuButton.addEventListener('click', () => menuOpen(menuButton.getAttribute('aria-expanded') !== 'true'));
+$('.skip').addEventListener('click', () => $('#view').focus());
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && menuButton.getAttribute('aria-expanded') === 'true') {
+    menuOpen(false);
+    menuButton.focus();
+  }
+});
+$('.menu').addEventListener('click', event => {
+  if (!event.target.closest('a')) return;
+  menuOpen(false);
+  if (menuButton.offsetWidth) $('#view').focus({ preventScroll: true });
+});
+window.addEventListener('hashchange', () => {
+  if ($('#app').hidden) return;
+  const route = location.hash.slice(1);
+  const target = { 'home-assistant': 'source', password: 'bridge' }[route] || route;
+  if (target !== current) show(route);
+});
 
 let statusTimer = null;
 function start() {
+  menuOpen(false);
   $('#app').hidden = false;
   show(location.hash.slice(1) || 'speakers');
   refreshStatus();

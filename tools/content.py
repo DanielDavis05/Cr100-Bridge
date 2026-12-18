@@ -135,10 +135,10 @@ class ContentSource:
         if object_id == 'Q:0': page = self.decorate_queue(key, page, start)
         return self.didl(page, udn), len(page), len(nodes)
 
-    def didl(self, nodes, udn):
-        return DIDL_OPEN + ''.join(self.entry(node, udn) for node in nodes) + '</DIDL-Lite>'
+    def didl(self, nodes, udn, *, queue_source=None):
+        return DIDL_OPEN + ''.join(self.entry(node, udn, queue_source=queue_source) for node in nodes) + '</DIDL-Lite>'
 
-    def entry(self, node, udn):
+    def entry(self, node, udn, *, queue_source=None):
         tag = 'container' if node.container else 'item'
         attributes = ' id="%s" parentID="%s" restricted="true"' % (html.escape(node.object_id), html.escape(node.parent_id))
         if node.child_count is not None: attributes += ' childCount="%d"' % node.child_count
@@ -152,4 +152,7 @@ class ContentSource:
             fields.append('<res protocolInfo="x-rincon-playlist:*:*:*">%s</res>' % text(uri))
         elif node.uri:
             fields.append('<res protocolInfo="%s:*:*:*">%s</res>' % (node.uri.split(':', 1)[0], text(node.uri)))
+        if queue_source is not None and node.container and node.object_id == 'Q:0':
+            fields.append('<desc id="CR100QueueSource" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">'
+                          '<r:CR100QueueSource val="%s"/></desc>' % html.escape(queue_source, quote=True))
         return '<%s%s>%s</%s>' % (tag, attributes, ''.join(fields), tag)

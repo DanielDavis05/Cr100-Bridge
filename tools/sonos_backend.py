@@ -89,6 +89,7 @@ class Speaker:
 class SonosBackend(Backend):
     """One Sonos household, reached through hosts (addresses or base URLs) or discovery."""
     name = 'sonos'
+    spotify_up_next = None
 
     def __init__(self, hosts=(), log=print, event_port=0, listener=None, identity_inventory=None,
                  settings=None, playback_adapters=None):
@@ -122,6 +123,7 @@ class SonosBackend(Backend):
 
     def close(self):
         self.stop.set(); self.wake.set()
+        if self.spotify_up_next: self.spotify_up_next.close()
         self.settings.close()
         self.listener.close()
         if self.identity_thread: self.identity_thread.join(NETWORK_TIMEOUT * MAX_REQUESTS + 1)
@@ -720,6 +722,9 @@ class SonosRoom(NativeSettingsRoom):
         return min(position, duration) if duration else position
 
     def queue_numbers(self):
+        up_next = self.backend.spotify_up_next
+        if up_next and (count := up_next.count(self)) is not None:
+            return 1, count
         avt = self.avt
         if self.track() is None: return 0, 0
         if self.playing_queue(avt):
@@ -728,6 +733,9 @@ class SonosRoom(NativeSettingsRoom):
         return 1, 1
 
     def queue_token(self):
+        up_next = self.backend.spotify_up_next
+        if up_next and up_next.applies(self):
+            return ('spotify', up_next.token(self))
         coordinator = self.coordinator
         return (coordinator.queue_update, self.avt.get('NumberOfTracks')) if coordinator else None
 
@@ -884,6 +892,9 @@ class SonosRoom(NativeSettingsRoom):
         self.play_track(1)
 
     def enqueue_provider(self, uri, kind, as_next=False):
+        up_next = self.backend.spotify_up_next
+        if up_next and up_next.applies(self):
+            return up_next.add(self, uri, as_next)
         return self._enqueue_provider_plan(self.backend.playback_adapters.prepare(uri, kind), as_next)
 
     def send_volume(self, value):

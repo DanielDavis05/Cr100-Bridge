@@ -121,7 +121,7 @@ def player_mac(slot):
     return '02:69:00:00:00:%02x' % (slot + 1)
 
 
-QUEUE_ACTIONS = ('AddURIToQueue', 'RemoveTrackFromQueue', 'RemoveAllTracksFromQueue')
+QUEUE_ACTIONS = ('AddURIToQueue', 'RemoveTrackFromQueue', 'RemoveAllTracksFromQueue', 'ReorderTracksInQueue')
 AVT_EVENT_KEYS = ('TransportState', 'CurrentPlayMode', 'NumberOfTracks', 'CurrentTrack', 'CurrentTrackDuration',
                   'CurrentMediaDuration', 'AVTransportURI', 'AVTransportURIMetaData', 'CurrentTrackURI',
                   'CurrentTrackMetaData', 'CurrentTransportActions')
@@ -161,6 +161,16 @@ def build_classes(zp):
 
         def topology(self):
             return self.household.topology(getattr(self.http_source, 'address', None))
+
+        def queue_source(self, *, include_spotify=True):
+            """Which provider handles Q:0 for this virtual player, from cached room state."""
+            room = self.backend
+            if room is None or self.informational:
+                return 'other'
+            up_next = getattr(getattr(room, 'backend', None), 'spotify_up_next', None)
+            if include_spotify and up_next and up_next.applies(room):
+                return 'spotify'
+            return 'sonos' if getattr(getattr(room, 'binding', None), 'is_sonos', False) else 'other'
 
         def backend_values(self):
             if not self.backend:
@@ -252,14 +262,15 @@ def build_classes(zp):
                 if generation is not None:
                     root.set('xmlns:r', 'urn:schemas-rinconnetworks-com:metadata-1-0/')
                     zp.ET.SubElement(instance, 'r:SleepTimerGeneration', val=str(generation))
-                # Only while Autoplay shows: a change of icon state then alters the
-                # event body, so publish_changed notifies and R13 re-reads its icon.
-                # Without Spotify Autoplay the event is byte-identical to before.
+                # R13 re-reads its icon when the Autoplay marker changes.
                 gateway = getattr(self.household, 'ui_events', None)
                 autoplay = gateway.autoplay_now(self.player) if gateway is not None and self.backend else 'off'
                 if autoplay != 'off':
                     root.set('xmlns:r', 'urn:schemas-rinconnetworks-com:metadata-1-0/')
                     zp.ET.SubElement(instance, 'r:CR100Autoplay', val=autoplay)
+                if self.backend:
+                    root.set('xmlns:r', 'urn:schemas-rinconnetworks-com:metadata-1-0/')
+                    zp.ET.SubElement(instance, 'r:CR100QueueSource', val=self.queue_source())
             return zp.ET.tostring(root, encoding='unicode')
 
         def event_values(self, service):
@@ -391,8 +402,20 @@ def build_classes(zp):
             content = backend.content if backend else None
             if not content: return None
             try:
-                result, returned, total = content.browse(ref[1], self.config.udn, object_id, args['BrowseFlag'],
-                                                         int(args['StartingIndex'] or 0), int(args['RequestedCount'] or 0))
+                flag = args['BrowseFlag']
+                start, count = int(args['StartingIndex'] or 0), int(args['RequestedCount'] or 0)
+                up_next = getattr(backend, 'spotify_up_next', None)
+                spotify = up_next.browse(self.backend, getattr(self.http_source, 'address', None),
+                                        self.config.udn, object_id, flag, start, count) \
+                    if up_next and object_id.startswith('Q:') else None
+                if spotify is not None:
+                    result, returned, total = spotify
+                elif object_id == 'Q:0' and flag == 'BrowseMetadata':
+                    node = content.metadata(ref[1], object_id)
+                    result = content.didl([node], self.config.udn, queue_source=self.queue_source(include_spotify=False))
+                    returned = total = 1
+                else:
+                    result, returned, total = content.browse(ref[1], self.config.udn, object_id, flag, start, count)
             except ContentError as error:
                 raise zp.UPnPError(error.code, str(error))
             update = self.backend.queue_version() if self.backend and object_id.startswith('Q:') else 1
@@ -417,7 +440,7 @@ def build_classes(zp):
             if service == 'SystemProperties' and (args.get('VariableName', '').startswith('CR100_UI')
                     or args.get('VariableName', '').startswith('CR100_DevicesFeedback:')
                     or args.get('VariableName') in ('CR100_RoomCapabilities', 'CR100_SpotifyAutoplay',
-                                                    'CR100_SpotifyAutoplayNow',
+                                                    'CR100_SpotifyAutoplayNow', 'CR100_QueueSource',
                                                     'CR100_DevicesAvailable', 'CR100_DevicesAvailable:climate',
                                                     'CR100_DevicesFeedback')):
                 from ui_events import UIEventError
@@ -481,6 +504,16 @@ def build_classes(zp):
                     self.check_backend_action(service, action, args)
                 except BackendError as error:
                     raise self.speaker_fault(service, action, error) from error
+                up_next = getattr(self.backend.backend, 'spotify_up_next', None)
+                if up_next:
+                    try:
+                        queue_result = up_next.action(self.backend, address, service, action, args)
+                    except (BackendError, ValueError) as error:
+                        raise self.speaker_fault(service, action, error) from error
+                    if queue_result is not None:
+                        values = self.validate_action(service, action, args)
+                        values.update(queue_result)
+                        return values, [service, 'ContentDirectory', 'Queue']
             read_only = action.startswith(('Get', 'List', 'Browse', 'Check', 'Find'))
             policy_room = self.household.playback_room(self, service, action, args)
             policy_owner, intercepted_by, policy_result = None, None, None
@@ -527,6 +560,10 @@ def build_classes(zp):
                         changed = list(changed) + ['ContentDirectory', 'Queue']
                 elif service == 'ContentDirectory' and action == 'Browse':
                     extra = self.browse(args)
+                elif service == 'Queue' and action == 'Browse' and args.get('QueueID') == '0' and self.backend:
+                    up_next = getattr(self.backend.backend, 'spotify_up_next', None)
+                    if up_next and up_next.applies(self.backend):
+                        extra = self.browse({**args, 'ObjectID': 'Q:0', 'BrowseFlag': 'BrowseDirectChildren'})
                 elif self.backend and backends.setting_operation(service, action, args):
                     # Existing Line-In inventory already has verified, cached
                     # source attributes, even before the settings worker is ready.
@@ -648,6 +685,9 @@ def build_classes(zp):
                               'Previous': 'previous', 'AddURIToQueue': 'queue_add',
                               'RemoveTrackFromQueue': 'queue_remove', 'RemoveAllTracksFromQueue': 'queue_clear',
                               'BecomeCoordinatorOfStandaloneGroup': 'group'}
+                if action == 'ReorderTracksInQueue':
+                    up_next = getattr(room.backend, 'spotify_up_next', None)
+                    if up_next and up_next.applies(room): return
                 if action == 'Next' and not room.supports('next'):
                     # A player omits Next on the last queue row; an armed
                     # continuation policy (Spotify Autoplay) still handles it.
@@ -1601,6 +1641,10 @@ def publish_player_status(path, house, slots):
     status = {'pid': os.getpid(), 'rooms': rooms, 'components': components}
     if house.smart_devices is not None: status['smart_devices'] = house.smart_devices.status()
     if house.cast_playback is not None: status['airplay'] = house.cast_playback.status()
+    # The web UI's controller preview browses this service as a named controller.
+    spotify = [service for service in music_service_controllers(getattr(house, 'music_service', None))
+               if getattr(service, 'menu_settings', None) is not None and hasattr(service, 'uri')]
+    if spotify: status['spotify_smapi'] = spotify[0].uri
     temporary.write_text(json.dumps(status) + '\n')
     temporary.replace(path)
 

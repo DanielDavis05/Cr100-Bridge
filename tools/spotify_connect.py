@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import selectors
 import subprocess
 import sys
@@ -627,10 +628,36 @@ class SpotifyConnect:
         command = {'endpoint': endpoint}
         if value is not None: command['value'] = value
         with self._lock:
+            self._send_command(receiver, command)
+
+    def _send_command(self, receiver, command):
+        self.prepare()
+        return self._request('POST', self._spclient() + '/connect-state/v1/player/command/from/'
+                             + self.device_id + '/to/' + receiver, body={'command': command},
+                             token=self._token())
+
+    def queue_state(self):
+        """Read the signed-in account's Connect state without registering a player."""
+        with self._lock:
             self.prepare()
-            native_token = self._token()
-            self._request('POST', self._spclient() + '/connect-state/v1/player/command/from/'
-                          + self.device_id + '/to/' + receiver, body={'command': command}, token=native_token)
+            from librespot.proto import Connect_pb2
+            request = urllib.request.Request(self._spclient() + '/connect-state/v1/cluster', headers={
+                'Accept': 'application/x-protobuf', 'Authorization': 'Bearer ' + self._token(),
+                'X-Cache-Hint': secrets.token_hex(8)})
+            try:
+                with self._opener.open(request, timeout=HTTP_TIMEOUT) as response:
+                    raw = response.read(MAX_RESPONSE + 1)
+                if not raw or len(raw) > MAX_RESPONSE:
+                    raise ValueError
+                return Connect_pb2.Cluster.FromString(raw)
+            except Exception:
+                raise SpotifyConnectError('Spotify Up Next could not be loaded.') from None
+
+    def queue_command(self, receiver, endpoint, **payload):
+        if not DEVICE.fullmatch(receiver) or endpoint not in ('add_to_queue', 'set_queue', 'skip_next'):
+            raise SpotifyConnectError('Unsupported Spotify queue command.')
+        with self._lock:
+            self._send_command(receiver, {'endpoint': endpoint, 'logging_params': {}, **payload})
 
     def close(self):
         self._closed = True

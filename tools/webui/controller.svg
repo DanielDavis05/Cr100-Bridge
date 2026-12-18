@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 252" fill="none">
+ <defs>
+  <linearGradient id="metal" x2=".3" y2="1">
+   <stop stop-color="#e7e7e4"/><stop offset=".55" stop-color="#c8c9c6"/><stop offset="1" stop-color="#b1b3b1"/>
+  </linearGradient>
+  <linearGradient id="keycap" x2="0" y2="1">
+   <stop stop-color="#fcfdff"/><stop offset="1" stop-color="#d4deea"/>
+  </linearGradient>
+  <linearGradient id="glass" x2=".1" y2="1">
+   <stop stop-color="#86b4e2"/><stop offset="1" stop-color="#1c5baf"/>
+  </linearGradient>
+  <filter id="lift" x="-30%" y="-30%" width="160%" height="180%">
+   <feDropShadow dy="2" stdDeviation="1.5" flood-opacity=".45"/>
+  </filter>
+  <rect id="key" width="27" height="26" rx="6" fill="url(#keycap)" stroke="#fff" filter="url(#lift)"/>
+ </defs>
+ <rect x="1" y="2" width="438" height="248" rx="34" fill="#e7e4de" stroke="#a4a5a3"/>
+ <rect x="3" y="2" width="434" height="243" rx="32" fill="url(#metal)" stroke="white" stroke-width="3"/>
+ <circle cx="84" cy="17" r="3" fill="#303634"/>
+ <rect x="74" y="31" width="208" height="155" rx="6" fill="#383d43" stroke="#8a8c8d" stroke-width="4"/>
+ <rect x="80" y="37" width="196" height="143" rx="3" fill="url(#glass)"/>
+ <g stroke="white" stroke-linecap="round">
+  <path d="M81 137Q147 74 275 85M119 179Q178 113 275 110" opacity=".35" stroke-width="2"/>
+  <path d="M92 54h30m133 0h9" stroke-width="5"/><path d="M90 65h176" opacity=".55"/>
+  <path d="M135 111v5m9-17v28m10-37v44m10-29v15m10-22v31m10-46v60m10-39v19m10-25v32m10-26v17m10-11v6" stroke-width="5"/>
+  <path d="M81 159h194M145 160v19m65-19v19" opacity=".6"/>
+ </g>
+ <g fill="url(#keycap)" stroke="#f7f7f2" filter="url(#lift)">
+  <rect x="24" y="76" width="27" height="72" rx="7"/>
+  <circle cx="350" cy="114" r="52"/><circle cx="350" cy="114" r="19" stroke="#bdbeb9"/>
+  <rect x="80" y="205" width="196" height="13" rx="4"/>
+ </g>
+ <use href="#key" x="24" y="31"/><use href="#key" x="299" y="31"/><use href="#key" x="374" y="31"/>
+ <use href="#key" x="299" y="188"/><use href="#key" x="337" y="188"/><use href="#key" x="375" y="188"/>
+ <circle cx="350" cy="44" r="10" fill="url(#keycap)" filter="url(#lift)"/>
+ <path stroke="#777b7c" stroke-width="2" d="M32 94h11m-5.5-5v10M32 131h11m102 73v15m65-15v15M307 196v10m87-10v10m-40-10v10m4-10v10M308 40h10m-10 4h10m-10 4h10m76-9-9 1v9m9-10v8M31 40l13 9m-13 0 13-9"/>
+ <path fill="#777b7c" d="M317 196v10l-8-5zm68 0v10l8-5zm-41 0v10l8-5z"/>
+</svg>

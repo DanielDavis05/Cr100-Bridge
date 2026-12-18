@@ -23,6 +23,7 @@ ROOM_CAPABILITIES_VARIABLE = 'CR100_RoomCapabilities'
 AUTOPLAY_VARIABLE = 'CR100_SpotifyAutoplay'
 # Now Playing icon state for the addressed room: off, armed or active (R13 firmware).
 AUTOPLAY_NOW_VARIABLE = 'CR100_SpotifyAutoplayNow'
+QUEUE_SOURCE_VARIABLE = 'CR100_QueueSource'
 MAX_WIRE_BYTES = 4096
 MAX_PARAMS = 16
 MAX_ACTION_LIST_BYTES = 1024
@@ -374,7 +375,7 @@ class UIEventGateway:
             else:
                 value = devices.feedback(player, address) if devices else 'deferred'
             return {'StringValue': value}
-        if variable in (ROOM_CAPABILITIES_VARIABLE, AUTOPLAY_VARIABLE, AUTOPLAY_NOW_VARIABLE):
+        if variable in (ROOM_CAPABILITIES_VARIABLE, AUTOPLAY_VARIABLE, AUTOPLAY_NOW_VARIABLE, QUEUE_SOURCE_VARIABLE):
             if action != 'GetString':
                 raise UIEventError('invalid_request', 'Controller settings status is read-only')
             self._identity(address)
@@ -382,6 +383,8 @@ class UIEventGateway:
                 return {'StringValue': self.autoplay_preference()}
             if variable == AUTOPLAY_NOW_VARIABLE:
                 return {'StringValue': self.autoplay_now(player)}
+            if variable == QUEUE_SOURCE_VARIABLE:
+                return {'StringValue': player.state.queue_source()}
             # Native hardware personas are compatibility identities, not proof
             # of capabilities. Read the verified provider for this exact room.
             room = player.state.backend
