@@ -186,9 +186,12 @@ class RelayStreamer:
         while current():
             segment = feed.segment()
             if segment is None: return
-            process = None
+            process = selector = None
             try:
-                process = self._spawn(segment)
+                try:
+                    process = self._spawn(segment)
+                except OSError as error:
+                    raise RelayError('Cannot start relay decoder') from error
                 selector = selectors.DefaultSelector()
                 selector.register(process.stdout, selectors.EVENT_READ)
                 sent, ended = 0, False
@@ -208,12 +211,20 @@ class RelayStreamer:
                     # Pace to real time once the speaker has its initial buffer.
                     ahead = sent_total / BYTES_PER_SECOND - BURST_SECONDS - (self.clock() - started)
                     if ahead > 0: self.sleep(min(ahead, 1.0))
-                selector.close()
                 if ended and current() and feed.generation == segment.generation:
-                    feed.finished(segment.generation)
+                    try:
+                        status = process.wait(timeout=1)
+                    except subprocess.TimeoutExpired as error:
+                        raise RelayError('Relay decoder did not exit') from error
+                    if status != 0: raise RelayError('Relay decoder exited with status %s' % status)
+                    if not sent: raise RelayError('Relay decoder produced no audio')
+                    if current() and feed.generation == segment.generation:
+                        feed.finished(segment.generation)
             except RelayError as error:
                 self.log({'event': 'relay-audio-failed', 'error': str(error)})
-                feed.failed(segment.generation, str(error))
+                if current() and feed.generation == segment.generation:
+                    feed.failed(segment.generation, str(error))
             finally:
+                if selector is not None: selector.close()
                 if process is not None: self._terminate(process)
                 segment.audio.close()

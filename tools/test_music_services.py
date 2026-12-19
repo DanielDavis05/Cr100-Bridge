@@ -269,6 +269,7 @@ class PlaybackPolicies(unittest.TestCase):
         self.logs = []
         self.policy = Mock()
         self.policy.before_action.return_value = None
+        self.policy.finite_repeat.return_value = None
         self.policy.play_provider.return_value = True
         self.service = SpotifyService('127.0.0.1', 0, Client(), log=quiet, playback_policy=self.policy)
         self.services = MusicServices([self.service])

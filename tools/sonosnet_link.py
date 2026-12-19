@@ -54,7 +54,7 @@ from ccmp_pn import PacketNumbers
 import frames
 import link_pairing
 import netstart_pair as netstart
-from controller_state import confirm_key, controller_records, normalize_mac
+from controller_state import confirm_key, controller_records, normalize_mac, state_transaction
 from nexmon_clock import ClockUnavailable, HardwareClock
 
 TUNSETIFF, IFF_TAP, IFF_NO_PI = 0x400454ca, 0x0002, 0x1000
@@ -92,6 +92,7 @@ SEARCH_PROBE_INTERVAL = 0.1
 # for a searching one, and the probe responses that followed knocked it off within ~5 s.
 CHECK_SILENCE = 4.0
 CHECK_WINDOW = 3.0
+CHECK_INDICATIONS = int(CHECK_WINDOW / (frames.BEACON_INTERVAL_TU * 0.001024))
 # Legacy construction value retained for isolated frame/capture harnesses.
 # Production firmware overwrites beacon and probe timestamp bodies with the
 # hardware TSF; this lead therefore does not predict an on-air timestamp or
@@ -223,6 +224,7 @@ class Station:
     silent: bool = False
     searching: bool = False
     check_from: float | None = None
+    tim_sent: int = 0
     rx_last_pn: int = -1
     next_probe: float = 0.0
     queue: collections.deque = field(default_factory=collections.deque)
@@ -271,6 +273,7 @@ class Link:
         self.pair_finished = None
         self.pair_reported = None
         self.away_until = None
+        self.tune_sample_at = time.monotonic()
         self.tune_cost = 0.0     # s, a decaying maximum of recent channel changes
         self.last_beacon_at = None
         self.next_alive = 0.0
@@ -300,11 +303,13 @@ class Link:
         self.config_signature = None
         self.config_error = False
         self.state_check_at = 0.0
-        self.state_signature = self.state_file_signature()
+        self.state_signature = None
         self.state_error = None
         self.key_confirmations = set()   # MACs heard on a new key whose previous key is still saved
         if tap_fd >= 0:
             os.set_blocking(tap_fd, False)
+        # Calibration may have taken seconds since main read the initial snapshot.
+        self.reload_controllers(self.start, force=True)
         self.reload_reconnect_policy(self.start, force=True)
 
     @staticmethod
@@ -377,12 +382,16 @@ class Link:
         if not pending: return
         from bridge_service import validate_state
         try:
-            with self.state_lock:
+            with self.state_lock, state_transaction(self.state_path):
                 state = validate_state(self.state_path)
+                if state['household'] != self.household.decode() or state['bssid'] != frames.mac_text(self.bssid):
+                    return
+                before = state
                 for mac, key in pending:
                     state = confirm_key(state, frames.mac_text(mac), key.hex())
-                netstart.write_state(self.state_path, state)
-                self.state_signature = self.state_file_signature()
+                if state != before: netstart.write_state(self.state_path, state)
+                # The snapshot may also contain a Forget that we have yet to apply.
+                self.state_signature = None
         except (OSError, ValueError) as error:
             # The link already stopped accepting the old key; only the saved copy lingers.
             self.log({'event': 'key-confirm-save-failed', 'error': str(error)})
@@ -441,6 +450,7 @@ class Link:
         """Main loop only: note a stale clock, and fail once it outlasts the grace."""
         now = time.monotonic() if now is None else now
         if self.clock_stale_since is None:
+            self.last_beacon_at = None
             self.clock_stale_since = now
             self.stats['clock_stale'] += 1
             self.log({'event': 'clock-stale', 'error': str(error),
@@ -688,6 +698,7 @@ class Link:
                 self.station_log(station, event='link-heard', was_searching=station.searching)
                 station.silent = station.searching = False
             station.check_from = None
+            station.tim_sent = 0
             if not is_ps_poll:
                 # The PM bit of data, Null and management frames says whether the CR100 stays
                 # awake after them; a PS-Poll leaves that as it was (ZP80 handle_ps_poll).
@@ -889,14 +900,22 @@ class Link:
         the beacon back. Returns how far past the grid it was built, in µs (before the lead)."""
         with self.lock:
             now = time.monotonic()
-            tim = [station.aid for station in self.stations.values() if station.associated and
-                   ((station.queue and not self.awake(station, now)) or station.check_from is not None)]
+            indicated = [(station, station.last_rx) for station in self.stations.values()
+                         if station.associated and ((station.queue and not self.awake(station, now))
+                                                    or station.check_from is not None)]
+            tim = [station.aid for station, _ in indicated]
             seq = self.next_seq()
         tsf = self.tsf()
         self.stats['beacon_attempts'] += 1
         result = self.send(frames.mgmt_header(8, frames.BROADCAST, self.bssid, seq)
                            + frames.beacon_body(tsf + self.tsf_lead_us, self.channel, tim))
-        if result == SENT: self.stats['beacon_sent'] += 1
+        # Only a submitted home beacon permits a subsequent setup visit.
+        self.last_beacon_at = time.monotonic() if result == SENT else None
+        if result == SENT:
+            self.stats['beacon_sent'] += 1
+            with self.lock:
+                for station, last_rx in indicated:
+                    if station.last_rx == last_rx: station.tim_sent += 1
         else: self.stats['beacon_failed'] += 1
         interval = frames.BEACON_INTERVAL_TU * 1024
         offset = tsf % interval
@@ -914,16 +933,18 @@ class Link:
             # No beacons are on air, so an unanswered TIM proves nothing. Taking a dozing
             # CR100 for a searching one sends it probe responses that knock it off.
             station.check_from = None
+            station.tim_sent = 0
             return
+        if not station.queue and station.check_from is None: station.tim_sent = 0
         # Silence and queue age count only while beacons carried the TIM bit.
         since = self.hearing_from
         if (station.queue and now - max(station.queue[0][0], since) > CHECK_WINDOW
-                and station.last_rx < station.queue[0][0]):
+                and station.last_rx < station.queue[0][0] and station.tim_sent >= CHECK_INDICATIONS):
             reason = 'tim-unanswered'   # frames waited a whole window with TIM set
         elif station.check_from is None:
             if now - max(station.last_rx, since) > CHECK_SILENCE: station.check_from = now
             return
-        elif now - station.check_from > CHECK_WINDOW:
+        elif now - station.check_from > CHECK_WINDOW and station.tim_sent >= CHECK_INDICATIONS:
             reason = 'check-unanswered'
         else:
             return
@@ -958,6 +979,11 @@ class Link:
                 if result == SENT: station.next_probe = now + SEARCH_PROBE_INTERVAL
 
     # --- pairing (link_pairing) ------------------------------------------------
+    def age_tune_cost(self, now):
+        elapsed = max(0.0, now - self.tune_sample_at)
+        self.tune_cost *= 0.5 ** (elapsed / link_pairing.TUNE_HALF_LIFE)
+        self.tune_sample_at += elapsed
+
     def tune(self, channel):
         """Retune the radio; hold the transmit lock so no frame leaves mid-change."""
         with self.tx_lock:
@@ -975,21 +1001,18 @@ class Link:
             self.tuned = channel
             self.stats['channel_changes'] += 1
             # Plan visits around the slowest recent change (the board, load and driver all vary).
-            self.tune_cost = max(time.monotonic() - started, self.tune_cost * 0.98)
+            finished = time.monotonic()
+            self.age_tune_cost(finished)
+            self.tune_cost = max(finished - started, self.tune_cost)
             return True
 
     def persist_controller(self, record):
         """Radio thread: save a newly paired controller, then accept it as a station."""
-        from bridge_service import validate_state
         if self.state_path is None: raise RuntimeError('No pairing state file')
+        expected = {'bssid': frames.mac_text(self.bssid), 'household': self.household.decode(), 'freq': self.freq}
         with self.state_lock:
-            current = validate_state(self.state_path)
-            for name, value in (('bssid', frames.mac_text(self.bssid)), ('household', self.household.decode()),
-                                ('freq', self.freq)):
-                if current[name] != value:
-                    raise ValueError('The saved household changed (%s); restart the bridge' % name)
-            saved = netstart.save_pairing(self.state_path, current, [record])
-            self.state_signature = self.state_file_signature()
+            saved = netstart.save_pairing(self.state_path, expected, [record], require_existing=True)
+            self.state_signature = None
             saved_record = next(item for item in saved['controllers'] if item['mac'] == record['mac'])
             mac = frames.mac_bytes(record['mac'])
             with self.lock:
@@ -1063,7 +1086,7 @@ class Link:
         if session.finish_if_due() is not None:
             self.end_pairing()
             return
-        reported = len(session.persisted)
+        reported = len(session.submitted)
         if reported != self.pair_reported:
             self.pair_reported = reported
             self.write_pair_status(session)
@@ -1082,14 +1105,19 @@ class Link:
             return
         if self.tuned == self.channel:
             if next_beacon is None or self.last_beacon_at is None: return
+            if now < self.last_beacon_at + link_pairing.HOME_DWELL: return
+            self.age_tune_cost(now)
             back = next_beacon - max(link_pairing.RETURN_MARGIN, self.tune_cost + link_pairing.RETURN_SLACK)
-            if now < self.last_beacon_at + link_pairing.HOME_DWELL or back - now < link_pairing.MIN_AWAY: return
+            if back - now < self.tune_cost + link_pairing.MIN_AWAY: return
             self.last_beacon_at = None   # at most one visit per beacon interval
             if not self.tune(link_pairing.SETUP_CHANNEL):
                 session.fail('The radio could not change to the setup channel')
                 self.tune(self.channel)
                 return
-            self.away_until, self.next_alive = back, 0.0
+            # A slow outbound change can consume the whole lease. Reserve
+            # the newly observed return time before attempting any setup TX.
+            self.away_until = min(back, next_beacon - self.tune_cost - link_pairing.RETURN_SLACK)
+            self.next_alive = 0.0
             self.stats['pairing_visits'] += 1
         if self.tuned == link_pairing.SETUP_CHANNEL:
             now = time.monotonic()
@@ -1158,8 +1186,7 @@ class Link:
                     self.clock_stale(error)
                     next_beacon = None
                 else:
-                    self.last_beacon_at = time.monotonic()
-                    next_beacon = self.beacon_deadline(self.last_beacon_at)
+                    next_beacon = self.beacon_deadline(time.monotonic())
                 now = time.monotonic()
             self.reload_reconnect_policy(now)
             self.reload_controllers(now)

@@ -16,7 +16,8 @@ best route the speaker offers.
 | Play Now / Add to Queue / Play Next on a Spotify track, album or playlist | Expanded to tracks and kept in a bridge queue |
 | Queue screen (Q:0), Remove, Clear, jump to a track | Served from the bridge queue |
 | Play, Pause, Stop, Next, Previous, Seek | Sent to the active route |
-| Shuffle and Repeat | Applied by the bridge queue (and passed to Spotify on Connect) |
+| Play from here / Queue from here | Play or append the selected occurrence and the rest of its album or playlist |
+| Shuffle, Repeat Track and Repeat Queue | Applied by the relay or passed to the Spotify receiver |
 | Radio, Line-In, other menu items | Played as before; the bridge queue is kept, not played |
 
 Volume, mute and the speaker's own sources stay with Home Assistant.
@@ -99,15 +100,14 @@ The queue and routes are provider-neutral:
   within about 2 seconds of the speaker through seek, pause and resume.
 - Spotify on a SoundTouch ignores the start position in a play request when it
   already holds that track, so the bridge always follows Play with a seek.
-- With Spotify Autoplay on (the provider's `autoplay` setting), Connect playback
-  continues past the end of the queue with related tracks, as on Sonos. Adding
-  to the queue while Autoplay plays does not interrupt it; Play Now does. After
-  Next, the new title can take up to one Home Assistant poll (~10 s on a
-  SoundTouch) to appear; the position counts from the skip.
-- On R13 firmware, Now Playing shows the Autoplay icon for these rooms too: an
-  outline infinity sign while the Connect route plays the queue with Autoplay on,
-  and a filled one once the speaker plays past the end of the queue
-  (`CR100_SpotifyAutoplayNow`, see the firmware's `docs/ui-events.md`).
+- Both routes support [Spotify Autoplay](QUEUE-PLAYBACK.md) with repeat off.
+  The Connect receiver gets its playback context when a list starts. A live
+  preference change may take effect on the next selection. The relay checks
+  the preference at each boundary.
+- Adding a song during recommendations leaves the current track playing. The
+  bridge checks the active Connect receiver and queue revision before inserting
+  the pending track. The relay checks for new additions after fetching related
+  music. A SoundTouch title can take one HA poll (about 10 seconds) to update.
 - When Home Assistant reports a speaker as `unknown` (a SoundTouch left with no
   source), the bridge queue still accepts music and plays it through Connect.
 - Each room's bridge queue and Connect session are saved to

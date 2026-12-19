@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import content
 import fake_ha
 import ha_backend
+import ha_content
 import zoneplayers
 from fake_ha import media
 from ha_client import HomeAssistant
@@ -59,6 +60,53 @@ def browse(player, object_id, flag='BrowseDirectChildren', start=0, count=500):
 def title(entry): return entry.findtext('dc:title', namespaces=DIDL)
 def cls(entry): return entry.findtext('upnp:class', namespaces=DIDL)
 def res(entry): return entry.findtext('d:res', namespaces=DIDL)
+
+
+class LargeLibrary(unittest.TestCase):
+    def test_first_and_cached_pages_restore_opaque_folders_and_playable_items(self):
+        for platform in ('cast', 'sonos'):
+            with self.subTest(platform=platform):
+                entity = 'media_player.kitchen'
+                root = 'A:' if platform == 'cast' else 'R:0/0'
+                source = ha_content.Content(Mock(), binding=lambda _: ha_content.RoomBinding(platform=platform))
+                size = content.NODE_LIMIT + 1
+                folders = [media(str(i), 'folder:%d' % i, 'custom-folder', 'directory', children=[])
+                           for i in range(size)]
+                track = media('Station', 'provider:123', 'custom-stream', 'music')
+                source.browse_ha = Mock(side_effect=[{'children': folders}, {'children': [track]}])
+
+                def page(parent, start=0):
+                    didl, returned, total = source.browse(entity, 'udn', parent, 'BrowseDirectChildren', start, 1)
+                    self.assertEqual((returned, total), (1, size if parent == root else 1))
+                    return ET.fromstring(didl)[0]
+
+                folder = page(root).get('id')
+                item = page(folder)
+                source.browse_ha.assert_called_with(entity, 'folder:0', 'custom-folder')
+                self.assertEqual(source.resolve(res(item)).ref, 'provider:123')
+                self.assertEqual(title(page(root, size - 1)), str(size - 1))
+                # Evict both entries while retaining the full HA replies in the TTL cache.
+                for i in range(content.NODE_LIMIT):
+                    source.register(content.Node(str(i), '', '', None, None, False, '', uri='opaque:%d' % i))
+                self.assertNotIn(folder, source.nodes)
+                self.assertNotIn(item.get('id'), source.nodes)
+                self.assertEqual(page(root).get('id'), folder)
+                self.assertEqual(source.metadata(entity, folder).ref, 'folder:0')
+                if platform == 'cast':
+                    with self.assertRaises(content.ContentError): source.children('media_player.other', folder)
+                    with self.assertRaises(content.ContentError): source.metadata('media_player.other', folder)
+                cached = page(folder)
+                selected = source.resolve(res(cached))
+                self.assertEqual((selected.ref, selected.kind), ('provider:123', 'custom-stream'))
+                self.assertEqual(source.browse_ha.call_count, 2)
+                self.assertLessEqual(len(source.nodes), content.NODE_LIMIT)
+                self.assertLessEqual(len(source.by_uri), content.NODE_LIMIT)
+
+    def test_replacing_item_uri_releases_stale_reverse_mapping(self):
+        source = ha_content.Content(Mock())
+        for i in range(10):
+            source.register(content.Node('same', '', '', None, None, False, '', uri='opaque:%d' % i))
+        self.assertEqual(source.by_uri, {'opaque:9': 'same'})
 
 
 class Content(unittest.TestCase):
@@ -151,8 +199,13 @@ class Content(unittest.TestCase):
         returned, total, entries = browse(self.kitchen, 'R:0/0', start=200)
         self.assertEqual((returned, total, title(entries[0]), title(entries[-1])), (50, 250, 'Station 200', 'Station 249'))
         self.assertEqual(self.fake.browses.count(('media-source://radio_browser', 'music')), 1)
-        # A station plays at once, by its Home Assistant media-source ID.
-        station = entries[0]
+        # Revisit a cached page after losing the registry and play the selected station.
+        source = self.house.backends['ha'].content
+        with source.lock:
+            source.nodes.clear()
+            source.by_uri.clear()
+        _, _, (station,) = browse(self.kitchen, 'R:0/0', start=200, count=1)
+        self.assertEqual(self.fake.browses.count(('media-source://radio_browser', 'music')), 1)
         self.assertEqual(cls(station), 'object.item.audioItem.audioBroadcast')
         status, _ = soap(self.kitchen, AVT, 'AVTransport', 'SetAVTransportURI',
                          f'<InstanceID>0</InstanceID><CurrentURI>{res(station)}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>')

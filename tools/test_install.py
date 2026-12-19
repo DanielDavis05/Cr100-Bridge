@@ -1,7 +1,8 @@
-"""Exercise installer release retention only, without running installation."""
+"""Exercise installer activation and retention in isolated temporary directories."""
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -106,5 +107,195 @@ class NetworkManagerSetup(unittest.TestCase):
         installer = (Path(__file__).resolve().parents[1] / 'install.sh').read_text()
         self.assertIsNone(re.search(r'nmcli general reload\s*$', installer, re.M))
 
+
+
+class Activation(unittest.TestCase):
+    """Run only the activation portion, with a private filesystem and command allowlist."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = self.root = Path(temporary.name)
+        self.app = root / 'opt/cr100-bridge'
+        self.current = self.app / 'current'
+        self.new = self.app / 'releases/release-new'
+        self.units = root / 'etc/systemd/system'
+        self.wants = self.units / 'multi-user.target.wants'
+        self.cli = root / 'usr/local/bin/cr100-bridge'
+        self.conf = root / 'etc/NetworkManager/conf.d/99-cr100-bridge.conf'
+        self.config = root / 'var/lib/cr100-bridge/bridge-config.json'
+        commands = root / 'bin'
+        for directory in (commands, self.new / 'systemd', self.new / 'scripts', self.new / 'config',
+                          self.wants, self.cli.parent, self.config.parent, root / 'temp', root / 'active'):
+            directory.mkdir(parents=True)
+        for command in 'chmod cp install ln mkdir mktemp mv readlink rm cat'.split():
+            (commands / command).symlink_to(shutil.which(command))
+        for name in ('bridge', 'webui', 'pair', 'radio'):
+            (self.new / f'systemd/cr100-{name}.service').write_text('new unit')
+        (self.new / 'scripts/cr100-bridge').write_text('new CLI')
+        (self.new / 'config/bridge-config.example.json').write_text('example')
+        (self.new / 'scripts/install-airplay2.sh').write_text(
+            '#!/bin/bash\necho build >> calls\nif [[ $FAIL == build ]]; then exit 17; fi\n')
+        self.mock('systemctl', """
+case "$1" in
+  show) echo inactive ;;
+  is-active)
+    [[ "$2" == --quiet ]] && exit 0
+    if [[ -f active/$2 ]]; then echo active; else echo inactive; exit 3; fi ;;
+  stop)
+    shift
+    for unit; do
+      rm -f "active/$unit"
+      if [[ $FAIL == stop ]]; then exit 21; fi
+    done ;;
+  start|restart)
+    if [[ $FAIL == bridge && $2 == cr100-bridge.service && $(readlink opt/cr100-bridge/current) == "$RELEASE" ]]; then exit 19; fi
+    : > "active/$2" ;;
+  enable)
+    shift
+    for unit; do ln -sf "../$unit" "etc/systemd/system/multi-user.target.wants/$unit"; done ;;
+  daemon-reload)
+    if [[ $FAIL == reload && ! -f failed ]]; then : > failed; exit 20; fi ;;
+  *) exit 99 ;;
+esac
+""")
+        self.mock('nmcli', 'if [[ $1 == -g ]]; then echo yes; fi')
+        self.mock('python3', """
+if [[ $# == 1 ]]; then
+  if [[ $FAIL == readiness ]]; then exit 18; fi
+  if [[ $FAIL == term ]]; then kill -TERM "$PPID"; fi
+fi
+""")
+        installer = (Path(__file__).resolve().parents[1] / 'install.sh').read_text()
+        block = installer[installer.index('chmod 755 "$RELEASE/scripts/install-airplay2.sh"'):
+                          installer.index('ip -o -4 addr')]
+        for prefix in ('/opt/', '/usr/', '/etc/', '/var/'):
+            block = block.replace(prefix, str(root) + prefix)
+        self.script = 'set -Eeuo pipefail\ndie() { echo "$*" >&2; exit 1; }\n' + block
+        self.env = dict(PATH=str(commands), RELEASE=str(self.new), TEMP=str(root / 'temp'),
+                        RADIO_PATCH='', AIRPLAY='1', START='1', FAIL='')
+
+    def mock(self, name, body):
+        tool = self.root / 'bin' / name
+        tool.write_text(f'#!/bin/bash\necho "{name} $*" >> calls\n' + body + '\n')
+        tool.chmod(0o755)
+
+    def upgrade(self):
+        (self.app / 'releases/release-old').mkdir()
+        self.current.symlink_to('releases/release-old')
+        self.cli.write_text('old CLI')
+        self.cli.chmod(0o751)
+        self.config.write_text('private')
+        self.conf.parent.mkdir(parents=True)
+        self.conf.write_text('old NM')
+        for name in ('bridge', 'webui', 'radio'):
+            unit = f'cr100-{name}.service'
+            (self.units / unit).write_text('old unit')
+            if name != 'radio':
+                (self.root / 'active' / unit).touch()
+        (self.wants / 'cr100-webui.service').symlink_to('../cr100-webui.service')
+
+    def activate(self, status=0, **options):
+        result = subprocess.run(['/bin/bash', '-c', self.script], cwd=self.root,
+                                env={**self.env, **options}, text=True, capture_output=True)
+        self.assertEqual(result.returncode, status, result.stderr)
+        self.assertFalse(list(self.app.glob('.activation-*')), result.stderr)
+        return (self.root / 'calls').read_text().splitlines()
+
+    def assert_restored(self):
+        self.assertEqual(os.readlink(self.current), 'releases/release-old')
+        self.assertEqual(self.cli.read_text(), 'old CLI')
+        self.assertEqual(self.cli.stat().st_mode & 0o777, 0o751)
+        self.assertEqual(self.config.read_text(), 'private')
+        self.assertEqual(self.conf.read_text(), 'old NM')
+        self.assertEqual([p.name for p in self.wants.iterdir()], ['cr100-webui.service'])
+        self.assertFalse((self.units / 'cr100-pair.service').exists())
+        for name in ('bridge', 'webui', 'radio'):
+            unit = f'cr100-{name}.service'
+            self.assertEqual((self.units / unit).read_text(), 'old unit')
+            self.assertEqual((self.root / 'active' / unit).exists(), name != 'radio')
+
+    def test_airplay_failure_never_interrupts_services(self):
+        self.upgrade()
+        self.assertEqual(self.activate(17, FAIL='build'), ['build'])
+        self.assert_restored()
+
+    def test_readiness_failure_restores_files_network_and_running_services(self):
+        self.upgrade()
+        calls = self.activate(18, FAIL='readiness')
+        self.assert_restored()
+        self.assertEqual(calls.count('nmcli general reload conf'), 2)
+        self.assertIn('nmcli device set wlan0 managed yes', calls)
+        self.assertLess(calls.index('python3 -'), calls.index('systemctl start cr100-bridge.service'))
+
+    def test_reload_failure_restores_old_units_before_restart(self):
+        self.upgrade()
+        calls = self.activate(20, FAIL='reload')
+        self.assert_restored()
+        self.assertEqual(calls.count('systemctl daemon-reload'), 2)
+
+    def test_partial_stop_failure_recovers_without_replacing_files(self):
+        self.upgrade()
+        calls = self.activate(21, FAIL='stop')
+        self.assertNotIn('systemctl daemon-reload', calls)
+        self.assert_restored()
+
+    def test_restore_running_radio_and_leave_previously_stopped_webui_off(self):
+        self.upgrade()
+        active = self.root / 'active'
+        (active / 'cr100-radio.service').touch()
+        (active / 'cr100-webui.service').unlink()
+        self.activate(18, FAIL='readiness')
+        self.assertEqual({p.name for p in active.iterdir()}, {'cr100-radio.service', 'cr100-bridge.service'})
+
+    def test_partial_unit_install_restores_cli_and_old_units(self):
+        self.upgrade()
+        install = self.root / 'bin/install'
+        real_install = install.resolve()
+        install.unlink()
+        self.mock('install', f"""
+if [[ $2 == 644 ]]; then
+  "{real_install}" -m 644 "$3" "${{!#}}"
+  exit 22
+fi
+exec "{real_install}" "$@"
+""")
+        self.activate(22)
+        self.assert_restored()
+
+    def test_bridge_failure_restores_old_webui(self):
+        self.upgrade()
+        self.activate(19, FAIL='bridge')
+        self.assert_restored()
+
+    def test_interrupted_readiness(self):
+        self.upgrade()
+        self.activate(143, FAIL='term')
+        self.assert_restored()
+
+    def test_failed_first_install_leaves_no_selected_release_or_enabled_units(self):
+        self.activate(18, FAIL='readiness')
+        for path in (self.current, self.cli, self.conf):
+            self.assertFalse(os.path.lexists(path))
+        self.assertEqual(list(self.units.iterdir()), [self.wants])
+        self.assertFalse(list(self.wants.iterdir()))
+        self.assertFalse(list((self.root / 'active').iterdir()))
+
+    def test_no_start_still_enables_both_services(self):
+        self.upgrade()
+        calls = self.activate(START='0', AIRPLAY='0')
+        self.assertNotIn('build', calls)
+        self.assertNotIn('python3 -', calls)
+        self.assertEqual(self.current.resolve(), self.new)
+        self.assertEqual(len(list(self.wants.iterdir())), 2)
+        self.assertFalse(list((self.root / 'active').iterdir()))
+
+    def test_first_install_starts_supervisor_after_readiness(self):
+        calls = self.activate()
+        self.assertEqual(self.current.resolve(), self.new)
+        self.assertEqual(self.config.read_text(), 'example')
+        self.assertLess(calls.index('python3 -'), calls.index('systemctl start cr100-bridge.service'))
+        self.assertNotIn('systemctl start cr100-radio.service', calls)
+        self.assertEqual(len(list((self.root / 'active').iterdir())), 2)
 
 if __name__ == '__main__': unittest.main()

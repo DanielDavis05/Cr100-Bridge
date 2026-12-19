@@ -87,9 +87,12 @@ def hms(seconds):
 
 
 def parse_hms(text):
+    text = text.strip()
+    sign = -1 if text.startswith('-') else 1
+    if text.startswith(('-', '+')): text = text[1:]
     parts = [float(p) for p in text.split(':')]
     if len(parts) != 3: raise ValueError('Expected H:MM:SS')
-    return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    return sign * (parts[0] * 3600 + parts[1] * 60 + parts[2])
 
 
 def track_revision(reference, title='', artist='', album='', duration=None):
@@ -375,6 +378,10 @@ class Room:
         """Room ids in this room's group, coordinator first."""
         return [self.key]
 
+    def read_group_members(self):
+        """Current physical membership for operations that require isolation."""
+        return self.group_members()
+
     def line_in_source(self):
         """The backend room key whose input is selected, even when stopped; else None."""
         return None
@@ -644,7 +651,12 @@ class Room:
             elif action == 'Seek':
                 self.require('seek')
                 if args.get('Unit') not in ('REL_TIME', 'TIME_DELTA'): raise BackendError('Unsupported seek unit')
-                self.seek(parse_hms(args['Target']))
+                target = parse_hms(args['Target'])
+                if args['Unit'] == 'TIME_DELTA':
+                    target += self.position()
+                    track = self.track()
+                    if track and track[4]: target = min(target, track[4])
+                self.seek(max(0, target))
             elif action == 'SetPlayMode':
                 desired = MODE_SETTINGS.get(args['NewPlayMode'])
                 if desired is None: raise BackendError('Unsupported play mode')

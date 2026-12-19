@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote, unquote_to_bytes, urlencode
 
-from spotify_client import (REFRESH_MARGIN, TOKEN_ENDPOINT, SpotifyError, _json_request,
+from spotify_client import (REFRESH_MARGIN, TOKEN_ENDPOINT, SpotifyError, _json_request, grant_id,
                             read_token_file, save_token_response, token_file_lock as folder_token_lock, write_token_file)
 
 FOLDER_CLIENT_ID = '65b708073fc0480ea92a077233ca87bd'
@@ -196,7 +196,7 @@ class SpotifyFolderLibrary:
         self.thread = None
         self._tree, self._revision, self._account_id = [], '', None
         self._updated_at, self._attempted_at, self._retry_at, self._error = None, None, 0.0, None
-        self._cache_signature = None
+        self._cache_signature = self._grant = None
         self._user_id, self._identity_signature = None, None
         self._load_cache()
 
@@ -207,7 +207,24 @@ class SpotifyFolderLibrary:
         except SpotifyError:
             return False
 
+    def _active_grant(self):
+        # Tokenless adapters supply a single fixed account. Production clients
+        # read the shared grant on every access, without making a network call.
+        primary = getattr(self.spotify_client, 'grant_id', lambda: 'fixed')()
+        secondary = grant_id(FOLDER_CLIENT_ID, self.token_file)
+        return [primary, secondary] if primary and secondary else None
+
     def _load_cache(self):
+        with self.lock:
+            active = self._active_grant()
+            if active != self._grant:
+                self._grant, self._cache_signature = active, None
+                self._tree, self._revision, self._account_id = [], '', None
+                self._updated_at, self._attempted_at, self._retry_at, self._error = None, None, 0.0, None
+            if active:
+                self._read_cache()
+
+    def _read_cache(self):
         try:
             stat = self.cache_file.stat()
             if stat.st_size > MAX_CACHE_BYTES:
@@ -221,7 +238,7 @@ class SpotifyFolderLibrary:
             if len(raw) > MAX_CACHE_BYTES:
                 raise ValueError
             value = json.loads(raw)
-            if not isinstance(value, dict) or value.get('schema') != 1:
+            if not isinstance(value, dict) or value.get('schema') != 1 or value.get('grant') != self._grant:
                 raise ValueError
             tree = value['tree']
             _validate_cached_tree(tree)
@@ -252,7 +269,7 @@ class SpotifyFolderLibrary:
 
     def _save_cache(self):
         with self.lock:
-            value = {'schema': 1, 'account_id': self._account_id, 'tree': self._tree,
+            value = {'schema': 1, 'grant': self._grant, 'account_id': self._account_id, 'tree': self._tree,
                      'revision': self._revision, 'updated_at': self._updated_at,
                      'attempted_at': self._attempted_at, 'retry_at': self._retry_at, 'error': self._error}
             _atomic_json(self.cache_file, value)
@@ -315,18 +332,17 @@ class SpotifyFolderLibrary:
             return token['access_token']
 
     def _canonical_account(self):
-        token_file = getattr(self.spotify_client, 'token_file', None)
-        try:
-            stat = Path(token_file).stat() if token_file is not None else None
-            signature = (stat.st_mtime_ns, stat.st_size) if stat is not None else None
-        except OSError:
-            signature = None
+        signature = getattr(self.spotify_client, 'grant_id', lambda: 'fixed')()
+        if not signature:
+            raise FolderError(401, 'Sign in to Spotify in bridge setup.')
         if self._user_id is not None and signature == self._identity_signature:
             return self._user_id
         profile = self.spotify_client.get('/me')
         user = profile.get('id') if isinstance(profile, dict) else None
         if not isinstance(user, str) or not 0 < len(user) <= 256 or any(ord(c) < 32 for c in user):
             raise FolderError(502, 'Spotify could not identify the signed-in account.')
+        if signature != getattr(self.spotify_client, 'grant_id', lambda: 'fixed')():
+            raise FolderError(401, 'Spotify sign-in changed. Refresh folders again.')
         self._user_id, self._identity_signature = user, signature
         return user
 
@@ -392,6 +408,9 @@ class SpotifyFolderLibrary:
                 self._load_cache()
                 now = time.time()
                 with self.lock:
+                    grant = self._grant
+                    if not grant:
+                        raise FolderError(401, 'Connect Spotify and Spotify folders in bridge setup.')
                     if self._retry_at > now:
                         raise FolderError(429, 'Spotify is busy. Try refreshing folders later.',
                                           retry_after=self._retry_at - now)
@@ -408,6 +427,8 @@ class SpotifyFolderLibrary:
                         raise FolderError(502, 'Spotify returned an oversized folder hierarchy.')
                     revision = hashlib.sha256(encoded).hexdigest()
                     with self.lock:
+                        if grant != self._active_grant() or grant != self._grant:
+                            raise FolderError(401, 'Spotify sign-in changed. Refresh folders again.')
                         self._account_id, self._tree, self._revision = account, tree, revision
                         self._updated_at = self._attempted_at = time.time()
                         self._retry_at, self._error = 0.0, None
@@ -418,6 +439,8 @@ class SpotifyFolderLibrary:
                     safe = self._safe_error(error) if isinstance(error, SpotifyError) else FolderError(
                         503, 'Spotify folders could not be refreshed. The last saved folders are still available.')
                     with self.lock:
+                        if grant != self._active_grant() or grant != self._grant:
+                            raise safe from None
                         self._attempted_at, self._error = time.time(), safe.message
                         self._retry_at = self._attempted_at + max(1, safe.retry_after or 1) if safe.status == 429 else 0.0
                     try:

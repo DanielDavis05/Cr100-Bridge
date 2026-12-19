@@ -1,8 +1,8 @@
 """Bridge-owned Spotify continuation with an explicit, native Sonos queue.
 
-Off declines provider playback, preserving existing adapters and APIs. On uses
-finite Connect tracks; recommendations never enter Q:0. Only sessions owned by
-this policy may advance. Account Autoplay preferences are never changed.
+Explicit selections use the speaker queue. Recommendations and the fallback
+for speakers rejecting a single Spotify row use finite Connect tracks. Only
+sessions owned by this policy may advance. Account preferences stay untouched.
 """
 from __future__ import annotations
 
@@ -12,7 +12,8 @@ import threading
 import time
 from urllib.parse import unquote
 
-from backends import BackendError
+from backends import BackendError, MODE_SETTINGS
+from queue_policy import can_continue
 from sonos_upnp import soap, parse_didl
 
 PREFETCH_TRACKS = 5
@@ -52,6 +53,7 @@ class NativeTransport:
     def __init__(self, room):
         self.room = room
         self.uuid, self.base = target(room)
+        self.revision, self.rows = None, ()
 
     def call(self, action, args=()):
         return soap(self.base, 'AVTransport', action, [('InstanceID', 0)] + list(args), timeout=4)
@@ -63,19 +65,51 @@ class NativeTransport:
         entries = parse_didl(position.get('TrackMetaData', ''))
         item = entries[0] if entries else {}
         return {'state': state.get('CurrentTransportState'), 'source': media.get('CurrentURI', ''),
-                'status': state.get('CurrentTransportStatus', 'OK'),
+                'status': state.get('CurrentTransportStatus', 'OK'), 'length': int(media.get('NrTracks') or 0),
                 'uri': position.get('TrackURI', ''), 'title': item.get('title', ''),
                 'artist': item.get('artist', ''), 'duration': seconds(position.get('TrackDuration')),
                 'position': seconds(position.get('RelTime')), 'index': int(position.get('Track') or 0)}
 
+    def mode(self):
+        return MODE_SETTINGS.get(self.call('GetTransportSettings').get('PlayMode'), (False, None))
+
+    def replace_track(self, uri):
+        """Stage a single row before dropping the old queue, including via HA."""
+        from provider_playback import SpotifyPlaybackAdapter
+        from sonos_smapi import NativeSmapiPlan
+        from sonos_upnp import container_rejected
+        plan = NativeSmapiPlan(tuple(SpotifyPlaybackAdapter().prepare(uri, 'music')), False, 'Spotify')
+        try:
+            self.room.play_native_smapi(plan)
+        except BackendError as error:
+            # Only an explicit rejection of the *add* permits Connect fallback.
+            # A lost reply, seek or removal failure could follow a committed edit.
+            if container_rejected(error) and str(error.__cause__).startswith('AddURIToQueue '):
+                return False
+            raise
+        return True
+
     def queue(self):
-        result = soap(self.base, 'ContentDirectory', 'Browse', [('ObjectID', 'Q:0'),
-            ('BrowseFlag', 'BrowseDirectChildren'), ('Filter', '*'), ('StartingIndex', 0),
-            ('RequestedCount', 0), ('SortCriteria', '')], timeout=4)
-        entries = parse_didl(result.get('Result', ''))
-        if int(result.get('TotalMatches') or 0) != len(entries):
-            raise BackendError('Cannot read the complete Sonos queue safely.')
-        return [item['res'] for item in entries]
+        rows, revision = [], None
+        while True:
+            result = soap(self.base, 'ContentDirectory', 'Browse', [('ObjectID', 'Q:0'),
+                ('BrowseFlag', 'BrowseDirectChildren'), ('Filter', '*'), ('StartingIndex', len(rows)),
+                ('RequestedCount', 1 if not rows and self.revision is not None else 100),
+                ('SortCriteria', '')], timeout=4)
+            total, update = int(result['TotalMatches']), result.get('UpdateID')
+            if not rows:
+                if update is not None and update == self.revision and total == len(self.rows):
+                    return list(self.rows)
+                revision = update
+            elif revision is None or update != revision:
+                raise BackendError('Sonos queue changed during playback check.')
+            entries = parse_didl(result.get('Result', ''))
+            rows.extend(item['res'] for item in entries)
+            if len(rows) == total:
+                self.revision, self.rows = revision, tuple(rows)
+                return rows
+            if not entries or len(rows) > total:
+                raise BackendError('Cannot read the complete Sonos queue safely.')
 
     def clear(self):
         if self.queue():
@@ -117,6 +151,7 @@ class Run:
     stream_generation: int = 0
     exhausted: bool = False
     expected: str = ''
+    repeat_track: bool = False  # finite bridge-owned Connect only
     identity: tuple | None = None
     maximum: int = 0
     terminal: int = 0
@@ -137,6 +172,8 @@ class Run:
 
     def __post_init__(self):
         self.played.update(self.recent)
+        if self.mode == 'queue':
+            self.foreign |= any(not spotify_track(row) for row in self.queue)
         if spotify_track(self.seed) == self.seed:
             self.played.add(self.seed)
 
@@ -189,7 +226,18 @@ class SpotifyAutoplay:
             run = self.runs.get(self._key(room))
         except BackendError:
             return False
-        return run is not None and run.mode == 'native' and not run.cancelled.is_set()
+        return run is not None and run.mode == 'native' and self._still_owned(run)
+
+    def _still_owned(self, run):
+        # Actions and Up Next can arrive between polls, including after takeover.
+        if run.suspended:
+            with run.lock:
+                try:
+                    if run.suspended:
+                        self._tick(run)
+                except Exception:
+                    run.cancelled.set()
+        return not run.cancelled.is_set()
 
     def _cancel(self, room):
         try:
@@ -231,19 +279,30 @@ class SpotifyAutoplay:
         if not room.available or not room.binding.native_sonos:
             return False                              # bridge-owned queues play it themselves
         transport = self.transport_factory(room)       # validate route before any mutation
-        connection = self._connection()
-        connection.prepare()                         # authenticate before clearing old queue
-        if kind != 'music':
-            self._cancel(room)
-            room.play_provider(uri, kind)             # finite album/playlist stays in Q:0
-            self._register(Run(room, transport, 'queue', uri, queue=transport.queue(), started=self.clock()))
-            return True
-        if spotify_track(uri) != uri:
+        if kind == 'music' and spotify_track(uri) != uri:
             raise BackendError('Unsupported Spotify Autoplay selection.')
+        # Explicit selections use Sonos regardless of the household preference.
+        # Receivers without a working Sonos Spotify account retain finite Connect.
+        replace_track = getattr(transport, 'replace_track', None)
+        if kind != 'music' or (replace_track and replace_track(uri)):
+            self._cancel(room)
+            if kind != 'music':
+                room.play_provider(uri, kind)
+            # A queue read failure after a successful start must not cause a retry.
+            try:
+                rows = transport.queue()
+            except Exception:
+                self._adopt_queue(room, retry=True)
+                return True
+            self._register(Run(room, transport, 'queue', uri, queue=rows, started=self.clock()))
+            return True
+        connection = self._connection()
+        connection.prepare()
         name = self._track(uri)
-        self._cancel(room)
-        transport.clear()
-        connection.play_track(transport.base, uri)
+        def replace_queue():
+            self._cancel(room)
+            transport.clear()
+        connection.play_track(transport.base, uri, before_play=replace_queue)
         run = Run(room, transport, 'native', uri, expected=name, recent=[uri], started=self.clock())
         self._register(run)
         return True
@@ -282,6 +341,36 @@ class SpotifyAutoplay:
                     run.transport.move_next(first, count, run.cursor + 1)
             self._queue_sync(run)
 
+    @staticmethod
+    def _mode(run, fresh=False):
+        if run.mode == 'native':
+            return False, 'one' if run.repeat_track else 'off'
+        if fresh and run.mode == 'queue' and hasattr(run.transport, 'mode'):
+            return run.transport.mode()
+        return getattr(run.room, 'shuffle_repeat', lambda: (False, 'off'))()
+
+    def finite_repeat(self, room, desired=None):
+        """Only the bridge can repeat a finite recommendation outside Q:0."""
+        try:
+            run = self.runs.get(self._key(room))
+        except BackendError:
+            return None
+        if run is None or run.mode != 'native' or run.cancelled.is_set():
+            return None
+        if desired is not None:
+            with run.lock:
+                if run.mode != 'native' or run.cancelled.is_set() or not run.recent:
+                    raise BackendError('Spotify playback changed. Reopen Play Mode.')
+                snap = run.transport.snapshot()
+                if (not snap['source'].startswith('x-sonos-vli:') or snap['title'] != run.expected
+                        or snap['state'] not in ('PLAYING', 'PAUSED_PLAYBACK')):
+                    raise BackendError('Spotify playback changed. Reopen Play Mode.')
+                run.repeat_track = desired == 'one'
+        return 'one' if run.repeat_track else 'off'
+
+    def _eligible(self, run, fresh=False):
+        return can_continue(self.is_enabled(), self._mode(run, fresh)[1], not run.foreign)
+
     def status(self, room):
         """'active' on an Autoplay recommendation, 'armed' when Spotify will continue, else None.
 
@@ -294,8 +383,13 @@ class SpotifyAutoplay:
             return None
         with self.lock:
             run = self.runs.get(key)
-        if run is not None and not run.cancelled.is_set():
+        if run is not None:
+            if (run.cancelled.is_set() or not self._eligible(run) or run.prefetch_failed
+                    or (run.exhausted and not run.candidates and not run.recommended)):
+                return None
             return 'active' if run.recommended else 'armed'
+        if getattr(room, 'shuffle_repeat', lambda: (False, 'off'))()[1] != 'off':
+            return None
         # A Spotify row in the Sonos queue is adopted as soon as it plays.
         # External Spotify Connect (x-sonos-vli without a run) is never adopted.
         avt = getattr(room, 'avt', None) or {}
@@ -318,13 +412,30 @@ class SpotifyAutoplay:
 
     def claims_action(self, room, service, action, args):
         """Next on an armed run is ours even when the player omits it (last queue row)."""
+        if service == 'AVTransport' and action == 'SetPlayMode':
+            return args.get('NewPlayMode') in ('NORMAL', 'REPEAT_ONE') and self.finite_repeat(room) is not None
         if service != 'AVTransport' or action != 'Next':
             return False
         try:
             run = self.runs.get(self._key(room))
         except BackendError:
             return False
-        return run is not None and not run.cancelled.is_set() and (run.mode == 'native' or self.is_enabled())
+        return run is not None and self._still_owned(run) and self._can_skip(run)
+
+    def offers_next(self, room):
+        # Event and SOAP reads cannot poll a paused speaker for ownership.
+        try:
+            run = self.runs.get(self._key(room))
+        except BackendError:
+            return False
+        return run is not None and self._can_skip(run)
+
+    def _can_skip(self, run):
+        if run.cancelled.is_set() or run.suspended: return False
+        if run.mode == 'native':
+            return run.cursor < len(run.queue) or (self.is_enabled() and not run.foreign)
+        return (self._eligible(run) and not self._mode(run)[0]
+                and run.last_index > 0 and run.last_index == len(run.queue))
 
     def before_action(self, room, service, action, args):
         if service != 'AVTransport':
@@ -337,6 +448,13 @@ class SpotifyAutoplay:
             return None
         if action in ('Stop', 'Previous', 'SetAVTransportURI', 'BecomeCoordinatorOfStandaloneGroup'):
             self._cancel(room)
+        elif not self._still_owned(run):
+            return None
+        elif action == 'SetPlayMode' and run.mode == 'native':
+            mode = MODE_SETTINGS.get(args.get('NewPlayMode'))
+            if mode not in ((False, 'one'), (False, 'off')) or self.finite_repeat(room, mode[1]) != mode[1]:
+                raise BackendError('Only Repeat Track is available during a recommendation.')
+            return {}
         elif action == 'Pause':
             run.suspended = True
         elif action == 'Seek':
@@ -348,10 +466,18 @@ class SpotifyAutoplay:
             with run.lock:
                 if run.mode == 'native':
                     self._queue_sync(run)
+                    # Next skips a repeated occurrence without changing the mode
+                    # on the next recommendation.
+                    repeating = run.repeat_track
                     if run.cursor < len(run.queue):
                         self._play_pending(run)
                     elif self.is_enabled():
-                        if not self._recommend(run):
+                        run.repeat_track = False
+                        try:
+                            advanced = self._recommend(run)
+                        finally:
+                            run.repeat_track = repeating and run.mode == 'native'
+                        if not advanced:
                             if run.cancelled.is_set():
                                 self._cancel(room)
                                 return None
@@ -362,8 +488,9 @@ class SpotifyAutoplay:
                     return {}
                 snap = run.transport.snapshot()
                 self._queue_sync(run)
-                mode = getattr(room, 'shuffle_repeat', lambda: (False, 'off'))()
-                if (mode == (False, 'off') and snap['index'] == len(run.queue)
+                mode = self._mode(run, fresh=True)
+                if (mode == (False, 'off') and snap['source'].startswith('x-rincon-queue:')
+                        and snap['index'] > 0 and snap['index'] == len(run.queue)
                         and not run.foreign and self.is_enabled()):
                     if not self._recommend(run):
                         if run.cancelled.is_set():
@@ -395,6 +522,7 @@ class SpotifyAutoplay:
                 self._queue_sync(run)
         elif run and action == 'RemoveAllTracksFromQueue':
             with run.lock:
+                if run.mode == 'queue': run.cancelled.set()
                 run.queue, run.cursor = [], 0
         elif run and action == 'Play':
             run.suspended, run.terminal, run.maximum = False, 0, 0
@@ -454,6 +582,8 @@ class SpotifyAutoplay:
         if new[:run.cursor] != run.queue[:run.cursor]:
             raise BackendError('Sonos queue history changed; start a new Spotify selection.')
         run.queue = new
+        if run.mode == 'queue':
+            run.foreign |= any(not spotify_track(row) for row in new)
 
     def _play_pending(self, run):
         if run.cancelled.is_set() or run.suspended or self.stop.is_set():
@@ -461,7 +591,8 @@ class SpotifyAutoplay:
         run.mode, run.identity, run.maximum, run.terminal = 'queue', None, 0, 0
         run.last_position, run.last_index, run.last_queue_length = None, 0, 0
         run.last_duration = None
-        run.recommended = False
+        run.recommended = run.repeat_track = False
+        run.foreign |= any(not spotify_track(row) for row in run.queue)
         run.transport.play_queue(run.cursor + 1)
         run.started = self.clock()
 
@@ -530,9 +661,12 @@ class SpotifyAutoplay:
         if run.cancelled.is_set() or self.stop.is_set() or not self.is_enabled() or run.foreign:
             run.cancelled.set()
             return False
-        if run.suspended:
+        if run.suspended or not self._eligible(run, fresh=True):
             return False
         connection = self._connection()
+        # Polling can miss short songs and shuffled occurrences entirely. Exclude
+        # every explicit recording from recommendations, including unseen rows.
+        run.played.update(filter(None, map(spotify_track, run.queue)))
         # Recheck at dispatch as a queued song may have played since prefetch.
         run.candidates = [uri for uri in run.candidates if uri not in run.played]
         if not run.candidates:
@@ -549,14 +683,31 @@ class SpotifyAutoplay:
         # row). Native playback retains an already-consumed historical prefix.
         # A physical enqueue can complete while its callback waits on run.lock.
         pending_cursor = len(run.queue) if run.mode == 'queue' else run.cursor
+        before = run.transport.snapshot()
+        if ((run.mode == 'native' and (not before['source'].startswith('x-sonos-vli:')
+                                      or before['title'] != run.expected))
+                or (run.mode == 'queue' and not before['source'].startswith('x-rincon-queue:'))
+                or (run.terminal >= 2 and before['state'] == 'PLAYING')):
+            run.cancelled.set()
+            return False
         name = self._track(uri)
         if run.cancelled.is_set() or run.suspended or self.stop.is_set() or not self.is_enabled():
+            return False
+        after = run.transport.snapshot()
+        if (self._key(run.room) != (run.transport.uuid, run.transport.base)
+                or (run.members and tuple(run.room.group_members()) != run.members)
+                or (run.deadline is not None and self.clock() >= run.deadline)
+                or any(after.get(field) != before.get(field)
+                       for field in ('source', 'uri', 'title', 'artist', 'index', 'state'))):
+            run.cancelled.set()
             return False
         self._queue_sync(run)
         if pending_cursor < len(run.queue):
             run.cursor = pending_cursor
             self._play_pending(run)
             return True
+        if not self._eligible(run, fresh=True):
+            return False
         run.candidates.remove(uri)
         # Flag before the speaker reports the new track, so the controller's
         # event for it already reads the recommendation state.
@@ -580,7 +731,7 @@ class SpotifyAutoplay:
         return True
 
     def _tick(self, run):
-        if run.cancelled.is_set() or run.suspended:
+        if run.cancelled.is_set():
             return
         if self._key(run.room) != (run.transport.uuid, run.transport.base) \
                 or (run.members and tuple(run.room.group_members()) != run.members) \
@@ -592,6 +743,20 @@ class SpotifyAutoplay:
             run.cancelled.set()
             return
         expected_source = 'x-sonos-vli:' if run.mode == 'native' else 'x-rincon-queue:'
+        identity = (snap['source'], snap['title'], snap['artist'], snap['index'] if run.mode == 'queue' else 0,
+                    snap.get('uri'))
+        if run.suspended:
+            if run.identity is not None:
+                match = identity == run.identity
+            elif run.mode == 'native':
+                match = snap['title'] == run.expected
+            else:
+                match = spotify_track(snap['uri']) == run.seed
+            if match and snap['source'].startswith(expected_source) and snap['title']:
+                run.identity = identity
+            else:
+                run.cancelled.set()
+            return
         if run.identity is None:
             match = snap['source'].startswith(expected_source) and snap['state'] == 'PLAYING' and snap['title']
             if run.mode == 'native':
@@ -600,11 +765,10 @@ class SpotifyAutoplay:
                 if self.clock() - run.started > 20:
                     raise BackendError('Spotify Autoplay did not start the selected source.')
                 return
-            run.identity = (snap['source'], snap['title'], snap['artist'], snap['index'] if run.mode == 'queue' else 0)
+            run.identity = identity
         if not snap['source'].startswith(expected_source):
             run.cancelled.set()
             return
-        identity = (snap['source'], snap['title'], snap['artist'], snap['index'] if run.mode == 'queue' else 0)
         if snap['state'] == 'PLAYING':
             if identity != run.identity:
                 if run.mode == 'native':           # external takeover, even on same vli URI
@@ -627,8 +791,10 @@ class SpotifyAutoplay:
                 else:
                     run.foreign = True
                 run.cursor = max(0, snap['index'] - 1)
+                if (run.last_index != snap['index'] or run.last_queue_length != len(run.queue)
+                        or snap.get('length', len(run.queue)) != len(run.queue)):
+                    self._queue_sync(run)
                 run.last_index = snap['index']
-                self._queue_sync(run)
                 run.last_queue_length = len(run.queue)
             if snap['position'] is not None:
                 if run.last_position is not None and snap['position'] < run.last_position - 2:
@@ -638,7 +804,7 @@ class SpotifyAutoplay:
             run.last_duration = snap['duration']
             run.terminal = 0
             # Metadata only: the current finite track is untouched while this loads.
-            self._prefetch(run)
+            if self._eligible(run): self._prefetch(run)
             return
         if snap['state'] not in ('PAUSED_PLAYBACK', 'STOPPED', 'NO_MEDIA_PRESENT'):
             return
@@ -660,6 +826,17 @@ class SpotifyAutoplay:
             return
         run.terminal += 1
         if run.terminal < 2:
+            return
+        if run.mode == 'native' and run.repeat_track and run.recent:
+            if not self.stop.is_set() and not run.cancelled.is_set():
+                self._connection().play_track(run.transport.base, run.recent[-1])
+                run.identity, run.maximum, run.terminal = None, 0, 0
+                run.last_position, run.started = None, self.clock()
+            return
+        if self._mode(run, fresh=True)[1] != 'off':
+            # Leave transient terminal reports to the repeating speaker. A later
+            # mode change must not turn this old stop into a new completion.
+            run.maximum, run.terminal = 0, 0
             return
         self._queue_sync(run)
         if run.mode == 'queue':

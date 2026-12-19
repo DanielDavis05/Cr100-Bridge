@@ -1,7 +1,13 @@
 """Per-controller link keys, and forgetting controllers without touching the others."""
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
+import os
+import threading
 from pathlib import Path
 import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -10,7 +16,7 @@ import ccmp
 import frames
 import sonosnet_link as sl
 import webui
-from controller_state import remove_controller
+from controller_state import remove_controller, state_transaction
 from test_multi_controller_link import (AP, FIRST, KEYS, SECOND, STATE, Radio, data, decode, ethernet,
                                         management, null)
 
@@ -118,6 +124,26 @@ class StateFile(unittest.TestCase):
         # Service passes still visit every remaining station.
         for _ in range(3): self.link.service_stations(self.now)
 
+    def test_state_lock_survives_atomic_replace_in_a_separate_process(self):
+        probe = """import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError: sys.exit(7)
+"""
+        def try_lock():
+            return subprocess.run([sys.executable, '-c', probe, str(self.state_path.parent)], timeout=5).returncode
+        with state_transaction(self.state_path):
+            sl.netstart.write_state(self.state_path, STATE)
+            self.assertEqual(try_lock(), 7)
+        self.assertEqual(try_lock(), 0)
+
+    def test_forget_during_calibration_is_applied_before_workers_start(self):
+        snapshot = self.saved()
+        self.write({**snapshot, 'controllers': []})
+        link = sl.Link(snapshot, self.radio, -1, self.logs.append, state_path=self.state_path)
+        self.assertEqual(link.stations, {})
+        self.assertEqual(link.state_signature, link.state_file_signature())
+
     def test_forgetting_every_controller_silences_the_link(self):
         self.write(remove_controller(remove_controller(STATE, FIRST_MAC), SECOND_MAC))
         self.reload()
@@ -210,6 +236,54 @@ class WebUI(unittest.TestCase):
 
     def saved(self):
         return json.loads(self.state_path.read_text())
+
+    def test_confirmation_serializes_with_web_writes_in_both_orders(self):
+        self.bridge.managed = True
+        self.bridge.pairing_status = Mock(return_value={'running': False})
+        self.bridge.local_bssid = Mock(return_value=STATE['bssid'])
+        extra = {'mac': '02:00:00:00:00:08', 'key': '08' * 16}
+        changes = {'forget': lambda: self.bridge.forget_controller(SECOND_MAC),
+                   'channel': lambda: self.bridge.set_channel({'channel': 11}),
+                   'restore': lambda: self.bridge.import_pairing({**STATE, 'controllers': [extra]})}
+        for action, change in changes.items():
+            for confirm_first in (True, False):
+                with self.subTest(action=action, confirm_first=confirm_first):
+                    state = dict(STATE)
+                    state['controllers'] = [{**STATE['controllers'][0], 'previous_key': 'aa' * 16},
+                                            STATE['controllers'][1]]
+                    self.state_path.write_text(json.dumps(state))
+                    link = sl.Link(state, Radio(), -1, lambda _: None, state_path=self.state_path)
+                    link.key_confirmations.add(FIRST)
+                    first, second = (link.confirm_keys, change) if confirm_first else (change, link.confirm_keys)
+                    replacing, attempting, release = threading.Event(), threading.Event(), threading.Event()
+                    replace, flock = os.replace, fcntl.flock
+                    def pause_replace(src, dst):
+                        if Path(dst) == self.state_path and not replacing.is_set():
+                            replacing.set()
+                            self.assertTrue(release.wait(3))
+                        return replace(src, dst)
+                    def observe_lock(fd, flags):
+                        if replacing.is_set() and flags == fcntl.LOCK_EX: attempting.set()
+                        return flock(fd, flags)
+                    with (patch.object(os, 'replace', pause_replace), patch.object(fcntl, 'flock', observe_lock),
+                          patch.object(webui.subprocess, 'run'), ThreadPoolExecutor(2) as pool):
+                        one = pool.submit(first)
+                        self.assertTrue(replacing.wait(3))
+                        two = pool.submit(second)
+                        try:
+                            self.assertTrue(attempting.wait(3))
+                            self.assertFalse(two.done())
+                        finally:
+                            release.set()
+                        one.result(timeout=3)
+                        two.result(timeout=3)
+                    saved = self.saved()
+                    self.assertNotIn('previous_key', saved['controllers'][0])
+                    self.assertEqual(saved['freq'], 2462 if action == 'channel' else STATE['freq'])
+                    self.assertEqual(len(saved['controllers']), {'forget': 1, 'channel': 2, 'restore': 3}[action])
+                    if action == 'forget':
+                        link.reload_controllers(link.start + 2)
+                        self.assertNotIn(SECOND, link.stations)
 
     def test_forget_removes_the_controller_and_everything_kept_for_it(self):
         self.bridge.update_config(lambda c: c.update(music_services=[{'provider': 'spotify', 'controller_menus': {

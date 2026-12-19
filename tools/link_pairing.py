@@ -40,6 +40,7 @@ REQUEST_CHECK_INTERVAL = 0.5
 HOME_DWELL = 0.040
 RETURN_MARGIN = 0.015
 RETURN_SLACK = 0.005      # beyond the slowest recent channel change (the link measures it)
+TUNE_HALF_LIFE = 2.0     # s, even when no visit fits
 MIN_AWAY = 0.020
 PENDING_LIMIT = 32
 RESPONSE_COPIES = 2
@@ -84,12 +85,14 @@ class Session:
         self.pairer = netstart.Pairer(netstart.player_uuid(bssid), state['household'].encode(), state['freq'],
                                       log=lambda record: log({**record, 'pairing': self.id}))
         self.alive = self.pairer.alive()
+        self.submitted = set()
+        self.requested = set()
         self.persisted = {}       # mac -> record
         self.errors = collections.Counter()
         self.last_query = None
         self.result = None        # 'done', 'expired' or 'failed' once finished
         self.error = None
-        self.pending = collections.OrderedDict()   # payload -> copies still to send on the setup channel
+        self.pending = collections.OrderedDict()   # payload -> (response owner or None, remaining copies)
         self.lock = threading.Lock()
         self.persist_lock = threading.Lock()
 
@@ -104,7 +107,10 @@ class Session:
         if not replies: return
         with self.lock:
             if self.result is not None: return
-            self.last_query = self.clock()
+            response = netstart.decode(replies[0])[1] == netstart.RESPONSE
+            if response:
+                self.requested.add(src)
+                self.last_query = self.clock()
             record = self.pairer.paired_controllers.get(src)
         # persist takes the link's locks: never call it holding self.lock, which the
         # link's stats line takes inside its own lock.
@@ -119,13 +125,13 @@ class Session:
                         self.log({'event': 'pairing-save-failed', 'mac': src, 'error': str(error)})
                         return
                     with self.lock: self.persisted[src] = record
-                    self.log({'event': 'controller-paired', 'mac': src, 'pairing': self.id})
+                    self.log({'event': 'controller-saved', 'mac': src, 'pairing': self.id})
         with self.lock:
             if self.result is not None: return
             for reply in replies:
                 if reply not in self.pending and len(self.pending) >= PENDING_LIMIT:
                     self.pending.popitem(last=False)
-                self.pending[reply] = RESPONSE_COPIES
+                self.pending[reply] = (src if response else None, RESPONSE_COPIES)
 
     def next_reply(self):
         with self.lock:
@@ -133,17 +139,24 @@ class Session:
 
     def reply_sent(self, reply):
         with self.lock:
-            left = self.pending.get(reply)
-            if left is None: return
+            if reply not in self.pending: return
+            owner, left = self.pending[reply]
+            if owner is not None: self.submitted.add(owner)
             if left <= 1: del self.pending[reply]
-            else: self.pending[reply] = left - 1
+            else: self.pending[reply] = (owner, left - 1)
 
     def finish_if_due(self):
         """Return the result once the window is over (main loop)."""
         with self.lock:
             if self.result is None:
-                if self.persisted and self.clock() - self.last_query >= LINGER: self.result = 'done'
-                elif self.wall() >= self.until: self.result = 'done' if self.persisted else 'expired'
+                quiet = self.persisted and self.clock() - self.last_query >= LINGER
+                if quiet or self.wall() >= self.until:
+                    missing = self.requested - self.submitted
+                    if missing:
+                        self.result = 'failed'
+                        self.error = 'No pairing response submitted for ' + ', '.join(sorted(missing))
+                    else:
+                        self.result = 'done' if self.submitted else 'expired'
             return self.result
 
     def fail(self, error):
@@ -152,6 +165,7 @@ class Session:
 
     def status(self, **extra):
         with self.lock:
-            return {'id': self.id, 'state': self.result or ('paired' if self.persisted else 'listening'),
-                    'controllers': sorted(self.persisted), 'error': self.error, 'until': self.until,
+            return {'id': self.id, 'state': self.result or ('paired' if self.submitted else 'listening'),
+                    'controllers': sorted(self.submitted), 'saved': sorted(self.persisted),
+                    'error': self.error, 'until': self.until,
                     'time': round(self.wall(), 3), **extra}

@@ -28,7 +28,7 @@ import threading
 import time
 from pathlib import Path
 
-from controller_state import MAX_AID, merge_controller, normalize_mac, normalize_state
+from controller_state import MAX_AID, merge_controller, normalize_mac, normalize_state, state_transaction
 
 NETSTART_SSID = b'Rincon Netstart 1.0'
 ALIVE, QUERY, RESPONSE, ACK, TYPE10 = 0, 1, 2, 4, 10
@@ -37,6 +37,8 @@ PLAYER_PUBLIC_KEY = (Path(__file__).resolve().parent / 'synthetic_public_key.bin
 MAX_NETSTART_PAYLOAD = 1200
 RESPONSE_CACHE_LIMIT = 256
 PENDING_REPLY_LIMIT = 128
+NO_QUERY = 4
+INCOMPLETE = 3  # valid output may exist for a subset of controllers
 REPLIES_PER_TICK = 8
 REPLY_TICK_BUDGET = 0.02
 TX_BUSY = {errno.EAGAIN, errno.ENOBUFS, errno.ENOMEM}
@@ -173,16 +175,16 @@ class PendingReplies:
         self.limit, self.dropped = limit, 0
         self._entries, self._lock = OrderedDict(), threading.Lock()
 
-    def put_many(self, payloads):
+    def put_many(self, payloads, owner=None):
         with self._lock:
             for payload in payloads:
                 if not isinstance(payload, bytes) or not 0 < len(payload) <= MAX_NETSTART_PAYLOAD:
                     self.dropped += 1
-                elif payload not in self._entries:
+                elif (owner, payload) not in self._entries:
                     if len(self._entries) >= self.limit:
                         self.dropped += 1
                     else:
-                        self._entries[payload] = None
+                        self._entries[owner, payload] = None
 
     def __len__(self):
         with self._lock: return len(self._entries)
@@ -195,8 +197,9 @@ class PendingReplies:
             if clock() >= stop_at: break
             with self._lock:
                 if not self._entries: break
-                payload, _ = self._entries.popitem(last=False)
-            send(payload)
+                (owner, payload), _ = self._entries.popitem(last=False)
+            if owner is None: send(payload)
+            else: send(payload, owner)
             attempted += 1
         return attempted
 
@@ -230,11 +233,19 @@ def household_state(bssid, freq=2412, household=None):
             'household': household or new_household().decode(), 'controllers': []}
 
 
-def save_pairing(path, state, controllers):
+def save_pairing(path, state, controllers, *, require_existing=False):
     """Atomically persist all paired controllers with private file permissions."""
-    for controller in controllers:
-        state = merge_controller(state, controller)
-    return write_state(path, normalize_state(state))
+    from bridge_service import validate_state
+    with state_transaction(path):
+        if require_existing or Path(path).exists():
+            current = validate_state(path)
+            for field in ('bssid', 'household', 'freq'):
+                if current[field] != state[field]:
+                    raise ValueError('Pairing cannot change existing household ' + field)
+            state = current
+        for controller in controllers:
+            state = merge_controller(state, controller)
+        return write_state(path, normalize_state(state))
 
 
 def write_state(path, state):
@@ -271,7 +282,9 @@ def run(args):
     seq = 0
     tx_busy = 0
 
-    def send(payload, copies=1, deadline=None):
+    submitted = set()
+
+    def send(payload, owner=None, copies=1, deadline=None):
         nonlocal seq, tx_busy
         for _ in range(copies):
             if deadline is not None and time.monotonic() >= deadline: return
@@ -282,8 +295,11 @@ def run(args):
             except OSError as error:
                 if error.errno not in TX_BUSY: raise
                 tx_busy += 1
-                return  # the CR100 repeats its QUERY if the response was lost
+                if owner is not None and owner not in submitted:
+                    pending.put_many([payload], owner)  # bounded by drain's per-tick budget
+                return
             seq += 1
+            if owner is not None: submitted.add(owner)
 
     pending = PendingReplies()
 
@@ -295,7 +311,8 @@ def run(args):
             flags, kind, fields = decode(payload)
             print(json.dumps({'event': 'rx', 'from': pkt[Dot11].addr2, 'type': kind, 'flags': flags,
                               'tags': sorted(fields)}), flush=True)
-            pending.put_many(pairer.handle(pkt[Dot11].addr2, payload))
+            src = normalize_mac(pkt[Dot11].addr2)
+            pending.put_many(pairer.handle(src, payload), src if kind == QUERY else None)
         except ValueError as error:
             print(json.dumps({'event': 'bad', 'from': pkt[Dot11].addr2, 'error': str(error)}), flush=True)
 
@@ -314,12 +331,13 @@ def run(args):
             now = time.monotonic()
             stop_at = min(deadline, done_at + args.linger) if done_at is not None else deadline
             if now >= stop_at: break
-            pending.drain(lambda payload: send(payload, copies=2, deadline=stop_at), stop_at)
-            paired = pairer.paired_controllers.copy()
-            if paired != saved:
-                if done_at is None: done_at = now
-                state = save_pairing(state_path, state, paired.values())
-                saved = paired
+            pending.drain(lambda payload, owner=None: send(payload, owner, copies=2, deadline=stop_at), stop_at)
+            if done_at is None and pairer.paired_controllers: done_at = now
+            added = submitted - saved.keys()
+            if added:
+                records = {mac: pairer.paired_controllers[mac] for mac in sorted(added)}
+                state = save_pairing(state_path, state, records.values())
+                saved.update(records)
                 print(json.dumps({'event': 'saved', 'state': str(state_path)}), flush=True)
             # Keep answering repeated QUERYs for a while after the first one.
             now = time.monotonic()
@@ -331,9 +349,13 @@ def run(args):
     finally:
         sniffer.stop()
         sock.close()
-    print(json.dumps({'event': 'end', 'paired': pairer.paired is not None, 'tx_busy': tx_busy,
+    missing = sorted(pairer.paired_controllers.keys() - submitted)
+    print(json.dumps({'event': 'end', 'paired': bool(saved) and not missing, 'tx_busy': tx_busy,
+                      'submitted': sorted(submitted), 'unsent': missing,
                       'pending_dropped': pending.dropped, 'cache_evictions': pairer.cache_evictions,
                       'controllers_dropped': pairer.dropped_controllers}), flush=True)
+    if missing: return INCOMPLETE
+    return 0 if saved else NO_QUERY
 
 
 def main():
@@ -347,7 +369,7 @@ def main():
     parser.add_argument('--seconds', type=float, default=600)
     parser.add_argument('--alive-interval', type=float, default=0.1)
     parser.add_argument('--linger', type=float, default=20, help='seconds to keep answering after pairing')
-    run(parser.parse_args())
+    raise SystemExit(run(parser.parse_args()))
 
 
 if __name__ == '__main__':

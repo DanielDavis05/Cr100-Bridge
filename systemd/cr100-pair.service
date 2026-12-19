@@ -1,7 +1,6 @@
 [Unit]
 Description=Add a CR100 controller to the bridge household
-Requires=cr100-radio.service
-After=cr100-radio.service
+After=NetworkManager.service
 
 [Service]
 Type=oneshot

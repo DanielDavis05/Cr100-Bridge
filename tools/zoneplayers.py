@@ -194,7 +194,21 @@ def build_classes(zp):
                 node = Node('AI:0', 'AI:', info['name'] if info and source_visible else 'Line-In', source,
                             'line_in', False, 'object.item.audioItem', uri=uri)
                 metadata = self.household.line_in_content.didl([node], self.config.udn)
-            return self.alarm_values(self.household.source_values(self.config.udn, self.backend.values(self.config.udn, uri, metadata)))
+            values = self.backend.values(self.config.udn, uri, metadata)
+            for policy in self.household.playback_policies:
+                offers_next = getattr(policy, 'offers_next', None)
+                if offers_next and offers_next(self.backend):
+                    actions = values['CurrentTransportActions'].split(',')
+                    if 'Next' not in actions:
+                        values['Actions'] = values['CurrentTransportActions'] = ','.join(filter(None, actions + ['Next']))
+                reader = getattr(policy, 'finite_repeat', None)
+                if reader:
+                    repeat = reader(self.backend)
+                    if repeat is not None:
+                        values['CurrentPlayMode'] = values['PlayMode'] = backends.PLAY_MODES[(False, repeat)]
+                        values['CurrentValidPlayModes'] = 'NORMAL,REPEAT_ONE'
+                        break
+            return self.alarm_values(self.household.source_values(self.config.udn, values))
 
         def alarm_values(self, values):
             alarms = self.household.alarms
@@ -249,7 +263,7 @@ def build_classes(zp):
                 for key in AVT_EVENT_KEYS: zp.ET.SubElement(instance, key, val=values[key])
                 for key, value in (('CurrentCrossfadeMode', '0'), ('NextAVTransportURI', ''),
                                    ('NextAVTransportURIMetaData', ''), ('TransportPlaySpeed', '1'),
-                                   ('CurrentValidPlayModes', self.backend.valid_play_modes() if self.backend else 'NORMAL')):
+                                   ('CurrentValidPlayModes', values.get('CurrentValidPlayModes') or (self.backend.valid_play_modes() if self.backend else 'NORMAL'))):
                     zp.ET.SubElement(instance, key, val=value)
                 generation = self.backend.settings_values().get('CurrentSleepTimerGeneration') if self.backend else None
                 if self.household.alarms:
@@ -705,6 +719,9 @@ def build_classes(zp):
                 if action == 'Seek':
                     room.require('queue_play' if args.get('Unit') == 'TRACK_NR' else 'seek'); return
                 if action == 'SetPlayMode':
+                    policy_room = self.household.playback_room(self, service, action, args)
+                    if policy_room and self.household.playback_claims(policy_room, service, action, args):
+                        return
                     mode = backends.MODE_SETTINGS.get(args.get('NewPlayMode'))
                     if mode is None: raise BackendError('Unsupported play mode')
                     current = room.shuffle_repeat()
@@ -762,6 +779,13 @@ def build_classes(zp):
 
         def component_get(self):
             path = urlsplit(self.path).path
+            if path == '/xml/AVTransport1.xml':
+                # The legacy captured contract predates the single-track modes.
+                data = (zp.FIXTURES / 'xml/AVTransport1.xml').read_bytes()
+                anchor = b'<allowedValue>REPEAT_ALL</allowedValue>'
+                self.reply(200, data.replace(anchor, anchor + b'<allowedValue>REPEAT_ONE</allowedValue>'
+                                             b'<allowedValue>SHUFFLE_REPEAT_ONE</allowedValue>'))
+                return
             stores = [backend.art for backend in self.peer.household.backends.values() if backend.art]
             if self.peer.household.radio_playback: stores.append(self.peer.household.radio_playback.art)
             if self.peer.household.cast_playback: stores.append(self.peer.household.cast_playback.art)
@@ -962,11 +986,12 @@ class Household:
             if handler:
                 result = handler(service, action, args, state)
                 if result is not None: return result
-        if self.radio_playback:
-            result = self.radio_playback.transport_action(state, service, action, args)
-            if result is not None: return result
+        # Match source_values precedence during a paused AirPlay handoff.
         if self.cast_playback:
-            return self.cast_playback.transport_action(state, service, action, args)
+            result = self.cast_playback.transport_action(state, service, action, args)
+            if result is not None: return result
+        if self.radio_playback:
+            return self.radio_playback.transport_action(state, service, action, args)
         return None
 
     def source_action_committed(self, coordinator, service, action, args):
@@ -1430,7 +1455,8 @@ class Household:
         if player is None: return False
         if player and player.state.backend:
             player.state.backend.require('group')
-            if self.coordinator.get(udn) != udn: player.state.backend.unjoin()
+            room = player.state.backend
+            if len(room.group_members()) > 1: room.unjoin()
             return False
         with self.lock:
             if self.coordinator.get(udn) == udn: return False
@@ -1661,7 +1687,20 @@ def player_status_revision(house):
     base = (house.discovery_generation,
             house.smart_devices.revision if house.smart_devices is not None else None)
     cast = getattr(house, 'cast_playback', None)
-    return base if cast is None else base + (cast.revision,)
+    if cast is None:
+        return base
+    base += (cast.revision,)
+    receiver_revision = getattr(getattr(cast, 'manager', None), 'revision', None)
+    return base if receiver_revision is None else base + (receiver_revision,)
+
+
+def refresh_player_status(path, house, slots, previous=None):
+    # Sample before the write so a receiver transition during publication
+    # stays visible to the next pass, including on initial startup.
+    current = player_status_revision(house)
+    if current != previous:
+        publish_player_status(path, house, slots)
+    return current
 
 
 def configured_icons(config_path):
@@ -1792,17 +1831,14 @@ def main():
         log({'event': 'player', 'room': player.config.room, 'uuid': player.config.udn, 'icon': player.icon,
              'location': player.state.location,
              'backend': player.state.backend.ref if player.state.backend else None})
-    try: publish_player_status(status_path, house, slots)
+    status_generation = None
+    try: status_generation = refresh_player_status(status_path, house, slots)
     except OSError as error: log({'event': 'player-status-unavailable', 'error': str(error)})
-    status_generation = player_status_revision(house)
     try:
         while not reload.wait(1):
-            current_status_generation = player_status_revision(house)
-            if status_generation != current_status_generation:
-                try:
-                    publish_player_status(status_path, house, slots)
-                    status_generation = current_status_generation
-                except OSError as error: log({'event': 'player-status-unavailable', 'error': str(error)})
+            try:
+                status_generation = refresh_player_status(status_path, house, slots, status_generation)
+            except OSError as error: log({'event': 'player-status-unavailable', 'error': str(error)})
             if args.config and 'sonos' in connected:
                 try:
                     config = reconcile_sonos_selection(args.config, connected['sonos'], log)

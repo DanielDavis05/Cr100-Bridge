@@ -62,6 +62,19 @@ class Pairing(unittest.TestCase):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         self.assertFalse(list(self.path.parent.glob('.pair-state-*')))
 
+    def test_save_uses_current_household_and_rejects_stale_channel(self):
+        stale = dict(STATE)
+        forgotten = {**STATE, 'controllers': []}
+        self.path.write_text(json.dumps(forgotten))
+        added = {'mac': SECOND, 'key': '06' * 16}
+        result = pair.save_pairing(self.path, stale, [added])
+        self.assertEqual([c['mac'] for c in result['controllers']], [SECOND])
+        changed = {**result, 'freq': 2462}
+        self.path.write_text(json.dumps(changed))
+        with self.assertRaisesRegex(ValueError, 'freq'):
+            pair.save_pairing(self.path, stale, [added])
+        self.assertEqual(json.loads(self.path.read_text()), changed)
+
     def test_failed_atomic_save_retains_original_state(self):
         self.path.write_text(json.dumps(STATE))
         with patch.object(pair.os, 'replace', side_effect=OSError('disk error')):

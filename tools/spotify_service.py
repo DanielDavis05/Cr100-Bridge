@@ -10,6 +10,7 @@ from __future__ import annotations
 import collections
 from contextlib import contextmanager, nullcontext
 from concurrent.futures import Future
+from functools import wraps
 import hashlib
 import io
 import json
@@ -57,6 +58,22 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError('Image redirects are not supported')
 
 
+def _account_bound(method):
+    """Pin nested browse calls to one login, including slow API requests."""
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        if hasattr(self.request, 'grant'):
+            return method(self, *args, **kwargs)
+        self.request.grant = self.sync_grant()
+        try:
+            result = method(self, *args, **kwargs)
+            self.sync_grant()
+            return result
+        finally:
+            del self.request.grant
+    return call
+
+
 class SpotifyService(SmapiService):
     response_event = 'spotify-smapi'
 
@@ -64,6 +81,7 @@ class SpotifyService(SmapiService):
                  menu_settings=None, controller_resolver=None, folder_provider=None, on_locked=None,
                  playback_policy=None):
         self.client = client
+        self._grant = self._active_grant()
         self.menu_settings = menu_settings
         self.controller_resolver = controller_resolver
         self.folder_provider = folder_provider
@@ -89,8 +107,33 @@ class SpotifyService(SmapiService):
                            collection('library:albums', 'Saved Albums'),
                            collection('library:tracks', 'Liked Songs')]
         self.search_nodes = [collection(key, key.title(), 'search') for key in SEARCH]
-        self._remember(collection('root', name), collection('search', 'Search'),
-                       *self.root_nodes, *self.search_nodes)
+        self.static_nodes = [collection('root', name), collection('search', 'Search'),
+                             *self.root_nodes, *self.search_nodes]
+        self._remember(*self.static_nodes)
+
+    def _active_grant(self):
+        return getattr(self.client, 'grant_id', lambda: 'fixed')()
+
+    def sync_grant(self):
+        with self.lock:
+            active = self._active_grant()
+            if active != self._grant:
+                self._grant = active
+                self.invalidate_catalog()
+                self.issued_contexts.clear()
+                self.search_flights.clear()
+                self.images.clear()
+                self.image_sources.clear()
+                self.nodes.clear()
+                self.nodes.update((node['id'], node) for node in self.static_nodes)
+                with self.ui_actions.lock:
+                    self.ui_actions.contexts.clear()
+            self._check_grant()
+            return active
+
+    def _check_grant(self):
+        if getattr(self.request, 'grant', self._grant) != self._grant:
+            raise CatalogueError('Spotify sign-in changed. Reopen Spotify from the Music menu.')
 
     def descriptor(self):
         values = super().descriptor()
@@ -110,6 +153,7 @@ class SpotifyService(SmapiService):
     def playback_policy_for(self, uri, metadata=''):
         return self.playback_policy if self.owns(uri, metadata) else None
 
+    @_account_bound
     def resolve_playback(self, uri, metadata='', controller_ip=None):
         if self.menu_settings is None:
             return resolve_playback(uri, metadata, service_id=self.service_id)
@@ -196,6 +240,7 @@ class SpotifyService(SmapiService):
     def _issue(self, entry, raw):
         key = self._context_key(entry, raw)
         with self.lock:
+            self._check_grant()
             self.issued_contexts[key] = None
             self.issued_contexts.move_to_end(key)
             while len(self.issued_contexts) > SCOPED_CONTEXT_LIMIT:
@@ -315,12 +360,14 @@ class SpotifyService(SmapiService):
 
     def _remember(self, *nodes):
         with self.lock:
+            self._check_grant()
             for node in nodes:
                 self.nodes[node['id']] = node
                 self.nodes.move_to_end(node['id'])
             while len(self.nodes) > NODE_LIMIT:
                 self.nodes.popitem(last=False)
 
+    @_account_bound
     def _get(self, path, params=None, *, cache_context=None):
         self._check_scope()
         key = (path, tuple(sorted((params or {}).items())), cache_context)
@@ -334,6 +381,7 @@ class SpotifyService(SmapiService):
         if not isinstance(result, dict):
             raise CatalogueError('Spotify returned an unreadable response. Try again.')
         with self.lock:
+            self._check_grant()
             self.cache[key] = (time.monotonic(), result)
             self.cache.move_to_end(key)
             while len(self.cache) > CACHE_LIMIT:
@@ -386,8 +434,10 @@ class SpotifyService(SmapiService):
             # A mixed/unavailable page therefore has an explicit error instead.
             nodes.append(self._node(item, expected, album=album))
         if collection_id is not None:
-            self.ui_actions.record(collection_id, index, total, nodes, snapshot=collection_snapshot,
-                                   requested_count=requested_count)
+            with self.lock:
+                self._check_grant()
+                self.ui_actions.record(collection_id, index, total, nodes, snapshot=collection_snapshot,
+                                       requested_count=requested_count)
         return self._page(nodes, index, total, wrapper)
 
     def _node(self, item, kind=None, album=None):
@@ -433,6 +483,7 @@ class SpotifyService(SmapiService):
         self._remember(node)
         return node
 
+    @_account_bound
     def node(self, item_id):
         if self.menu_settings is None:
             return self._raw_node(item_id)
@@ -453,6 +504,7 @@ class SpotifyService(SmapiService):
             return self._raw_node(item_id)
         raise ValueError('Refresh Spotify from the Music menu before opening this item.')
 
+    @_account_bound
     def get_metadata(self, args):
         if self.menu_settings is None:
             return self._get_metadata_raw(args)
@@ -510,6 +562,7 @@ class SpotifyService(SmapiService):
             return self._api_page('/playlists/%s/items' % ident, args, 'playlist_item', collection_id=item_id)
         raise LookupError('A track is not a browsable collection.')
 
+    @_account_bound
     def search(self, args):
         if self.menu_settings is None:
             return self._search_raw(args)
@@ -538,6 +591,7 @@ class SpotifyService(SmapiService):
         nodes = self._search_snapshot(category, term, refresh=index == 0)
         return self._page(nodes[index:index + count], index, len(nodes), 'searchResult')
 
+    @_account_bound
     def _search_snapshot(self, category, term, refresh=True):
         """A stable first-50-slot search window, shared by concurrent requests.
 
@@ -549,6 +603,7 @@ class SpotifyService(SmapiService):
         """
         key = (category, term)
         with self.lock:
+            self._check_grant()
             hit = self.search_snapshots.get(key)
             # A continuation page keeps the original snapshot even if the TTL
             # elapsed while the user was reading it. A new search at index 0
@@ -590,6 +645,7 @@ class SpotifyService(SmapiService):
                     break
                 offset += len(items)
             with self.lock:
+                self._check_grant()
                 self.search_snapshots[key] = (time.monotonic(), nodes)
                 self.search_snapshots.move_to_end(key)
                 while len(self.search_snapshots) > SEARCH_SNAPSHOT_LIMIT:
@@ -603,7 +659,8 @@ class SpotifyService(SmapiService):
             raise
         finally:
             with self.lock:
-                self.search_flights.pop(key, None)
+                if self.search_flights.get(key) is future:
+                    self.search_flights.pop(key, None)
 
     def invalidate_catalog(self):
         """Explicitly invalidate controller caches after a catalogue mutation."""
@@ -612,6 +669,7 @@ class SpotifyService(SmapiService):
             self.cache.clear()
             self.search_snapshots.clear()
 
+    @_account_bound
     def dispatch(self, method, args):
         if method == 'getLastUpdate':
             # A clock-based version invalidates active native search caches
@@ -619,6 +677,9 @@ class SpotifyService(SmapiService):
             # explicit catalogue mutations may call invalidate_catalog().
             with self.lock:
                 version = str(self.catalog_version)
+                if self._grant and self._grant != 'fixed':
+                    # Controller versions must also change across a player restart.
+                    version = str(int.from_bytes(hashlib.sha256((self._grant + version).encode()).digest()[:4], 'big'))
             if self.menu_settings is not None:
                 revision = self.folder_provider.revision if self.folder_provider is not None else ''
                 content = json.dumps([self._menu(), revision, version], sort_keys=True, separators=(',', ':'))
@@ -656,6 +717,7 @@ class SpotifyService(SmapiService):
             return ''
         key = hashlib.sha256(source.encode()).hexdigest()[:24]
         with self.lock:
+            self._check_grant()
             self.image_sources[key] = source
             self.image_sources.move_to_end(key)
             while len(self.image_sources) > ART_LIMIT:
@@ -712,6 +774,7 @@ class SpotifyService(SmapiService):
             return
         key = match[1]
         with self.lock:
+            grant = self.sync_grant()
             image = self.images.get(key)
             source = self.image_sources.get(key)
         if image is None and source:
@@ -721,6 +784,8 @@ class SpotifyService(SmapiService):
                 image = None
             if image:
                 with self.lock:
+                    if self.sync_grant() != grant:
+                        return self.reply(request, 404, b'Not found', 'text/plain')
                     self.images[key] = image
                     self.images.move_to_end(key)
                     while len(self.images) > ART_LIMIT:

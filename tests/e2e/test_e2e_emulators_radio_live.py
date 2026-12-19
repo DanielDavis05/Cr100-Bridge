@@ -12,7 +12,7 @@
    - Live Search -> Stations ("jazz") -> real opml.radiotime.com results
    - Live Music -> Classical Music -> row 0 is a station (Add to Favorites active without scrolling
      past folder) + live playback, play_pause stop/resume
-   - Favorites -> Radio Shows -> Fresh Air -> Listen now -> live airings (no 'No selections' or loop)
+   - Favorites -> Radio Shows -> on-air show -> Listen now -> live airings (no 'No selections' or loop)
 """
 from __future__ import annotations
 
@@ -238,10 +238,10 @@ def test_emulator_zp80_live_radiotime_transcode_icy_and_episode_seek(tmp_path: P
 
 
 @pytest.mark.emulator
-def test_emulator_cr100_r29_live_radiotime_full_flows(tmp_path: Path):
+def test_emulator_cr100_r29_live_radiotime_full_flows(tmp_path: Path, live_radio_show):
     """Real CR100 R29 drives live opml.radiotime.com & api.zippopotam.us end-to-end:
     Search ("jazz"), ZIP 02108 entry, Classical Music softkey favoriting + live playback, and
-    Favorites -> Radio Shows -> Fresh Air -> Listen now -> live airings on the real framebuffer.
+    Favorites -> Radio Shows -> on-air show -> Listen now -> live airings on the real framebuffer.
     """
     if not netlab.can_create_tap():
         pytest.skip('Passwordless sudo + iproute2 required for isolated TAP bridges')
@@ -255,7 +255,7 @@ def test_emulator_cr100_r29_live_radiotime_full_flows(tmp_path: Path):
             net.write_cr100_lease('02:00:00:09:01:00', '192.168.69.50')
             radio_file = tmp_path / 'radio.json'
             rs = radio_store.RadioStore(radio_file)
-            rs.add_favorite({'id': 'show:p17', 'kind': 'show', 'title': 'Fresh Air'})
+            rs.add_favorite(live_radio_show)
             cfg = {
                 'backend': 'sonos',
                 'sonos': {'hosts': [spk.base], 'follow_network': False},
@@ -307,10 +307,12 @@ def test_emulator_cr100_r29_live_radiotime_full_flows(tmp_path: Path):
                     press('zones', 1.5)
                     press('ok', 1.0)
                     press('music', 1.2)
+                    cr.wait_screen_contains('sonos playlists', timeout=20)
                     press('down', 0.35)
                     press('down', 0.35)
                     press('ok', 2.5)
-                    root_ocr = cr.ocr(tmp_path / '01-radio-root.png').lower()
+                    root_ocr = cr.wait_screen_contains('local radio', timeout=20,
+                                                       save_path=tmp_path / '01-radio-root.png').lower()
                     assert 'local radio' in root_ocr and 'music' in root_ocr, root_ocr
 
                     # 1. Live Search -> Stations ("jazz") -> real opml.radiotime.com results!
@@ -319,7 +321,8 @@ def test_emulator_cr100_r29_live_radiotime_full_flows(tmp_path: Path):
                     press('ok', 1.5)     # Stations
                     type_word((9, 0, 25, 25))  # j a z z
                     press('soft3', 4.5)  # Accept/Search
-                    search_ocr = cr.ocr(tmp_path / '02-search-jazz.png').lower()
+                    search_ocr = cr.wait_screen_contains('results', timeout=20,
+                                                         save_path=tmp_path / '02-search-jazz.png').lower()
                     assert 'jazz' in search_ocr and 'results' in search_ocr, search_ocr
                     # Return to Radio root
                     press('back', 1.0)
@@ -332,7 +335,8 @@ def test_emulator_cr100_r29_live_radiotime_full_flows(tmp_path: Path):
                     press('ok', 1.2)     # Enter ZIP Code
                     type_word((39, 31, 30, 39, 37))  # 0 2 1 0 8
                     press('soft3', 3.5)  # Accept -> confirmation dialog
-                    confirm_ocr = cr.ocr(tmp_path / '03-zip-confirm.png').lower()
+                    confirm_ocr = cr.wait_screen_contains('boston', timeout=20,
+                                                          save_path=tmp_path / '03-zip-confirm.png').lower()
                     assert 'boston' in confirm_ocr, confirm_ocr
                     press('ok', 2.0)
                     assert read_radio_json()['settings']['location']['city'] == 'Boston'
@@ -368,7 +372,7 @@ def test_emulator_cr100_r29_live_radiotime_full_flows(tmp_path: Path):
                     assert spk.transport == 'PLAYING'
                     press('play_pause', 2.5)
 
-                    # 4. Favorites -> Radio Shows -> Fresh Air -> Listen now -> live airings!
+                    # 4. Favorites -> Radio Shows -> on-air show -> Listen now -> live airings!
                     press('back', 0.9)
                     press('back', 0.9)
                     press('back', 0.9)
@@ -377,23 +381,25 @@ def test_emulator_cr100_r29_live_radiotime_full_flows(tmp_path: Path):
                     press('ok', 2.0)     # Favorites
                     press('down', 0.35)  # Radio Shows
                     press('ok', 2.0)
-                    press('ok', 3.0)     # Open Fresh Air
-                    show_ocr = cr.ocr(tmp_path / '05-fresh-air.png').lower()
+                    press('ok', 3.0)     # Open on-air show
+                    show_ocr = cr.wait_screen_contains('listen now', timeout=20,
+                                                       save_path=tmp_path / '05-on-air-show.png').lower()
                     assert 'no selections' not in show_ocr and 'unable to browse' not in show_ocr, show_ocr
                     assert 'listen now' in show_ocr and 'recent episodes' in show_ocr, (
-                        f'Expected Listen now + Recent Episodes in Fresh Air menu, got: {show_ocr}'
+                        f'Expected Listen now + Recent Episodes in on-air show menu, got: {show_ocr}'
                     )
                     press('ok', 3.5)     # Open Listen now
-                    airings_shot = tmp_path / '06-fresh-air-listen-now.png'
+                    airings_shot = tmp_path / '06-on-air-show-listen-now.png'
                     cr.ocr(airings_shot)
-                    list_shot = tmp_path / '06-fresh-air-listen-now-list.png'
+                    list_shot = tmp_path / '06-on-air-show-listen-now-list.png'
                     Image.open(airings_shot).crop((0, 66, 320, 220)).save(list_shot)
                     list_ocr = subprocess.check_output(['tesseract', str(list_shot), 'stdout'], text=True).lower()
                     assert 'no selections' not in list_ocr and 'unable to browse' not in list_ocr, list_ocr
-                    assert 'listen now' not in list_ocr and 'recent episodes' not in list_ocr, (
-                        f'Listen now failed or looped: {list_ocr}'
-                    )
-                    station_lines = [ln.strip() for ln in list_ocr.splitlines() if ln.strip() and 'queue' not in ln]
+                    assert 'listen now' not in list_ocr, f'Listen now looped: {list_ocr}'
+                    # RadioTime sometimes appends the episode folder below live
+                    # stations. It must never count toward the two station rows.
+                    station_lines = [ln.strip() for ln in list_ocr.splitlines()
+                                     if ln.strip() and 'queue' not in ln and 'recent episodes' not in ln]
                     assert len(station_lines) >= 2, f'Expected live airings rows, got: {list_ocr}'
     finally:
         hh.close()

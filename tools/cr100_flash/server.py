@@ -40,14 +40,15 @@ class PayloadServer(AbstractContextManager):
             def _serve(self, body: bool):
                 source = self.client_address[0]
                 if source != outer.allow_ip:
-                    self.send_error(403)
+                    # A caller may close the server as soon as it sees the status.
                     outer.log("denied", source=source, path=self.path)
+                    self.send_error(403)
                     return
                 with outer.lock:
                     content = outer.payloads.get(self.path)
                 if content is None:
-                    self.send_error(404)
                     outer.log("missing", source=source, path=self.path)
+                    self.send_error(404)
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")

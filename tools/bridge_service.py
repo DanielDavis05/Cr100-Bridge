@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 
-from controller_state import controller_records, merge_controller, normalize_mac, normalize_state
+from controller_state import controller_records, normalize_mac, normalize_state, state_transaction
 
 HERE = Path(__file__).resolve().parent
 DATA = Path('/var/lib/cr100-bridge')
@@ -56,8 +56,9 @@ def ensure_household(state_path, mac=None):
     """
     if state_path.exists(): return False
     import netstart_pair
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state = netstart_pair.write_state(state_path, netstart_pair.household_state(mac or radio_mac()))
+    with state_transaction(state_path):
+        if state_path.exists(): return False
+        state = netstart_pair.write_state(state_path, netstart_pair.household_state(mac or radio_mac()))
     log(event='household-created', household=state['household'], bssid=state['bssid'], freq=state['freq'])
     return True
 
@@ -246,7 +247,7 @@ def supervise(state_path, config_path, run_dir, stop=None):
         }
         running = {}   # name -> {'process', 'started', 'failures', 'due' (restart time while down)}
 
-        def start(name, failures=0):
+        def start(name, failures=0, delay=0.0):
             # The players' PID is published below before they can install their SIGHUP
             # handler. An ignored signal is inherited through exec, so a reload request
             # that early is dropped (they have not read the config yet) instead of
@@ -257,7 +258,8 @@ def supervise(state_path, config_path, run_dir, stop=None):
                 process = launch(helpers[name])
             finally:
                 if shield: signal.signal(signal.SIGHUP, previous)
-            running[name] = {'process': process, 'started': time.monotonic(), 'failures': failures, 'due': None}
+            running[name] = {'process': process, 'started': time.monotonic(), 'failures': failures, 'due': None,
+                             'delay': delay}
             # The web interface signals the players to reload; it must reach the live process.
             if name == 'players': pid_path.write_text(str(process.pid) + '\n')
 
@@ -271,13 +273,13 @@ def supervise(state_path, config_path, run_dir, stop=None):
                     process = helper['process']
                     if helper['due'] is None and process.poll() is not None:
                         failures = 1 if now - helper['started'] >= STABLE_AFTER else helper['failures'] + 1
-                        delay = min(RESTART_MAX, RESTART_FIRST * 2 ** (failures - 1))
-                        helper.update(failures=failures, due=now + delay)
+                        delay = RESTART_FIRST if failures == 1 else min(RESTART_MAX, helper['delay'] * 2)
+                        helper.update(failures=failures, due=now + delay, delay=delay)
                         if name == 'players': pid_path.unlink(missing_ok=True)
                         log(event='helper-exited', helper=name, status=process.returncode, restart_in=delay)
                     elif helper['due'] is not None and now >= helper['due']:
                         processes.remove(process)
-                        start(name, helper['failures'])
+                        start(name, helper['failures'], helper['delay'])
                         log(event='helper-restarted', helper=name, attempt=helper['failures'])
         finally:
             pid_path.unlink(missing_ok=True)
@@ -324,7 +326,7 @@ def pair_in_link(run_dir, seconds=None, clock=time.monotonic, wall=time.time, sl
             for mac in current.get('controllers') or []:
                 if mac not in reported:
                     reported.add(mac)
-                    print('Paired ' + mac + '.', flush=True)
+                    print('Submitted pairing response for ' + mac + '.', flush=True)
             state = current.get('state')
             if state == 'done': return True
             if state == 'expired': raise RuntimeError('No CR100 responded within three minutes. Try pairing again.')
@@ -339,22 +341,25 @@ def pair_in_link(run_dir, seconds=None, clock=time.monotonic, wall=time.time, sl
 def pair(state_path, run_dir):
     """Add to the current household; preserve its controllers and their keys on failure."""
     import link_pairing
+    import netstart_pair
     run_dir.mkdir(parents=True, exist_ok=True)
     with (run_dir / 'pair.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         previous = validate_state(state_path) if state_path.exists() else None
         if previous and bridge_active():
             if pair_in_link(run_dir):
-                print('Paired. The bridge kept running.', flush=True)
+                print('Pairing responses submitted. The bridge kept running.', flush=True)
                 return
             print('The running bridge did not take the pairing request; pausing it to pair.', flush=True)
         # First pairing, or no running link: pair on the setup channel with the bridge stopped.
         subprocess.run(['systemctl', 'stop', 'cr100-bridge.service'], check=True)
-        fd, temporary = tempfile.mkstemp(prefix='.pair-', suffix='.json', dir=state_path.parent)
-        os.close(fd)
-        temporary = Path(temporary)
-        temporary.unlink()
+        temporary = None
         try:
+            previous = validate_state(state_path) if state_path.exists() else None
+            fd, name = tempfile.mkstemp(prefix='.pair-', suffix='.json', dir=state_path.parent)
+            temporary = Path(name)
+            os.close(fd)
+            temporary.unlink()
             prepare_radio(link_pairing.SETUP_CHANNEL)
             mac = previous['bssid'] if previous else radio_mac()
             # A new household uses the setup channel, so later pairings need no channel visits.
@@ -368,25 +373,34 @@ def pair(state_path, run_dir):
                 process = subprocess.Popen(command, cwd=HERE)
                 processes.append(process)
                 code = process.wait(timeout=220)
-                if code: raise RuntimeError(f'Pairing helper exited with status {code}')
-            if not temporary.exists(): raise RuntimeError('No CR100 responded within three minutes. Try pairing again.')
-            paired = validate_state(temporary)
-            if previous:
-                for field in ('bssid', 'household', 'freq'):
-                    if paired[field] != previous[field]:
-                        raise ValueError('Pairing cannot change existing household ' + field)
-                merged = previous
-                for controller in controller_records(paired):
-                    merged = merge_controller(merged, controller)
-                paired = merged
-            temporary.write_text(json.dumps(paired, indent=2) + '\n')
-            temporary.chmod(0o600)
-            os.replace(temporary, state_path)
-            print('Paired. Starting the bridge.', flush=True)
+                if code == netstart_pair.NO_QUERY:
+                    raise RuntimeError('No CR100 responded within three minutes. Try pairing again.')
+                if code not in (0, netstart_pair.INCOMPLETE):
+                    raise RuntimeError(f'Pairing helper exited with status {code}')
+            if temporary.exists():
+                paired = validate_state(temporary)
+                if previous:
+                    for field in ('bssid', 'household', 'freq'):
+                        if paired[field] != previous[field]:
+                            raise ValueError('Pairing cannot change existing household ' + field)
+                # Only promote changed records. Confirmation may have updated the
+                # durable household since the helper took its snapshot.
+                old = {r['mac']: r for r in controller_records(previous or {})}
+                changed = [r for r in controller_records(paired) if r != old.get(r['mac'])]
+                netstart_pair.save_pairing(state_path, previous or paired, changed, require_existing=bool(previous))
+            elif not code:
+                raise RuntimeError('No CR100 responded within three minutes. Try pairing again.')
+            if code:
+                raise RuntimeError('Could not submit all pairing responses. Retry the missing controllers.')
+            print('Pairing responses submitted. Starting the bridge.', flush=True)
         finally:
-            temporary.unlink(missing_ok=True)
-            if state_path.exists():
-                subprocess.run(['systemctl', '--no-block', 'start', 'cr100-bridge.service'], check=True)
+            try:
+                if temporary is not None: temporary.unlink(missing_ok=True)
+            except OSError as error:
+                log(event='pair-cleanup-failed', error=str(error))
+            finally:
+                if previous or state_path.exists():
+                    subprocess.run(['systemctl', '--no-block', 'start', 'cr100-bridge.service'], check=True)
 
 
 def controller_search(state_path, config_path, mac, mode):

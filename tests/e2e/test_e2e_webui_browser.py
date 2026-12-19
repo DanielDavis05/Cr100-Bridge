@@ -39,6 +39,50 @@ def _http_raw(host: str, port: int, method: str, path: str, *, headers: dict | N
 
 @pytest.mark.fullstack
 @pytest.mark.browser
+def test_hiding_the_only_library_speaker_clears_the_saved_library(tmp_path: Path):
+    from playwright.sync_api import sync_playwright
+
+    household = fake_sonos.FakeHousehold()
+    try:
+        kitchen = household.add('RINCON_E2E00000000101400', 'Kitchen')
+        with BridgeStack(work_dir=tmp_path / 'bridge', config={
+            'backend': 'sonos',
+            'sonos': {'hosts': [kitchen.base], 'follow_network': False},
+            'rooms': [{'backend': 'sonos', 'id': kitchen.uuid, 'slot': 0}],
+        }) as stack, sync_playwright() as playwright:
+            url = stack.start_webui()
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page()
+                page.goto(url + '/#speakers', wait_until='domcontentloaded')
+                page.fill('#gate-password', 'BridgePass123!')
+                page.fill('#gate-confirm', 'BridgePass123!')
+                page.press('#gate-confirm', 'Enter')
+
+                def save():
+                    with page.expect_response(lambda r: r.url == url + '/api/speakers'
+                                              and r.request.method == 'PUT') as response:
+                        page.get_by_role('button', name='Save changes').click()
+                    assert response.value.ok, response.value.text()
+                    return response.value.request.post_data_json
+
+                page.select_option('#library', 'sonos:' + kitchen.uuid)
+                assert save()['source'] == 'sonos'
+                assert stack.read_config()['music_menu']['library']['id'] == kitchen.uuid
+                page.locator('.avail-toggle').uncheck(force=True)
+                assert page.input_value('#library') == ''
+                assert save()['library'] is None
+                config = stack.read_config()
+                assert config['rooms'] == []
+                assert 'library' not in config.get('music_menu', {})
+            finally:
+                browser.close()
+    finally:
+        household.close()
+
+
+@pytest.mark.fullstack
+@pytest.mark.browser
 def test_webui_browser_full_user_journey(tmp_path: Path):
     """Drive the entire Web UI SPA in real Chromium across setup, all 7 tabs, passwordless mode, tokens, and Swagger."""
     from playwright.sync_api import sync_playwright

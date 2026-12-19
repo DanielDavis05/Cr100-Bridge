@@ -35,6 +35,7 @@ WAV_STREAM_DATA_SIZE = 0x7FFFFFF0                     # matches Sonos S1 low-lat
 SILENCE_IDLE_WAIT = 0.25                              # wait 250 ms before emitting real-time silence
 SILENCE_STEP = 0.25                                   # 250 ms real-time silence keepalive on gaps
 MP3_BITRATE = 320000
+CLIENT_TIMEOUT = 5.0
 ART_CACHE_LIMIT = 64
 MAX_ART_BYTES = 4 * 1024 * 1024
 
@@ -212,8 +213,35 @@ class PcmFeed:
 
 
 class _CastHTTPServer(http.server.ThreadingHTTPServer):
-    daemon_threads = True
+    # server_close joins handlers after shutdown interrupts their sockets, so
+    # FFmpeg cleanup and capacity release finish before close returns.
+    daemon_threads = False
     allow_reuse_address = True
+
+    def __init__(self, address, handler):
+        self._clients = set()
+        self._clients_lock = threading.Lock()
+        super().__init__(address, handler)
+
+    def get_request(self):
+        client, address = super().get_request()
+        with self._clients_lock:
+            self._clients.add(client)
+        return client, address
+
+    def close_request(self, request):
+        with self._clients_lock:
+            self._clients.discard(request)
+        super().close_request(request)
+
+    def shutdown(self):
+        super().shutdown()  # No further accepts after this point.
+        with self._clients_lock:
+            for client in self._clients:
+                try:
+                    client.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
 
 class CastStreamer:
@@ -298,6 +326,7 @@ class CastStreamer:
                 protocol_version = 'HTTP/1.0'
                 server_version = 'CR100Cast'
                 sys_version = ''
+                timeout = CLIENT_TIMEOUT  # Bound socket reads and each sendall, including headers and art.
 
                 def log_message(self, *args):
                     pass

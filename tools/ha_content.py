@@ -11,12 +11,11 @@ they are.
 from __future__ import annotations
 
 import dataclasses
-import collections
 import html
 import re
 from urllib.parse import quote, unquote
 
-from content import (BROADCAST_CLASS, CACHE_TTL, NODE_LIMIT, PLAIN_SCHEMES, RADIO_PREFIX, TRACK_CLASS, ContentError,
+from content import (BROADCAST_CLASS, CACHE_TTL, PAGE_LIMIT, PLAIN_SCHEMES, RADIO_PREFIX, TRACK_CLASS, ContentError,
                      ContentSource, Node, derived_id)
 from sonos_queue_art import SonosQueueArt
 from room_capabilities import RoomBinding
@@ -63,6 +62,12 @@ def guess(object_id):
     return None
 
 
+@dataclasses.dataclass
+class GenericNode(Node):
+    # Keep ownership and the opaque reference together through caching and LRU eviction.
+    owner: str = ''
+
+
 class Content(ContentSource):
     """The household's content, browsed through any Sonos room's media_player entity
     (the room key is its entity_id)."""
@@ -71,7 +76,6 @@ class Content(ContentSource):
         super().__init__(art, log)
         self.ha = ha
         self.binding = binding or (lambda entity: RoomBinding())
-        self.generic_owners = collections.OrderedDict()
         self.queue_art = SonosQueueArt(ha, log) if art else None
 
     # --- Home Assistant -------------------------------------------------------------
@@ -147,10 +151,12 @@ class Content(ContentSource):
         media_class = child.get('media_class') or ''
         # Favourites play at once, whatever they are (Home Assistant replaces the queue for them).
         container = bool(child.get('can_expand')) and not favourite
-        node = Node(object_id, parent, child.get('title') or '', ha_id, ha_type, container,
+        node_type = GenericNode if scope else Node
+        node = node_type(object_id, parent, child.get('title') or '', ha_id, ha_type, container,
                     CONTAINER_CLASS.get(media_class, 'object.container') if container
                     else TRACK_CLASS if media_class == 'track' and not favourite else BROADCAST_CLASS,
                     playable=bool(child.get('can_play')), thumbnail=child.get('thumbnail') or '')
+        if scope: node.owner = scope
         if not container:
             node.uri = ha_id if node.upnp_class == TRACK_CLASS and ha_id.startswith(PLAIN_SCHEMES) \
                 else RADIO_PREFIX + quote(object_id, safe='')
@@ -179,7 +185,21 @@ class Content(ContentSource):
         if found and found[1] != 'favorite_item_id': return found
         raise ContentError(701, 'No such object: %s' % object_id)
 
+    def page(self, entity, object_id, start, count):
+        nodes = self._children(entity, object_id)
+        page = nodes[start:start + min(count or PAGE_LIMIT, PAGE_LIMIT)]
+        if object_id != 'Q:0':
+            for node in page: self.register(node)
+        return page, len(nodes)
+
     def children(self, entity, object_id):
+        """Direct callers can open the first page without going through Browse."""
+        nodes = self._children(entity, object_id)
+        if object_id != 'Q:0':
+            for node in nodes[:PAGE_LIMIT]: self.register(node)
+        return nodes
+
+    def _children(self, entity, object_id):
         if object_id == 'Q:0': return self.queue(entity)
         if not self.binding(entity).is_sonos:
             return self.generic_children(entity, object_id)
@@ -191,29 +211,21 @@ class Content(ContentSource):
             ha_id, ha_type = self.lookup(object_id)
             result = self.browse_ha(entity, ha_id, ha_type)
             nodes = [self.node_from(object_id, child) for child in result.get('children') or []]
-        for node in nodes: self.register(node)
         self.store(object_id, nodes)
         return nodes
 
     def generic_children(self, entity, object_id):
         """HA's opaque browse tree, without inventing Sonos catalog categories."""
         if object_id == 'AI:': return []
-        with self.lock:
-            node = self.nodes.get(object_id)
-            owner = self.generic_owners.get(object_id)
-        if object_id != 'A:' and (owner != entity or not node or not node.container):
-            raise ContentError(701, 'This player has no such media collection')
         key = ('ha-browser', entity, object_id)
         nodes = self.cached(key, CACHE_TTL)
         if nodes is not None: return nodes
+        with self.lock:
+            node = self.nodes.get(object_id)
+        if object_id != 'A:' and (not isinstance(node, GenericNode) or node.owner != entity or not node.container):
+            raise ContentError(701, 'This player has no such media collection')
         result = self.browse_ha(entity) if object_id == 'A:' else self.browse_ha(entity, node.ref, node.kind)
         nodes = [self.node_from(object_id, child, scope=entity) for child in result.get('children') or []]
-        for child in nodes:
-            self.register(child)
-            with self.lock:
-                self.generic_owners[child.object_id] = entity
-                self.generic_owners.move_to_end(child.object_id)
-                while len(self.generic_owners) > NODE_LIMIT: self.generic_owners.popitem(last=False)
         self.store(key, nodes)
         return nodes
 
@@ -227,12 +239,11 @@ class Content(ContentSource):
                             child_count=len(self.generic_children(entity, object_id)))
             with self.lock:
                 node = self.nodes.get(object_id)
-                owner = self.generic_owners.get(object_id)
-            if node and owner == entity: return node
+            if isinstance(node, GenericNode) and node.owner == entity: return node
             raise ContentError(701, 'This player has no such media collection')
         if object_id in TOP:
             title, parent, _, _ = TOP[object_id]
-            count = len(self.children(entity, object_id))
+            count = len(self._children(entity, object_id))
             return Node(object_id, parent, title, None, None, True, 'object.container', child_count=count)
         if object_id.startswith('Q:0/'):
             for node in self.queue(entity):

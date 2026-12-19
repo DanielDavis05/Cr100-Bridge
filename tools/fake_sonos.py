@@ -453,6 +453,15 @@ class FakePlayer:
         if not 0 < number <= len(self.queue): raise UPnPError(800)
         del self.queue[number - 1]; self.queue_update += 1
 
+    def do_RemoveTrackRangeFromQueue(self, args):
+        self.need_coordinator()
+        start, count = int(args['StartingIndex']) - 1, int(args['NumberOfTracks'])
+        if (int(args['UpdateID']) != self.queue_update or start < 0 or count <= 0
+                or start + count > len(self.queue)):
+            raise UPnPError(800)
+        del self.queue[start:start + count]
+        self.queue_update += 1
+
     def do_RemoveAllTracksFromQueue(self, args):
         self.need_coordinator()
         if not self.queue: raise UPnPError(804)

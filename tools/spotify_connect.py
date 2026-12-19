@@ -490,7 +490,7 @@ class SpotifyConnect:
             raise SpotifyConnectError('Spotify did not provide related tracks.')
         return result
 
-    def play_track(self, base, uri):
+    def play_track(self, base, uri, *, before_play=None):
         base, uri = _base(base), _track(uri)
         with self._lock:
             self.prepare()
@@ -538,8 +538,10 @@ class SpotifyConnect:
                                                 'shuffling_context': False}}}}
             if self._closed:
                 raise SpotifyConnectError('Spotify playback has stopped.')
-            self._request('POST', self._spclient() + '/connect-state/v1/player/command/from/'
-                + self.device_id + '/to/' + receiver, body=body, token=native_token)
+            command = self._spclient() + '/connect-state/v1/player/command/from/' + self.device_id + '/to/' + receiver
+            if before_play:
+                before_play()
+            self._request('POST', command, body=body, token=native_token)
             return {'device_id': receiver, 'activated': activated}
 
     # --- any Spotify Connect (ZeroConf) receiver, for bridge-owned queues ----------

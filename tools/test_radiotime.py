@@ -152,6 +152,26 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(RadioTimeError):
             client.resolve_url('https://radio.test/live.m3u', formats=('mp3',))
 
+    def test_nested_playlist_preserves_format_errors_and_usable_alternatives(self):
+        for suffix, codec in [('m3u8', 'hls'), ('wma', 'wma')]:
+            with self.subTest(codec=codec):
+                playlists = {'outer.m3u': '#EXTM3U\ninner.pls',
+                             'inner.pls': '[playlist]\nFile1=first.%s\nFile2=second.%s' % (suffix, suffix)}
+                def transport(url, **kwargs):
+                    return 200, {}, playlists[url.rsplit('/', 1)[1]]
+                client = RadioTimeClient(transport, min_request_interval=0)
+                url = 'https://radio.test/outer.m3u'
+                with self.assertRaises(RadioTimeError) as rejected:
+                    client.resolve_url(url, ('mp3',))
+                self.assertEqual(rejected.exception.code, 'format')
+                self.assertEqual([s.format for s in client.resolve_url(url, ('hls', 'wma'))], [codec, codec])
+                playlists['inner.pls'] += '\nFile3=direct.mp3'
+                self.assertEqual([s.format for s in client.resolve_url(url, ('mp3',))], ['mp3'])
+                playlists['inner.pls'] = '[playlist]\nFile1=outer.m3u'
+                with self.assertRaises(RadioTimeError) as loop:
+                    client.resolve_url(url, ('mp3',))
+                self.assertEqual(loop.exception.code, 'playlist')
+
     def test_m3u_pls_alternates_and_hls_are_distinct(self):
         calls = []
         def transport(url, **kwargs):

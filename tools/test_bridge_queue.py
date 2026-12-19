@@ -67,6 +67,32 @@ class BridgeQueueTests(unittest.TestCase):
         self.assertEqual(sorted(seen), list('abcdef'))
         self.assertEqual([e.title for e in queue.snapshot()], list('abcdef'))   # display order kept
 
+    def test_replace_under_shuffle_and_insert_next_preserve_play_order(self):
+        queue = BridgeQueue(rng=random.Random(4))
+        queue.set_mode(True, 'off')
+        queue.replace(entries(*'abc'))
+        self.assertEqual(queue.order[0], 0)
+        second = queue.advance().title
+        remaining = queue.entries[queue.order[-1]].title
+        queue.add(entries('x', 'y'), as_next=True)
+        queue.add(entries('z'))
+        self.assertEqual(queue.current.title, second)
+        restored = BridgeQueue()
+        self.assertTrue(restored.restore(queue.export()))
+        self.assertEqual(restored.order, queue.order)
+        self.assertEqual(restored.advance().title, 'x')
+        self.assertEqual([queue.advance().title for _ in range(4)], ['x', 'y', remaining, 'z'])
+        self.assertIsNone(queue.advance())
+        self.assertEqual(sorted(queue.order), list(range(6)))
+
+    def test_invalid_replace_preserves_queue(self):
+        queue = BridgeQueue()
+        queue.replace(entries('a'))
+        for bad in ([], entries('b') * 1001):
+            with self.assertRaises(ValueError): queue.replace(bad)
+            self.assertEqual(queue.current.title, 'a')
+            self.assertEqual(queue.version, 1)
+
     def test_locate_follows_speaker_forward(self):
         queue = BridgeQueue()
         queue.replace(entries('Intro', 'Song', 'Intro'))

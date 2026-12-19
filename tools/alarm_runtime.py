@@ -26,7 +26,7 @@ from alarms import (AlarmError, AlarmMediaRef, AlarmProviderRegistry, AlarmServi
                     AlarmStore, CallbackAlarmExecutor, ExecutionUncertain,
                     PlaybackRequest)
 from backends import BackendError
-from radio_playback import radio_id
+from radio_playback import _normalize_stream_uri, radio_id
 
 
 class RadioAlarmProvider:
@@ -96,7 +96,7 @@ def chime_wav(seconds=60, sample_rate=8000):
     return output.getvalue()
 
 
-def _fingerprint(value): return hashlib.sha256(str(value or '').encode()).hexdigest()
+def _fingerprint(value): return hashlib.sha256(_normalize_stream_uri(value).encode()).hexdigest()
 
 
 class HouseholdAlarmExecutor:
@@ -171,16 +171,19 @@ class HouseholdAlarmExecutor:
     def _target(self, context):
         selected = self.player(context['room'], coordinator=False)
         if not context.get('include_linked'):
-            members = self.house.members(selected.config.udn)
-            if len(members) > 1:
-                room = selected.state.backend
+            room = selected.state.backend
+            if room.read_group_members() != [room.key]:
                 room.require('group')
                 room.unjoin()
-                # The command selected a standalone physical room; HA/UPnP event
-                # caches may lag its acknowledgement. Don't route through the
-                # previous virtual coordinator while those events catch up.
-                lock = getattr(self.house, 'lock', self.lock)
-                with lock: self.house.coordinator[selected.config.udn] = selected.config.udn
+                for delay in (0, .1, .25, .5, 1):
+                    if delay: time.sleep(delay)
+                    if room.read_group_members() == [room.key]: break
+                else:
+                    raise ExecutionUncertain('Could not confirm standalone alarm speaker')
+            # Radio resolves the virtual coordinator independently of the
+            # physical backend. Only update that route after confirmation.
+            with self.house.lock:
+                self.house.coordinator[selected.config.udn] = selected.config.udn
             return selected
         return self.player(selected.config.udn)
 
@@ -217,7 +220,7 @@ class HouseholdAlarmExecutor:
                 session = self.house.radio_playback.session(player.config.udn)
                 if session is None or generation != session.generation:
                     raise ExecutionUncertain('Radio playback did not establish its ownership session')
-                expected = session.stream
+                expected = session.backend_uri or session.stream
             else:
                 self.house.radio_playback.cancel(player.config.udn)
                 generation = None
@@ -252,7 +255,8 @@ class HouseholdAlarmExecutor:
                     # A bounded bridge-controlled reconnect is still the same
                     # alarm selection; manual selections already revoked counter.
                     record.update(radio_generation=session.generation,
-                                  source=_fingerprint(session.stream), created_at=self.clock())
+                                  previous=record['source'], source=_fingerprint(session.backend_uri or session.stream),
+                                  created_at=self.clock())
                     self.store.set_meta('runtime-handle:' + handle, record)
                 else: return False
             current = _fingerprint(self.source(player.state.backend))

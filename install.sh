@@ -139,21 +139,160 @@ python3 -m venv "$RELEASE/.venv"
 (cd "$RELEASE/tools" && "$RELEASE/.venv/bin/python" -c \
  'import ccmp, ha_client, sonos_backend, spotify_service, netstart_pair, scapy.all, zoneplayers, cast_playback; zoneplayers.load_peer_module(zoneplayers.DEFAULT_PEER_DIR)')
 
-# Existing configuration, tokens, passwords and pairing state are never overwritten.
-if [[ ! -e /var/lib/cr100-bridge/bridge-config.json ]]; then
-  install -m 600 "$RELEASE/config/bridge-config.example.json" /var/lib/cr100-bridge/bridge-config.json
+chmod 755 "$RELEASE/scripts/install-airplay2.sh"
+if ((AIRPLAY)); then
+  "$RELEASE/scripts/install-airplay2.sh"
 fi
 PAIR_STATE=$(systemctl show -p ActiveState --value cr100-pair.service 2>/dev/null || true)
 if [[ "$PAIR_STATE" == active || "$PAIR_STATE" == activating || "$PAIR_STATE" == deactivating ]]; then
   die 'Pairing is in progress. Wait for it to finish and rerun installation.'
 fi
 # Patch only the exact supported package image, retaining its alternatives links
-# and a private original backup. Running firmware is verified by the radio service.
+# and a private original backup. The bridge supervisor verifies running firmware.
 [[ -z "$RADIO_PATCH" ]] || "$RELEASE/.venv/bin/python" "$RELEASE/$RADIO_PATCH" --apply
-systemctl stop cr100-bridge.service cr100-webui.service cr100-radio.service 2>/dev/null || true
-OLD_RELEASE=$(readlink -e /opt/cr100-bridge/current 2>/dev/null || true)   # -e: empty on a first install
-ln -s "$RELEASE" /opt/cr100-bridge/.current-new
-mv -Tf /opt/cr100-bridge/.current-new /opt/cr100-bridge/current
+# Existing configuration, tokens, passwords and pairing state are never overwritten.
+if [[ ! -e /var/lib/cr100-bridge/bridge-config.json ]]; then
+  install -m 600 "$RELEASE/config/bridge-config.example.json" /var/lib/cr100-bridge/bridge-config.json
+fi
+
+# Snapshot the activation files, including the links created by WantedBy=multi-user.target.
+# Keep the saved current link on the same filesystem so rollback is an atomic rename.
+ROOT=/opt/cr100-bridge
+CURRENT=$ROOT/current
+OLD_RELEASE=$(readlink -e "$CURRENT" 2>/dev/null || true)
+[[ ! -e "$CURRENT" || -L "$CURRENT" ]] || die "$CURRENT is not a symlink."
+BACKUP=$(mktemp -d "$ROOT/.activation-XXXXXXXX")
+ROLLBACK=0
+FILES_CHANGED=0
+START_ATTEMPTED=0
+NM_CHANGED=0
+NM_MANAGED=''
+RUNNING=()
+HOST_FILES=(/usr/local/bin/cr100-bridge
+            /etc/NetworkManager/conf.d/99-cr100-bridge.conf
+            /etc/systemd/system/multi-user.target.wants/cr100-{bridge,webui}.service)
+for unit in "$RELEASE"/systemd/*.service; do
+  HOST_FILES+=("/etc/systemd/system/${unit##*/}")
+done
+
+restore_activation() {
+  local failed=0 file unit
+  echo 'Activation failed. Restoring the previous installation.' >&2
+  if ((START_ATTEMPTED)); then
+    systemctl stop cr100-bridge.service cr100-webui.service || failed=1
+  fi
+  if ((FILES_CHANGED)); then
+    if [[ -L "$BACKUP/current" ]]; then
+      mv -Tf "$BACKUP/current" "$CURRENT" || failed=1
+    else
+      rm -f "$CURRENT" || failed=1
+    fi
+    for file in "${HOST_FILES[@]}"; do
+      if [[ -e "$BACKUP$file" || -L "$BACKUP$file" ]]; then
+        cp -aT --remove-destination "$BACKUP$file" "$file" || failed=1
+      else
+        rm -f "$file" || failed=1
+      fi
+    done
+    systemctl daemon-reload || failed=1
+    if systemctl is-active --quiet NetworkManager; then
+      if ((NM_CHANGED)); then nmcli general reload conf || failed=1; fi
+      if [[ -n "$NM_MANAGED" ]]; then nmcli device set wlan0 managed "$NM_MANAGED" || failed=1; fi
+    fi
+  fi
+  # Start independently so a broken radio cannot prevent recovery of the Web UI.
+  for unit in "${RUNNING[@]}"; do
+    systemctl start "$unit" || failed=1
+  done
+  return "$failed"
+}
+
+finish_install() {
+  local status=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  set +e
+  if ((ROLLBACK)) && ! restore_activation; then
+    echo "Rollback incomplete. Saved activation files retained at $BACKUP" >&2
+  else
+    rm -rf "$BACKUP"
+  fi
+  rm -rf "$TEMP"
+  exit "$status"
+}
+trap finish_install EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [[ -L "$CURRENT" ]]; then cp -a "$CURRENT" "$BACKUP/current"; fi
+for file in "${HOST_FILES[@]}"; do
+  [[ ! -d "$file" ]] || die "Unexpected directory at $file"
+  if [[ -e "$file" || -L "$file" ]]; then cp -a --parents "$file" "$BACKUP"; fi
+done
+if systemctl is-active --quiet NetworkManager; then
+  NM_MANAGED=$(LC_ALL=C nmcli -g GENERAL.NM-MANAGED device show wlan0 || true)
+  case "$NM_MANAGED" in yes|no) ;; *) NM_MANAGED='' ;; esac
+fi
+for unit in cr100-radio.service cr100-webui.service cr100-bridge.service; do
+  state=$(systemctl is-active "$unit" || true)
+  case "$state" in
+    active|activating|reloading) RUNNING+=("$unit") ;;
+    inactive|failed|unknown) ;;
+    *) die "Cannot safely upgrade while $unit state is '$state'." ;;
+  esac
+done
+ln -s "$RELEASE" "$BACKUP/new"
+ROLLBACK=1
+if ((${#RUNNING[@]})); then systemctl stop "${RUNNING[@]}"; fi
+FILES_CHANGED=1
+mv -Tf "$BACKUP/new" "$CURRENT"
+install -m 755 "$RELEASE/scripts/cr100-bridge" /usr/local/bin/cr100-bridge
+install -m 644 "$RELEASE"/systemd/*.service /etc/systemd/system/
+# Keep NetworkManager off the radio and Sonos interfaces.
+# Reload only its configuration, and only when the drop-in changes: a full `nmcli general reload`
+# also rewrites /etc/resolv.conf from NetworkManager's own DNS list, which wipes a resolver it
+# doesn't own (Tailscale, dhcpcd) and leaves the Pi unable to resolve names until that owner
+# rewrites the file.
+NM_CONF_DIR=/etc/NetworkManager/conf.d
+NM_CONF="$NM_CONF_DIR/99-cr100-bridge.conf"
+NM_WANT='[device-cr100-bridge]
+match-device=interface-name:wlan0;interface-name:mon0;interface-name:sonos0
+managed=0'
+install -d -m 755 "$NM_CONF_DIR"
+NM_CHANGED=0
+if [[ ! -f "$NM_CONF" || "$(cat "$NM_CONF")" != "$NM_WANT" ]]; then
+  NM_CHANGED=1
+  rm -f "$NM_CONF"
+  printf '%s\n' "$NM_WANT" > "$NM_CONF"
+fi
+if systemctl is-active --quiet NetworkManager; then
+  if ((NM_CHANGED)); then nmcli general reload conf; fi
+  nmcli device set wlan0 managed no
+fi
+# End NetworkManager setup.
+systemctl daemon-reload
+systemctl enable cr100-webui.service cr100-bridge.service
+if [[ -n "$OLD_RELEASE" ]]; then
+  printf 'Previous application release retained at %s\n' "$OLD_RELEASE"
+fi
+if ((START)); then
+  START_ATTEMPTED=1
+  systemctl restart cr100-webui.service
+  # Readiness is an HTTP check, not just systemd's process-start result.
+  python3 - <<'PY'
+import time, urllib.request
+for attempt in range(50):
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:8080/api/session', timeout=1) as response:
+            if response.status == 200: break
+    except OSError: time.sleep(0.2)
+else: raise SystemExit('Web UI did not start. Run: sudo journalctl -u cr100-webui.service -n 50')
+PY
+  # The restarting supervisor prepares and verifies the radio on every attempt.
+  systemctl start cr100-bridge.service
+fi
+ROLLBACK=0
 # Retain recent releases and both live/rollback targets; ignore unrelated paths.
 python3 - "$RELEASE" "$OLD_RELEASE" <<'PY'
 from pathlib import Path
@@ -170,57 +309,6 @@ protected.update(path.resolve() for path in candidates[:2])
 for path in candidates:
     if path.resolve() not in protected: shutil.rmtree(path)
 PY
-install -m 755 "$RELEASE/scripts/cr100-bridge" /usr/local/bin/cr100-bridge
-chmod 755 "$RELEASE/scripts/install-airplay2.sh"
-if ((AIRPLAY)); then
-  "$RELEASE/scripts/install-airplay2.sh"
-fi
-install -m 644 "$RELEASE"/systemd/*.service /etc/systemd/system/
-# Keep NetworkManager off the radio and Sonos interfaces.
-# Reload only its configuration, and only when the drop-in changes: a full `nmcli general reload`
-# also rewrites /etc/resolv.conf from NetworkManager's own DNS list, which wipes a resolver it
-# doesn't own (Tailscale, dhcpcd) and leaves the Pi unable to resolve names until that owner
-# rewrites the file.
-NM_CONF_DIR=/etc/NetworkManager/conf.d
-NM_CONF="$NM_CONF_DIR/99-cr100-bridge.conf"
-NM_WANT='[device-cr100-bridge]
-match-device=interface-name:wlan0;interface-name:mon0;interface-name:sonos0
-managed=0'
-install -d -m 755 "$NM_CONF_DIR"
-NM_CHANGED=0
-if [[ ! -f "$NM_CONF" || "$(cat "$NM_CONF")" != "$NM_WANT" ]]; then
-  printf '%s\n' "$NM_WANT" > "$NM_CONF"
-  NM_CHANGED=1
-fi
-if systemctl is-active --quiet NetworkManager; then
-  if ((NM_CHANGED)); then nmcli general reload conf; fi
-  nmcli device set wlan0 managed no
-fi
-# End NetworkManager setup.
-systemctl daemon-reload
-systemctl enable cr100-webui.service cr100-bridge.service
-if [[ -n "$OLD_RELEASE" ]]; then
-  printf 'Previous application release retained at %s\n' "$OLD_RELEASE"
-fi
-if ((START)); then
-  systemctl restart cr100-webui.service
-  # Readiness is an HTTP check, not just systemd's process-start result.
-  python3 - <<'PY'
-import time, urllib.request
-for attempt in range(50):
-    try:
-        with urllib.request.urlopen('http://127.0.0.1:8080/api/session', timeout=1) as response:
-            if response.status == 200: break
-    except OSError: time.sleep(0.2)
-else: raise SystemExit('Web UI did not start. Run: sudo journalctl -u cr100-webui.service -n 50')
-PY
-  if systemctl start cr100-radio.service; then
-    systemctl start cr100-bridge.service
-  else
-    echo 'Web UI is ready. Radio setup needs attention; a reboot may be required for the new driver/firmware.'
-    echo 'After reboot, services start automatically. Diagnose with: sudo cr100-bridge logs'
-  fi
-fi
 ip -o -4 addr show scope global | awk '$2 != "wlan0" && $2 != "mon0" && $2 != "sonos0" {split($4,a,"/"); print "Web UI: http://" a[1] ":8080"}'
 echo 'Set your web password, choose the speaker source, select speakers, then pair from Controllers.'
 echo 'CLI pairing: sudo cr100-bridge pair'

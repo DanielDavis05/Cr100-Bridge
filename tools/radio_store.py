@@ -226,6 +226,7 @@ class RadioStore:
                 candidate['radio_favorites_update_id'] += 1
             if location:
                 candidate['radio_location_update_id'] += 1
+            candidate = self._validated(candidate)
             self._persist(candidate)
             self._state = candidate
             notification = dict(event=event, revision=candidate['revision'],
@@ -446,8 +447,6 @@ class RadioStore:
             else:
                 for key in ('settings', 'favorites', 'custom_stations', 'history', 'searches', 'bookmarks'):
                     state[key] = validated[key]
-            # Cross-reference validation also applies to merged imports.
-            self._validated(state)
             state['radio_directory_update_id'] += 1
             return state
         self._change(change, 'radio-imported', favorites=True, location=True)

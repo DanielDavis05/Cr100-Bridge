@@ -27,7 +27,7 @@ import pytest
 
 from tests.e2e.harness import cr100_emu, netlab, zp80_emu
 from tests.e2e.harness.bridge_proc import BridgeStack
-from tests.e2e.harness.mock_externals import FakeRadioAndAudioServer
+from tests.e2e.harness.mock_externals import FakeRadioAndAudioServer, make_test_mp3
 from tests.e2e.harness.soap_client import GenaCollector, SoapFault, soap_call, ssdp_msearch
 
 import radio_store
@@ -56,6 +56,8 @@ def zp80_cr100_triangle(tmp_path_factory):
 
     with netlab.IsolatedNetworkLab(work_dir=work / 'netlab') as net:
         with FakeRadioAndAudioServer(bind_ip=net.lan_ip) as audio_srv:
+            # Give S1 enough audio to fill its radio buffer before the test stops it.
+            audio_srv.mp3_bytes = make_test_mp3(30)
             with zp80_emu.ZP80Emulator(profile='s1-latest', tap=net.lan_tap, expected_ip=net.zp80_ip) as zp80:
                 net.write_cr100_lease('02:00:00:09:01:00', '192.168.69.50')
                 radio_file = work / 'radio.json'
@@ -229,21 +231,73 @@ def test_emulator_bridge_audio_stream_playback_on_real_zp80(zp80_cr100_triangle)
     assert exc_info.value.code == '501'
 
     # 2. Registered Native Radio custom station resolves through Bridge and streams live MP3 to real ZP80!
-    before_hits = audio_srv.stream_hits.get('/stream/live.mp3', 0)
     radio_uri = f'x-sonosapi-stream:{custom_id}?sid=254&flags=32'
-    soap_call(vp_url, 'AVTransport', 'SetAVTransportURI', {
-        'InstanceID': 0,
-        'CurrentURI': radio_uri,
-        'CurrentURIMetaData': '',
-    })
-    soap_call(vp_url, 'AVTransport', 'Play', {'InstanceID': 0, 'Speed': '1'})
+    def start_stream():
+        before_hits = audio_srv.stream_hits.get('/stream/live.mp3', 0)
+        soap_call(vp_url, 'AVTransport', 'SetAVTransportURI', {
+            'InstanceID': 0,
+            'CurrentURI': radio_uri,
+            'CurrentURIMetaData': '',
+        })
+        soap_call(vp_url, 'AVTransport', 'Play', {'InstanceID': 0, 'Speed': '1'})
+        deadline = time.monotonic() + 15
+        while audio_srv.stream_hits.get('/stream/live.mp3', 0) <= before_hits:
+            assert time.monotonic() < deadline, 'ZP80 did not fetch the audio stream'
+            time.sleep(0.1)
 
-    deadline = time.monotonic() + 15.0
-    while time.monotonic() < deadline and audio_srv.stream_hits.get('/stream/live.mp3', 0) <= before_hits:
-        time.sleep(0.3)
-    assert audio_srv.stream_hits.get('/stream/live.mp3', 0) > before_hits, 'Real ZP80 did not fetch HTTP audio stream from LAN server'
-
+    # An HTTP request starts before decoding. Observe the physical transport
+    # independently of the bridge's optimistic radio overlay.
+    zp_url = zp80_cr100_triangle['zp80'].base_url
+    def transport():
+        return soap_call(zp_url, 'AVTransport', 'GetTransportInfo', {'InstanceID': 0})['CurrentTransportState']
+    start_stream()
+    deadline = time.monotonic() + 15
+    while transport() != 'PLAYING':
+        assert time.monotonic() < deadline, 'ZP80 fetched the stream but did not start playback'
+        time.sleep(0.25)
     soap_call(vp_url, 'AVTransport', 'Stop', {'InstanceID': 0})
+    assert transport() == 'STOPPED'
+
+    # A short clip ends while the S1 radio buffer is filling. An immediate
+    # Stop can take longer than the SOAP timeout even when it succeeds.
+    original = audio_srv.mp3_bytes
+    try:
+        audio_srv.mp3_bytes = make_test_mp3(2.5)
+        start_stream()
+        soap_call(vp_url, 'AVTransport', 'Stop', {'InstanceID': 0})
+        assert transport() == 'STOPPED'
+    finally:
+        audio_srv.mp3_bytes = original
+
+
+@pytest.mark.emulator
+def test_forwarded_queue_replacement_keeps_only_the_new_track(zp80_cr100_triangle):
+    """Check range indexing and queue revisions against Sonos firmware."""
+    import sonos_backend
+    import sonos_upnp
+    from provider_playback import QueueItem
+    from sonos_smapi import NativeSmapiPlan
+
+    zp80 = zp80_cr100_triangle['zp80']
+    server = zp80_cr100_triangle['audio_srv']
+    backend = sonos_backend.SonosBackend([zp80.base_url], log=lambda _: None)
+    backend.start()
+    try:
+        assert backend.ready.wait(12)
+        room = backend.room(zp80.udn)
+        room.clear_queue()
+        old = server.base_url + '/stream/live.mp3'
+        new = server.base_url + '/stream/episode.mp3'
+        room.add_to_queue(old, '')
+        room.add_to_queue(old, '')
+        room.play_native_smapi(NativeSmapiPlan((QueueItem(new, ''),), False, 'Test'))
+        result = sonos_upnp.soap(zp80.base_url, 'ContentDirectory', 'Browse', [
+            ('ObjectID', 'Q:0'), ('BrowseFlag', 'BrowseDirectChildren'), ('Filter', '*'),
+            ('StartingIndex', 0), ('RequestedCount', 10), ('SortCriteria', '')])
+        assert [item['res'] for item in sonos_upnp.parse_didl(result['Result'])] == [new]
+        room.stop()
+    finally:
+        backend.close()
 
 
 @pytest.mark.emulator

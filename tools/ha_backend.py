@@ -12,7 +12,7 @@ rooms {"entity": "media_player.kitchen"} (or {"backend": "ha", "id": ...}).
 from __future__ import annotations
 
 import datetime
-from backends import ArtStore, Backend, BackendError, NativeSettingsRoom, UnsupportedOperation, track_revision
+from backends import PLAY_MODES, ArtStore, Backend, BackendError, NativeSettingsRoom, UnsupportedOperation, track_revision
 from ha_content import Content
 from ha_linein import SonosLineIn, source_uuid
 from room_capabilities import RoomBinding
@@ -212,7 +212,7 @@ class HARoom(NativeSettingsRoom):
         return bridge if bridge is not None and bridge.active else None
 
     def spotify_autoplay_status(self):
-        """The bridge-owned queue's Autoplay state; Autoplay is only on its Connect route."""
+        """The bridge-owned queue's Autoplay state."""
         bridge = self.playing_bridge()
         return bridge.autoplay_status() if bridge is not None else None
 
@@ -280,6 +280,16 @@ class HARoom(NativeSettingsRoom):
         members = self.attributes.get('group_members')
         return list(members) if isinstance(members, list) and all(isinstance(x, str) for x in members) else [self.entity_id]
 
+    def read_group_members(self):
+        # A missing or malformed list on a grouping-capable renderer cannot
+        # confirm an unjoin. Ordinary ungroupable HA players omit it entirely.
+        members = self.attributes.get('group_members')
+        if members is None and not self.features() & GROUPING: return [self.entity_id]
+        if not isinstance(members, list) or self.entity_id not in members or not all(
+                isinstance(member, str) for member in members):
+            raise BackendError('Could not verify Home Assistant group')
+        return list(members)
+
     def line_in_source(self):
         if not self.available or not self.backend.binding(self.entity_id).is_sonos: return None
         attributes = self.attributes
@@ -332,7 +342,7 @@ class HARoom(NativeSettingsRoom):
     def track_reference(self):
         bridge = self.playing_bridge()
         if bridge is not None:
-            entry = bridge.queue.current
+            entry = getattr(bridge.route, "recommendation", None) or bridge.queue.current
             return 'bridge:%s:%s:%s' % (self.entity_id, bridge.queue.numbers()[0], entry.ref if entry else '')
         return '%s:%s' % (self.entity_id, self.attributes.get('media_content_id') or '')
 
@@ -350,12 +360,13 @@ class HARoom(NativeSettingsRoom):
         return 1, 1
 
     def queue_token(self):
+        coordinator = (self.group_members() or [self.entity_id])[0]
         up_next = self.backend.spotify_up_next
         if up_next and up_next.applies(self):
-            return ('spotify', up_next.token(self))
+            return coordinator, 'spotify', up_next.token(self)
         bridge = self.bridge
-        if bridge is not None: return 'bridge', bridge.queue.version, bridge.queue.numbers()
-        return self.attributes.get('queue_size')
+        if bridge is not None: return coordinator, 'bridge', bridge.queue.version, bridge.queue.numbers()
+        return coordinator, self.attributes.get('queue_size')
 
     def capabilities(self):
         return self.operation_capabilities() & {'seek', 'next', 'previous'}
@@ -533,8 +544,20 @@ class HARoom(NativeSettingsRoom):
             raise BackendError('Shuffle is not supported by this Home Assistant player')
         if repeat != current_repeat and not self.features() & REPEAT_SET:
             raise BackendError('Repeat is not supported by this Home Assistant player')
-        if self.features() & SHUFFLE_SET: self.ha_call('shuffle_set', {'shuffle': shuffle})
-        if self.features() & REPEAT_SET: self.ha_call('repeat_set', {'repeat': repeat})
+        # HA derives each write from its last cached *other* flag. When both
+        # change, one atomic write on a verified coordinator avoids a lost update.
+        if shuffle != current_shuffle and repeat != current_repeat and self.binding.native_sonos:
+            coordinator = self.backend.settings_coordinator(self.entity_id)
+            if not coordinator:
+                raise BackendError('Cannot verify the Sonos group coordinator')
+            base = self.backend.binding(coordinator).native_url
+            desired = PLAY_MODES[(shuffle, repeat)]
+            self._sonos_upnp_avt(base, 'SetPlayMode', [('NewPlayMode', desired)])
+            if self._sonos_upnp_avt(base, 'GetTransportSettings').get('PlayMode') != desired:
+                raise BackendError('Sonos did not confirm the requested play mode')
+            return
+        if shuffle != current_shuffle: self.ha_call('shuffle_set', {'shuffle': shuffle})
+        if repeat != current_repeat: self.ha_call('repeat_set', {'repeat': repeat})
 
     def play_item(self, node):
         self.require('play_item')
@@ -618,48 +641,14 @@ class HARoom(NativeSettingsRoom):
         except OSError as error:
             raise BackendError('Could not reach Sonos speaker: %s' % error) from error
 
-    def _ha_enqueue_native_plan(self, base, plan, as_next=False):
-        current = int(self.attributes.get('queue_position') or 0)
-        desired = current + 1 if as_next and current else 0
-
-        def try_candidates():
-            error = None
-            for item in plan.candidates:
-                try:
-                    res = self._sonos_upnp_avt(base, 'AddURIToQueue', [
-                        ('EnqueuedURI', item.uri), ('EnqueuedURIMetaData', item.metadata),
-                        ('DesiredFirstTrackNumberEnqueued', desired),
-                        ('EnqueueAsNext', int(bool(as_next)))])
-                    return {k: res[k] for k in ('FirstTrackNumberEnqueued', 'NumTracksAdded', 'NewQueueLength')
-                            if k in res}
-                except BackendError as failure:
-                    error = failure
-            raise error or BackendError('Unable to enqueue %s item' % plan.service_name)
-
+    def _ha_enqueue_native_plan(self, base, plan, as_next=False, *, replace=False):
+        from sonos_smapi import enqueue_native_plan
+        current = int(self.attributes.get('queue_position') or 0) if as_next else 0
         try:
-            return try_candidates()
-        except BackendError as error:
-            # A timeout may mean the speaker already committed the entire album.
-            if not sonos_upnp.container_rejected(error) or not callable(plan.expand_tracks):
-                raise
-            expanded = plan.expand_tracks()
-            if not expanded:
-                raise
-            first_result = None
-            added = 0
-            last_length = '0'
-            for offset, item in enumerate(expanded):
-                pos = (desired + offset) if (as_next and desired) else 0
-                res = self._sonos_upnp_avt(base, 'AddURIToQueue', [
-                    ('EnqueuedURI', item.uri), ('EnqueuedURIMetaData', item.metadata),
-                    ('DesiredFirstTrackNumberEnqueued', pos),
-                    ('EnqueueAsNext', 1 if (as_next and offset == 0) else 0)])
-                if first_result is None:
-                    first_result = res.get('FirstTrackNumberEnqueued', '1')
-                added += int(res.get('NumTracksAdded') or 1)
-                last_length = res.get('NewQueueLength', last_length)
-            return {'FirstTrackNumberEnqueued': str(first_result or '1'),
-                    'NumTracksAdded': str(added), 'NewQueueLength': str(last_length)}
+            return enqueue_native_plan(plan, base, lambda action, args: self._sonos_upnp_avt(base, action, args),
+                                       as_next=as_next, desired=current + 1 if current else 0, replace=replace)
+        finally:
+            self.queue_edited()
 
     def play_native_smapi(self, plan):
         binding = self.backend.binding(self.entity_id)
@@ -681,19 +670,20 @@ class HARoom(NativeSettingsRoom):
                 try:
                     self._sonos_upnp_avt(base, 'SetAVTransportURI', [
                         ('CurrentURI', item.uri), ('CurrentURIMetaData', item.metadata)])
-                    self._sonos_upnp_avt(base, 'Play', [('Speed', 1)])
-                    self.queue_edited()
-                    return
                 except BackendError as failure:
+                    if not sonos_upnp.container_rejected(failure):
+                        raise
                     error = failure
+                    continue
+                self._sonos_upnp_avt(base, 'Play', [('Speed', 1)])
+                self.queue_edited()
+                return
             raise error or BackendError('Unable to play %s stream' % plan.service_name)
-        self._sonos_upnp_avt(base, 'RemoveAllTracksFromQueue', ignore=(804,))
-        self._ha_enqueue_native_plan(base, plan, as_next=False)
+        self._ha_enqueue_native_plan(base, plan, replace=True)
         self._sonos_upnp_avt(base, 'SetAVTransportURI', [
             ('CurrentURI', 'x-rincon-queue:%s#0' % coord_uuid), ('CurrentURIMetaData', '')])
         self._sonos_upnp_avt(base, 'Seek', [('Unit', 'TRACK_NR'), ('Target', 1)])
         self._sonos_upnp_avt(base, 'Play', [('Speed', 1)])
-        self.queue_edited()
 
     def enqueue_native_smapi(self, plan, as_next=False):
         binding = self.backend.binding(self.entity_id)
@@ -710,9 +700,7 @@ class HARoom(NativeSettingsRoom):
             self.play_native_smapi(plan)
             return {'FirstTrackNumberEnqueued': '1', 'NumTracksAdded': '1',
                     'NewQueueLength': str(self.queue_length() or 1)}
-        result = self._ha_enqueue_native_plan(base, plan, as_next=as_next)
-        self.queue_edited()
-        return result
+        return self._ha_enqueue_native_plan(base, plan, as_next=as_next)
 
     def send_volume(self, value):
         self.require('volume')

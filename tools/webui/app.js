@@ -407,15 +407,24 @@ views.speakers = {
     const rows = data.speakers.map((s) => ({ ...s, airplay: Boolean(s.airplay) }));
     let library = data.library || '';
     const airplayDefaults = (info) => ({
+      enabled: !info || !info.settings || info.settings.enabled !== false,
       format: (info && info.settings && info.settings.format) || 'wav',
       volume_sync: !info || !info.settings || info.settings.volume_sync !== false,
       max_volume: (info && info.settings && info.settings.max_volume) || 100,
     });
     let airplaySettings = airplayDefaults(data.airplay);
+    let maxVolumeRaw = String(airplaySettings.max_volume);
+    const parseMaxVolume = (raw) => {
+      const trimmed = String(raw ?? '').trim();
+      if (!/^\d+$/.test(trimmed)) return null;
+      const val = parseInt(trimmed, 10);
+      return val >= 1 && val <= 100 ? val : null;
+    };
     const saved = () => JSON.stringify({
       rows: rows.filter((r) => r.shown).map((r) => [r.key, r.custom_name, r.custom_icon, Boolean(r.airplay)]).sort(),
       library,
       airplaySettings,
+      maxVolumeRaw: String(maxVolumeRaw).trim(),
     });
     // Rooms without a chosen icon follow their name, as the bridge does (room_icons.guess).
     const guesses = data.icon_guesses.map(([pattern, icon]) => [new RegExp(pattern), icon]);
@@ -439,7 +448,10 @@ views.speakers = {
       }
       const anyAirplay = shown.some((r) => r.airplay);
       const airplayProbe = data.airplay && data.airplay.probe;
-      if (anyAirplay && airplayProbe && !airplayProbe.available) {
+      if (!airplaySettings.enabled) {
+        main.append(el(`<div class="popup notice" role="status"><h3>AirPlay 2 is disabled</h3>
+          <p>Global AirPlay 2 casting is currently disabled in bridge configuration. Enable it in the AirPlay 2 section below and save to advertise checked speakers.</p></div>`));
+      } else if (anyAirplay && airplayProbe && !airplayProbe.available) {
         main.append(el(`<div class="popup notice" role="status"><h3>AirPlay 2 needs setup on the bridge</h3>
           <p>${escapeHtml(airplayProbe.reason || 'AirPlay 2 binaries are not installed yet.')}</p>
           <p>Run <code>sudo /opt/cr100-bridge/current/scripts/install-airplay2.sh</code> on the Raspberry Pi, then restart the bridge.</p></div>`));
@@ -463,24 +475,36 @@ views.speakers = {
       select.addEventListener('change', () => { library = select.value; changed(); });
       main.append(el('<h2 class="group-title">Music menu</h2>'), panel);
 
+      const maxVolValid = parseMaxVolume(maxVolumeRaw) !== null;
       const apPanel = el(`<div class="popup">
+        <label class="check"><input type="checkbox" id="airplay-enabled" ${airplaySettings.enabled ? 'checked' : ''}><span class="box"></span><span>Enable AirPlay 2 receivers</span></label>
         <label class="field"><span>Stream format</span><select id="airplay-format">
           <option value="wav">Lossless WAV (lowest latency, recommended for Sonos S1)</option>
           <option value="mp3">MP3 320 kbps (fallback for speakers that reject live WAV)</option>
         </select><span class="hint">Creates an AirPlay 2 receiver for each speaker with AirPlay 2 checked above. Grouped Sonos rooms play in sync through their coordinator.</span></label>
         <label class="check"><input type="checkbox" id="airplay-volume-sync" ${airplaySettings.volume_sync ? 'checked' : ''}><span class="box"></span><span>Sync AirPlay volume with the speaker</span></label>
-        <label class="field flush"><span>Maximum AirPlay volume (%)</span><input type="number" id="airplay-max-volume" required min="1" max="100" value="${escapeHtml(String(airplaySettings.max_volume))}">
-          <span class="hint">Limits how loud an iPhone or Mac volume slider can set the speaker (1–100).</span></label>
+        <label class="field flush"><span>Maximum AirPlay volume (%)</span><input type="number" id="airplay-max-volume" required min="1" max="100" value="${escapeHtml(maxVolumeRaw)}">
+          <span class="hint" id="airplay-max-volume-hint">${maxVolValid ? 'Limits how loud an iPhone or Mac volume slider can set the speaker (1–100).' : 'Enter a whole number between 1 and 100.'}</span></label>
       </div>`);
+      const apEnabled = $('#airplay-enabled', apPanel);
+      apEnabled.addEventListener('change', () => { airplaySettings.enabled = apEnabled.checked; render(); });
       const apFmt = $('#airplay-format', apPanel);
       apFmt.value = airplaySettings.format;
       apFmt.addEventListener('change', () => { airplaySettings.format = apFmt.value; changed(); });
       const apVol = $('#airplay-volume-sync', apPanel);
       apVol.addEventListener('change', () => { airplaySettings.volume_sync = apVol.checked; changed(); });
       const apMax = $('#airplay-max-volume', apPanel);
+      const apMaxHint = $('#airplay-max-volume-hint', apPanel);
       apMax.addEventListener('input', () => {
-        const val = parseInt(apMax.value, 10);
-        if (val >= 1 && val <= 100) { airplaySettings.max_volume = val; changed(); }
+        maxVolumeRaw = apMax.value;
+        const val = parseMaxVolume(maxVolumeRaw);
+        if (val !== null) {
+          airplaySettings.max_volume = val;
+          apMaxHint.textContent = 'Limits how loud an iPhone or Mac volume slider can set the speaker (1–100).';
+        } else {
+          apMaxHint.textContent = 'Enter a whole number between 1 and 100.';
+        }
+        changed();
       });
       main.append(el('<h2 class="group-title">AirPlay 2</h2>'), apPanel);
       changed();
@@ -499,7 +523,9 @@ views.speakers = {
       const source = data.source === 'ha' && row.platform && !row.sonos ? '<span class="chip">Home Assistant</span>' : '';
       const apChip = row.airplay_session
         ? `<span class="chip">AirPlay · ${escapeHtml(row.airplay_session.client_name || 'Active')}</span>`
-        : (row.shown && row.airplay_running ? '<span class="chip">AirPlay 2</span>' : '');
+        : (row.shown && row.airplay && !row.airplay_running && row.airplay_error
+          ? `<span class="chip">AirPlay error: ${escapeHtml(row.airplay_error)}</span>`
+          : (row.shown && row.airplay_running ? '<span class="chip">AirPlay 2</span>' : ''));
       const apToggle = row.shown
         ? `<label class="check"><input type="checkbox" class="airplay-toggle" aria-label="AirPlay 2 for ${escapeHtml(row.name)}" ${row.airplay ? 'checked' : ''}><span class="box"></span><span>AirPlay 2</span></label>`
         : '';
@@ -529,6 +555,7 @@ views.speakers = {
       });
       $('.avail-toggle', node).addEventListener('change', (event) => {
         row.shown = event.target.checked;
+        if (!row.shown && row.key === library) library = '';
         render();
         focusRow(row, '.avail-toggle');
       });
@@ -590,10 +617,18 @@ views.speakers = {
     };
 
     const save = async () => {
-      if (!$('#airplay-max-volume', main).reportValidity()) return;
+      const parsedMax = parseMaxVolume(maxVolumeRaw);
+      if (parsedMax === null) {
+        toast('Check AirPlay settings', 'Maximum AirPlay volume must be a whole number between 1 and 100.');
+        $('#airplay-max-volume', main)?.focus();
+        return;
+      }
+      airplaySettings.max_volume = parsedMax;
+      maxVolumeRaw = String(parsedMax);
       const submitted = saved();
       const shown = rows.filter((r) => r.shown).sort(byName);
       const result = await api('PUT', '/api/speakers', {
+        source: data.source,
         rooms: shown.map((r) => ({ key: r.key, name: r.custom_name, icon: r.custom_icon, airplay: Boolean(r.airplay) })),
         library: library || null,
         airplay_settings: airplaySettings,
@@ -617,6 +652,7 @@ views.speakers = {
         rows.splice(0, rows.length, ...data.speakers.map((speaker) => ({ ...speaker, airplay: Boolean(speaker.airplay) })));
         library = data.library || '';
         airplaySettings = airplayDefaults(data.airplay);
+        maxVolumeRaw = String(airplaySettings.max_volume);
         baseline = saved();
         render();
       } catch { /* retain the current list while the bridge changes networks */ }

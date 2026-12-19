@@ -65,6 +65,152 @@ class PlaybackReview(unittest.TestCase):
         profile = patch.object(self.playback,'refresh_profile');profile.start();self.addCleanup(profile.stop)
         self.addCleanup(self.playback.close)
 
+    def monitor_tick(self, seconds=0):
+        self.now += seconds
+        with patch.object(self.playback.stop_event, 'wait', side_effect=[False, True]):
+            self.playback.run()
+
+    def failing_station(self):
+        self.playback.play('room', 'station:s1')
+        session = self.playback.session('room')
+        session.profile_at = self.now
+        self.room.avt['TransportStatus'] = 'ERROR_OCCURRED'
+        self.catalog.api_error = RadioTimeError('Temporary outage', 'http', 503)
+        self.monitor_tick()
+        return session
+
+    def test_reconnect_failed_resolution_then_recovery(self):
+        old = self.failing_station()
+        self.monitor_tick(1)
+        self.assertEqual(old.retries, 1)
+        self.assertIs(self.playback.session('room'), old)
+        self.catalog.api_error = None
+        self.monitor_tick(1)
+        self.assertIs(self.playback.session('room'), old)
+        self.monitor_tick(1)
+        new = self.playback.session('room')
+        self.assertIsNot(old, new)
+        self.assertEqual((new.retries, new.state), (2, 'PLAYING'))
+        self.assertEqual(self.playback.play_requests['room'], new.generation)
+        self.assertEqual(len(self.room.calls), 2)
+
+    def test_reconnect_failed_resolution_exhausts_three_attempts(self):
+        session = self.failing_station()
+        with patch.object(self.catalog, 'resolve', wraps=self.catalog.resolve) as resolve:
+            for elapsed, attempts in [(1, 1), (1, 1), (1, 2), (3, 2), (1, 3), (30, 3)]:
+                self.monitor_tick(elapsed)
+                self.assertEqual(resolve.call_count, attempts)
+        self.assertEqual((session.retries, session.state), (3, 'STOPPED'))
+        self.assertEqual(len(self.room.calls), 1)
+
+    def test_reconnect_does_not_reclaim_room_after_manual_selection(self):
+        old = self.failing_station()
+        original = self.catalog.resolve
+        def resolve(identity, formats):
+            if identity == old.item_id:
+                self.catalog.api_error = None
+                self.playback.play('room', 'station:s2')
+                raise RadioTimeError('Late failure', 'http', 503)
+            return original(identity, formats)
+        self.catalog.resolve = resolve
+        self.monitor_tick(1)
+        new = self.playback.session('room')
+        self.assertEqual(new.item_id, 'station:s2')
+        self.assertEqual(self.playback.play_requests['room'], new.generation)
+        self.assertEqual(len(self.room.calls), 2)
+
+    def test_stop_during_reconnect_lookup_blocks_late_success(self):
+        session = self.failing_station()
+        def resolve(identity, formats):
+            self.playback.transport_action(self.player.state, 'AVTransport', 'Stop', {})
+            return [RadioStream('https://example.org/late.mp3', 'mp3')]
+        self.catalog.resolve = resolve
+        self.monitor_tick(1)
+        self.monitor_tick(10)
+        self.assertEqual(session.state, 'STOPPED')
+        self.assertEqual([call[0] for call in self.room.calls], ['radio', 'stop'])
+
+    def test_stop_during_reconnect_preparation_revokes_candidate(self):
+        session = self.failing_station()
+        self.catalog.api_error = None
+        self.catalog.wma = True
+        self.room.radio_formats = lambda: ('mp3',)
+        self.playback.transcoder = proxy = Transcoder()
+        prepare = proxy.prepare
+        def prepare_then_stop(url, identity):
+            result = prepare(url, identity)
+            self.playback.transport_action(self.player.state, 'AVTransport', 'Stop', {})
+            return result
+        proxy.prepare = prepare_then_stop
+        self.monitor_tick(1)
+        self.assertEqual(session.state, 'STOPPED')
+        self.assertEqual(proxy.sources, {})
+        self.assertEqual([call[0] for call in self.room.calls], ['radio', 'stop'])
+
+    def test_media_error_with_stopped_backend_retries_resolution(self):
+        session = self.failing_station()
+        self.room.avt.clear()
+        self.room.transport = 'STOPPED'
+        self.room.attributes = {'media_error': True}
+        self.monitor_tick(3)
+        self.assertEqual(session.retries, 1)
+        self.catalog.api_error = None
+        self.monitor_tick(2)
+        self.assertIsNot(self.playback.session('room'), session)
+
+    def test_stopped_converted_episode_replaces_token_and_seeks_to_bookmark(self):
+        self.catalog.wma = self.catalog.episode = True
+        self.room.radio_formats = lambda: ('mp3',)
+        self.playback.transcoder = proxy = Transcoder()
+        self.playback.play('room', 'episode:t1')
+        old = self.playback.session('room')
+        self.playback.transport_action(self.player.state, 'AVTransport', 'Stop', {})
+        self.assertEqual(proxy.sources, {})
+        self.room.transport = 'PLAYING'
+        self.room.elapsed = 12  # A stale backend update must not overwrite the saved position.
+        self.now += 3
+        self.playback.refresh(old)
+        self.assertEqual(old.state, 'STOPPED')
+        seeks = []
+        sought = threading.Event()
+        self.room.supports = lambda operation: operation == 'seek'
+        self.room.seek = lambda position: (seeks.append(position), sought.set())
+        self.playback.transport_action(self.player.state, 'AVTransport', 'Play', {})
+        new = self.playback.session('room')
+        self.assertNotEqual(old.stream, new.stream)
+        self.assertEqual(proxy.sources, {new.stream: new.generation})
+        self.assertEqual(self.room.calls[-1], ('episode', new.stream))
+        self.assertTrue(sought.wait(2))
+        self.assertEqual(seeks, [60])
+
+    def test_paused_converted_episode_resumes_same_token(self):
+        self.catalog.wma = self.catalog.episode = True
+        self.room.radio_formats = lambda: ('mp3',)
+        self.playback.transcoder = proxy = Transcoder()
+        self.playback.play('room', 'episode:t1')
+        old = self.playback.session('room')
+        for action in ('Pause', 'Play'):
+            self.playback.transport_action(self.player.state, 'AVTransport', action, {})
+        self.assertIs(self.playback.session('room'), old)
+        self.assertEqual(proxy.sources, {old.stream: old.generation})
+        self.assertEqual(self.room.calls[-2:], [('pause',), ('play',)])
+
+    def test_nested_custom_playlist_converts_only_without_native_alternative(self):
+        playlists = {'list.pls': b'[playlist]\nFile1=other.m3u\n',
+                     'other.m3u': b'#EXTM3U\nlive.m3u8\nbackup.wma\n'}
+        def transport(url, **kwargs):
+            return 200, {}, playlists[url.rsplit('/', 1)[1]]
+        self.playback.catalog = RadioCatalog(RadioTimeClient(transport, min_request_interval=0), self.store)
+        station = self.store.add_custom('Nested', 'https://example.org/list.pls')
+        self.room.radio_formats = lambda: ('mp3',)
+        self.playback.transcoder = proxy = Transcoder()
+        self.playback.play('room', station['id'])
+        self.assertEqual(proxy.prepared[0][0], 'https://example.org/live.m3u8')
+        playlists['other.m3u'] += b'native.mp3\n'
+        self.playback.play('room', station['id'])
+        self.assertEqual(self.room.calls[-1][1], 'https://example.org/native.mp3')
+        self.assertEqual(len(proxy.prepared), 1)
+
     def slow_play(self):
         errors = []
         def play():

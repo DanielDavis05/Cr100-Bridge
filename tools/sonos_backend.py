@@ -71,7 +71,8 @@ class Speaker:
         self.uuid, self.base, self.name = uuid, base, name
         self.avt, self.volume, self.mute = {}, None, False
         self.queue_update = 0
-        self.position, self.position_at = 0.0, 0.0     # seconds, monotonic time read
+        self.position, self.position_at = 0.0, None   # seconds, monotonic time of valid sample
+        self.position_stale, self.position_retry_at = False, 0.0
         self.read_at, self.refresh_at = 0.0, []         # last full read; requested re-reads
         self.available = None                       # cached reachability; About metadata is independent
         self.failures, self.failed_since = 0, None
@@ -315,6 +316,7 @@ class SonosBackend(Backend):
             changed = any(speaker.avt.get(k) != v for k, v in avt.items())
             speaker.avt.update(avt)
             speaker.position, speaker.position_at = seconds(position.get('RelTime')), time.monotonic()
+            speaker.position_stale, speaker.position_retry_at = False, 0.0
             level, muted = number(volume.get('CurrentVolume'), None), mute.get('CurrentMute') == '1'
             changed_rendering = (level, muted) != (speaker.volume, speaker.mute)
             speaker.volume, speaker.mute = level, muted
@@ -377,6 +379,7 @@ class SonosBackend(Backend):
             speaker.failures, speaker.failed_since = 0, None
             speaker.avt.update(track)
             speaker.position, speaker.position_at = seconds(position.get('RelTime')), time.monotonic()
+            speaker.position_stale, speaker.position_retry_at = False, 0.0
         # GetPositionInfo is also our recovery path when Connect changes songs
         # without a complete event. Publish only track changes, after recording
         # position_at so a listener reading position cannot start another read.
@@ -397,7 +400,8 @@ class SonosBackend(Backend):
             speaker.available = True
             speaker.failures, speaker.failed_since = 0, None
             speaker.avt.update({k: v for k, v in update.items() if not k.startswith('Next')})
-            if 'TransportState' in update or 'CurrentTrackURI' in update: speaker.position_at = 0   # read again
+            if transitioned or 'TransportState' in update or 'CurrentTrackURI' in update:
+                speaker.position_stale = True
             if transitioned and incomplete:
                 # A source/track-only event can leave the previous song's
                 # metadata cached. Coalesce a burst into one prompt state read.
@@ -639,6 +643,20 @@ class SonosRoom(NativeSettingsRoom):
     def group_members(self):
         return self.backend.members_of(self.key)
 
+    def read_group_members(self):
+        # An unjoin acknowledgement can precede the topology event. Ask the
+        # selected renderer directly before routing transport to a coordinator.
+        speaker = self.speaker
+        if not speaker: raise BackendError('Missing alarm speaker')
+        try:
+            groups, zones = sonos_upnp.topology(speaker.base, timeout=2)
+        except (UPnPFault, ET.ParseError, KeyError, ValueError) as error:
+            raise BackendError('Could not verify Sonos group') from error
+        if not any(self.key in members for _, members in groups):
+            raise BackendError('Speaker missing from Sonos topology')
+        self.backend.apply_topology(groups, zones)
+        return self.group_members()
+
     def playing_queue(self, avt=None):
         return (avt if avt is not None else self.avt).get('AVTransportURI', '').startswith(QUEUE_PREFIX)
 
@@ -715,10 +733,18 @@ class SonosRoom(NativeSettingsRoom):
         if self.line_in_source() or self.tv_source(): return 0
         coordinator = self.coordinator
         if coordinator is None: return 0
-        if time.monotonic() - coordinator.position_at > POSITION_TTL: self.backend.read_position(coordinator)
-        elapsed = time.monotonic() - coordinator.position_at if self.transport == 'PLAYING' else 0
-        duration = seconds(self.avt.get('CurrentTrackDuration'))
-        position = coordinator.position + elapsed
+        with self.backend.lock:
+            now = time.monotonic()
+            stale = (coordinator.position_stale or coordinator.position_at is None
+                     or now - coordinator.position_at > POSITION_TTL)
+            refresh = stale and now >= coordinator.position_retry_at
+            if refresh: coordinator.position_retry_at = now + POSITION_TTL
+        if refresh: self.backend.read_position(coordinator)
+        with self.backend.lock:
+            position, sampled = coordinator.position, coordinator.position_at
+            duration = seconds(coordinator.avt.get('CurrentTrackDuration'))
+            if sampled is not None and coordinator.avt.get('TransportState') == 'PLAYING':
+                position += max(0, time.monotonic() - sampled)
         return min(position, duration) if duration else position
 
     def queue_numbers(self):
@@ -733,11 +759,12 @@ class SonosRoom(NativeSettingsRoom):
         return 1, 1
 
     def queue_token(self):
+        coordinator = self.coordinator
+        if not coordinator: return None
         up_next = self.backend.spotify_up_next
         if up_next and up_next.applies(self):
-            return ('spotify', up_next.token(self))
-        coordinator = self.coordinator
-        return (coordinator.queue_update, self.avt.get('NumberOfTracks')) if coordinator else None
+            return coordinator.uuid, 'spotify', up_next.token(self)
+        return coordinator.uuid, coordinator.queue_update, self.avt.get('NumberOfTracks')
 
     def capabilities(self):
         return self.operation_capabilities() & {'seek', 'next', 'previous'}
@@ -749,6 +776,16 @@ class SonosRoom(NativeSettingsRoom):
             return soap(speaker.base, service, action, [('InstanceID', 0)] + list(args))
         except UPnPFault as error:
             if error.code in ignore: return {}
+            # S1 may finish stopping a buffering stream after the SOAP deadline.
+            # Read back from the original target once, without repeating Stop.
+            if service == 'AVTransport' and action == 'Stop' and isinstance(error.__cause__, TimeoutError):
+                try:
+                    info = soap(speaker.base, service, 'GetTransportInfo', [('InstanceID', 0)], timeout=1)
+                except UPnPFault:
+                    pass
+                else:
+                    if info.get('CurrentTransportState') == 'STOPPED' and self.coordinator is speaker:
+                        return {}
             self.log({'event': 'sonos-call-failed', 'speaker': speaker.name, 'action': action, 'error': str(error)})
             raise BackendError(str(error)) from error
         finally:
@@ -837,7 +874,7 @@ class SonosRoom(NativeSettingsRoom):
             self.replace_queue(uri, metadata)
 
     def play_radio(self, uri, metadata=''):
-        if uri.startswith('http://'):
+        if uri.startswith('http://') and not urllib.parse.urlsplit(uri).path.lower().endswith('.wav'):
             uri = 'x-rincon-mp3radio://' + uri[len('http://'):]
         self.transport_call('SetAVTransportURI', [('CurrentURI', uri), ('CurrentURIMetaData', metadata)])
         self.transport_call('Play', [('Speed', 1)])
@@ -897,37 +934,23 @@ class SonosRoom(NativeSettingsRoom):
             return up_next.add(self, uri, as_next)
         return self._enqueue_provider_plan(self.backend.playback_adapters.prepare(uri, kind), as_next)
 
-    def _enqueue_native_plan(self, plan, as_next=False):
+    def _enqueue_native_plan(self, plan, as_next=False, *, replace=False):
+        from sonos_smapi import enqueue_native_plan
+        coordinator = self.coordinator
+        if coordinator is None:
+            raise BackendError('Sonos coordinator is unavailable')
+        desired = number(self.avt.get('CurrentTrack')) + 1 if as_next and self.playing_queue() else 0
+
+        def call(action, args):
+            if self.coordinator is not coordinator:
+                raise BackendError('Sonos coordinator changed during queue edit')
+            return self.call(coordinator, 'AVTransport', action, args)
+
         try:
-            return self._enqueue_provider_plan(plan.candidates, as_next)
-        except BackendError as error:
-            # A timeout may mean the speaker already committed the entire album.
-            if not sonos_upnp.container_rejected(error) or not callable(plan.expand_tracks):
-                raise
-            expanded = plan.expand_tracks()
-            if not expanded:
-                raise
-            first_result = None
-            added = 0
-            last_length = '0'
-            insert_pos = (number(self.avt.get('CurrentTrack')) + 1) if as_next and self.playing_queue() else 0
-            for offset, item in enumerate(expanded):
-                if as_next and insert_pos:
-                    res = self.transport_call('AddURIToQueue', [
-                        ('EnqueuedURI', item.uri), ('EnqueuedURIMetaData', item.metadata),
-                        ('DesiredFirstTrackNumberEnqueued', insert_pos + offset),
-                        ('EnqueueAsNext', 1 if offset == 0 else 0)])
-                    self.queue_edited()
-                    result = {k: res[k] for k in ('FirstTrackNumberEnqueued', 'NumTracksAdded', 'NewQueueLength')
-                              if k in res}
-                else:
-                    result = self.add_to_queue(item.uri, item.metadata, as_next=False)
-                if first_result is None:
-                    first_result = result.get('FirstTrackNumberEnqueued', '1')
-                added += number(result.get('NumTracksAdded'), 1)
-                last_length = result.get('NewQueueLength', last_length)
-            return {'FirstTrackNumberEnqueued': str(first_result or '1'),
-                    'NumTracksAdded': str(added), 'NewQueueLength': str(last_length)}
+            return enqueue_native_plan(plan, coordinator.base, call, as_next=as_next,
+                                       desired=desired, replace=replace)
+        finally:
+            self.queue_edited()
 
     def play_native_smapi(self, plan):
         if plan.direct:
@@ -936,13 +959,15 @@ class SonosRoom(NativeSettingsRoom):
                 try:
                     self.transport_call('SetAVTransportURI', [
                         ('CurrentURI', item.uri), ('CurrentURIMetaData', item.metadata)])
-                    self.play()
-                    return
                 except BackendError as failure:
+                    if not sonos_upnp.container_rejected(failure):
+                        raise
                     error = failure
+                    continue
+                self.play()
+                return
             raise error or BackendError('Unable to play %s stream' % plan.service_name)
-        self.clear_queue()
-        self._enqueue_native_plan(plan, as_next=False)
+        self._enqueue_native_plan(plan, replace=True)
         self.play_track(1)
 
     def enqueue_native_smapi(self, plan, as_next=False):

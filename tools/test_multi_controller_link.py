@@ -269,6 +269,7 @@ class MultiControllerLink(unittest.TestCase):
         now = time.monotonic()
         first.last_rx, first.check_from = now - 20, now - sl.CHECK_WINDOW - 1
         second.last_rx = now
+        first.tim_sent = sl.CHECK_INDICATIONS
         with self.link.lock:
             self.link.check_hearing(first, now)
             self.link.check_hearing(second, now)

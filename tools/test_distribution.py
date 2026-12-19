@@ -27,6 +27,7 @@ class Distribution(unittest.TestCase):
         self.assertFalse(any(p.endswith(('.swf', '.ttf')) for p in selected))
         self.assertIn('tools/spotify_connect.py', selected)
         self.assertIn('tools/spotify_autoplay.py', selected)
+        self.assertIn('tools/queue_policy.py', selected)
         self.assertIn('tools/nexmon_power.py', selected)
         self.assertIn('tools/nexmon_clock.py', selected)
         self.assertIn('tools/radio_platform.py', selected)

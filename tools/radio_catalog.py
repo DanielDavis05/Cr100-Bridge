@@ -271,10 +271,16 @@ class RadioCatalog:
             path.append(index)
             rows = rows[index].get('children') or []
         result, seen = [], set()
+        live_airings = dict(parse_qsl(urlsplit(response.url).query)).get('c') == 'sbrowse'
         for index, row in enumerate(rows):
             if not isinstance(row, dict):
                 continue
-            if flatten_stations and row.get('key') == 'stations' and row.get('children') is not None:
+            # Listen now may group stations by time remaining without a section key.
+            children = row.get('children')
+            airing_group = live_airings and children and all(
+                isinstance(child, dict) and child.get('type') == 'audio'
+                and re.fullmatch(r's\d+', str(child.get('guide_id'))) for child in children)
+            if flatten_stations and children is not None and (row.get('key') == 'stations' or airing_group):
                 for child_index, child in enumerate(row['children']):
                     item = self._row(child, response.url, child_index, tuple(path + [index]), chain_id)
                     if item and item.id not in seen and item.id not in previous_ids:

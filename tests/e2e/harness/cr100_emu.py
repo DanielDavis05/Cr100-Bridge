@@ -369,7 +369,16 @@ class CR100Emulator:
         return header, data
 
     def key(self, name: str) -> dict:
-        return self.control({'key': name})[0]
+        # A nonzero boot framebuffer can precede input readiness. Retry only
+        # the controller's explicit refusal before it accepts the first key.
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                return self.control({'key': name})[0]
+            except RuntimeError as error:
+                if str(error) != 'Waiting for the first completed firmware display' or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.5)
 
     def wheel(self, steps: int) -> None:
         name = 'wheel_up' if steps < 0 else 'wheel_down'

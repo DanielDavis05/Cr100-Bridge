@@ -45,7 +45,10 @@ class Room:
         self.calls.append(('radio', uri)); self.avt['AVTransportURI'] = uri
     def play_provider(self, uri, kind):
         self.calls.append(('provider', uri, kind)); self.avt['AVTransportURI'] = uri
-    def unjoin(self): self.calls.append(('unjoin',))
+    def read_group_members(self): return self.members
+    def unjoin(self):
+        self.calls.append(('unjoin',))
+        self.members = [self.key]
     def stop(self): self.calls.append(('stop',))
     def track_reference(self): return self.avt['AVTransportURI']
     def track(self): return None
@@ -58,6 +61,8 @@ class Household:
             state=SimpleNamespace(backend=Room(name, native=native)), http_thread=None) for name in ('kitchen','patio')]
         self.by_udn = {p.config.udn:p for p in self.players}
         self.coordinator = {'kitchen':'kitchen','patio':'kitchen' if grouped else 'patio'}
+        for player in self.players:
+            player.state.backend.members = [member.config.udn for member in self.members(player.config.udn)]
     def members(self, udn):
         coordinator = self.coordinator[udn]
         return [p for p in self.players if self.coordinator[p.config.udn] == coordinator]
@@ -260,6 +265,27 @@ class Runtime(unittest.TestCase):
         self.clock.advance(30);service.tick()
         self.assertIn(('stop',),self.house.players[0].state.backend.calls)
 
+    def test_backend_radio_identity_on_reconnect_and_manual_takeover(self):
+        service, runtime = self.setup_service()
+        self.alarm(service)
+        room = self.house.players[0].state.backend
+        def play(uri, metadata):
+            # The renderer reports an HTTP equivalent of the returned proxy URI.
+            room.avt['AVTransportURI'] = 'http://proxy.example/' + str(len(self.catalog.resolutions))
+            return room.avt['AVTransportURI'].replace('http://', 'x-rincon-mp3radio://')
+        with patch.object(room, 'play_radio', side_effect=play):
+            self.clock.advance(10)
+            service.tick()
+            run = service.store.runs()[-1]
+            self.assertTrue(runtime.owns(run['context'], run['handle']))
+            self.playback.play('kitchen', 'station:s1', retry_count=1)
+            self.assertTrue(runtime.owns(run['context'], run['handle']))
+        room.avt['AVTransportURI'] = 'http://proxy.example/manual'
+        self.clock.advance(30)
+        service.tick()
+        self.assertNotIn(('stop',), room.calls)
+        self.assertEqual(service.store.run(run['id'])['status'], 'superseded')
+
     def test_duration_stops_real_bound_backend_and_clears_radio_session(self):
         service,runtime = self.setup_service(); self.alarm(service)
         self.clock.advance(10); service.tick(); self.clock.advance(30); service.tick()
@@ -439,6 +465,51 @@ class SonosHTTP(unittest.TestCase):
         self.assertEqual(running['GroupID'],self.house.group_id(self.vpatio.config.udn))
         self.assertEqual(running['GroupID'],self.vpatio.config.udn+':1')
 
+    def test_hidden_leader_delayed_topology_and_http_radio_deadline_target_only_patio(self):
+        from test_sonos_backend import calls
+        from test_ha_backend import wait_for
+        # Omit Kitchen from the virtual group, but keep it as physical leader.
+        self.house.by_ref.pop(('sonos', self.kitchen.uuid))
+        self.fake.regroup(self.patio.uuid, self.kitchen.uuid)
+        self.assertTrue(wait_for(lambda: self.backend.coordinator_of(self.patio.uuid) == self.kitchen.uuid))
+        self.house.sync_groups()
+        udn = self.vpatio.config.udn
+        self.assertEqual(self.house.coordinator[udn], udn)
+        alarm = self.service.save({'media_ref': {'provider': 'radio', 'content_id': 'station:s1'},
+            'room': udn, 'time': '12:00:00', 'duration': 30, 'include_linked': False, 'enabled': False})
+        # Acknowledge unjoin, then return one stale read and no topology event.
+        original = self.patio.do_GetZoneGroupState
+        def delayed(args):
+            if calls(self.patio, 'BecomeCoordinatorOfStandaloneGroup'):
+                result = original(args)
+                self.fake.coordinator[self.patio.uuid] = self.patio.uuid
+                return result
+            return original(args)
+        with patch.object(self.patio, 'do_BecomeCoordinatorOfStandaloneGroup', return_value=None), \
+             patch.object(self.patio, 'do_GetZoneGroupState', side_effect=delayed), \
+             patch.object(self.catalog, 'resolve', return_value=[SimpleNamespace(url='http://station.example/live.mp3')]):
+            result = self.service.run_now(alarm['id'])
+        self.assertEqual(result['status'], 'playing')
+        self.assertEqual(self.patio.uri, 'x-rincon-mp3radio://station.example/live.mp3')
+        self.assertTrue(wait_for(lambda: self.vpatio.state.backend.avt.get('AVTransportURI') == self.patio.uri))
+        self.service.tick(now=self.service.store.runs()[-1]['deadline'])
+        for action in ('BecomeCoordinatorOfStandaloneGroup', 'SetVolume', 'SetAVTransportURI', 'Play', 'Stop'):
+            self.assertTrue(calls(self.patio, action), action)
+            self.assertFalse(calls(self.kitchen, action), action)
+
+    def test_unconfirmed_isolation_sends_no_volume_or_playback_even_for_chime(self):
+        from test_sonos_backend import calls
+        self.fake.regroup(self.patio.uuid, self.kitchen.uuid)
+        alarm = self.service.save({'media_ref': {'provider': 'chime', 'content_id': 'default'},
+            'room': self.vpatio.config.udn, 'time': '12:00:00', 'duration': 60, 'include_linked': False})
+        with patch.object(self.patio, 'do_BecomeCoordinatorOfStandaloneGroup', return_value=None):
+            result = self.service.run_now(alarm['id'])
+        self.assertEqual(result['status'], 'uncertain')
+        self.assertEqual(len(calls(self.patio, 'BecomeCoordinatorOfStandaloneGroup')), 1)
+        for player in (self.patio, self.kitchen):
+            for action in ('SetVolume', 'SetMute', 'SetAVTransportURI', 'Play'):
+                self.assertFalse(calls(player, action), action)
+
     def test_alarm_reaches_sonos_transport_volume_and_preserves_saved_queue(self):
         from test_sonos_backend import calls
         from test_ha_backend import wait_for
@@ -476,6 +547,19 @@ class HomeAssistantWebSocket(unittest.TestCase):
         self.house.radio_playback = self.playback
         profile = patch.object(self.playback,'refresh_profile'); profile.start(); self.addCleanup(profile.stop)
         self.service = attach_alarms(self.house,config,self.catalog,self.radio)
+
+    def test_unlinked_alarm_waits_for_ha_standalone_state_and_plays_selected_entity(self):
+        from test_ha_backend import wait_for
+        members = ['media_player.kitchen', 'media_player.patio']
+        for entity in members: self.fake.set(entity, group_members=members)
+        self.assertTrue(wait_for(lambda: self.patio.state.backend.group_members() == members))
+        alarm = self.service.save({'media_ref': {'provider': 'radio', 'content_id': 'station:s1'},
+            'room': self.patio.config.udn, 'time': '12:00:00', 'include_linked': False})
+        result = self.service.run_now(alarm['id'])
+        self.assertEqual(result['status'], 'playing')
+        self.assertEqual([(action, entity) for action, entity, _ in self.fake.calls
+                          if action in ('unjoin', 'volume_set', 'play_media')],
+                         [(action, 'media_player.patio') for action in ('unjoin', 'volume_set', 'play_media')])
 
     def test_alarm_routes_to_ha_play_media_without_enqueue_and_sets_actual_volume(self):
         alarm = self.service.save({'media_ref':{'provider':'radio','content_id':'station:s1'},

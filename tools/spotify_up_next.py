@@ -23,6 +23,19 @@ CACHE_SECONDS = 3
 MAX_QUEUE = 80
 
 
+def set_up_next(connect, receiver, state, tracks):
+    if len(state.next_tracks) >= MAX_QUEUE and state.next_tracks[-1].provider == 'queue':
+        raise BackendError('Spotify Up Next is too long to edit safely from the controller.')
+    def encode(track):
+        if isinstance(track, dict): return track
+        from google.protobuf.json_format import MessageToDict
+        return MessageToDict(track, preserving_proto_field_name=True)
+
+    connect.queue_command(receiver, 'set_queue', next_tracks=[encode(t) for t in tracks],
+                          prev_tracks=[encode(t) for t in state.prev_tracks],
+                          queue_revision=state.queue_revision)
+
+
 class SpotifyUpNext:
     def __init__(self, client, folders, policy=None, *, log=print):
         self.client = client
@@ -198,14 +211,7 @@ class SpotifyUpNext:
             return room.content.didl(nodes, udn), len(nodes), len(rows)
 
     def _set_queue(self, receiver, state, tracks):
-        if len(state.next_tracks) >= MAX_QUEUE and state.next_tracks[-1].provider == 'queue':
-            raise BackendError('Spotify Up Next is too long to edit safely from the controller.')
-        from google.protobuf.json_format import MessageToDict
-        def encode(track):
-            return track if isinstance(track, dict) else MessageToDict(track, preserving_proto_field_name=True)
-        self.connect.queue_command(receiver, 'set_queue', next_tracks=[encode(t) for t in tracks],
-                                   prev_tracks=[encode(t) for t in state.prev_tracks],
-                                   queue_revision=state.queue_revision)
+        set_up_next(self.connect, receiver, state, tracks)
 
     def _edit(self, room, receiver, state, tracks):
         self._set_queue(receiver, state, tracks)

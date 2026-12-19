@@ -155,14 +155,36 @@ class LinkPairing(LinkHarness):
         link.service_pairing(start + 0.060, next_beacon)
         self.assertEqual(self.tunes, [1, 6])
 
+    def test_failed_beacon_prevents_visit_and_slow_outbound_cuts_visit_short(self):
+        link = self.link()
+        self.request()
+        start = time.monotonic()
+        link.service_pairing(start, None)
+        link.last_beacon_at = start - 1
+        with patch.object(link, 'send', return_value=sl.BUSY): link.send_beacon()
+        link.service_pairing(start, start + .060)
+        self.assertEqual(self.tunes, [])
+        link.last_beacon_at = start - .041
+        now = [start]
+        def tune(channel):
+            self.tunes.append(channel)
+            now[0] += .035 if channel == 1 else .010
+        link.set_channel = tune
+        with patch.object(sl.time, 'monotonic', side_effect=lambda: now[0]):
+            link.service_pairing(start, start + .061)
+        self.assertEqual(self.tunes, [1, 6])
+        self.assertLess(now[0], start + .061)
+        self.assertEqual(self.radio.sent, [])
+
     def test_slow_channel_changes_return_home_earlier(self):
         link = self.link(freq=2437)
         self.request()
         start = time.monotonic()
         link.service_pairing(start, None)
-        link.set_channel = lambda channel: time.sleep(0.03)            # a slow board or a busy driver
-        link.tune(1); link.tune(6)
-        self.assertGreaterEqual(link.tune_cost, 0.03)
+        with patch.object(sl.time, 'monotonic', side_effect=[start, start + .016, start + .016, start + .032]):
+            link.tune(1)
+            link.tune(6)
+        self.assertAlmostEqual(link.tune_cost, 0.016)
         link.set_channel = self.tunes.append
         start = time.monotonic()
         link.last_beacon_at, next_beacon = start, start + 0.1024
@@ -200,6 +222,7 @@ class LinkPairing(LinkHarness):
         link.last_beacon_at = start - 0.05
         link.service_pairing(start, start + 0.06)
         link.on_frame(query_frame())
+        settle(link, start + 0.06)
         link.pairing.last_query -= link_pairing.LINGER
         link.service_pairing(time.monotonic(), start + 0.06)
         self.assertIsNone(link.pairing)
@@ -207,6 +230,66 @@ class LinkPairing(LinkHarness):
         self.assertEqual(self.status()['state'], 'done')
         link.service_pairing(time.monotonic() + 1, None)               # the same request is not reopened
         self.assertIsNone(link.pairing)
+
+    def test_busy_recovery_and_partial_submission(self):
+        other = '02:00:00:00:00:08'
+        for outcome in ('busy', 'recovered', 'partial'):
+            with self.subTest(outcome=outcome):
+                link = self.link(freq=2412)
+                self.request()
+                link.service_pairing(time.monotonic(), None)
+                link.on_frame(query_frame())
+                link.send_netstart = Mock(return_value=sl.BUSY)
+                for _ in range(10): link.service_pairing(time.monotonic(), None)
+                self.assertEqual(link.pairing.status()['controllers'], [])
+                self.assertEqual(link.pairing.status()['saved'], [NEW])
+                if outcome != 'busy':
+                    link.send_netstart.return_value = sl.SENT
+                    link.service_pairing(time.monotonic(), None)
+                if outcome == 'partial':
+                    link.on_frame(query_frame(other))
+                    link.send_netstart.return_value = sl.BUSY
+                    link.service_pairing(time.monotonic(), None)
+                link.pairing.last_query -= link_pairing.LINGER
+                link.service_pairing(time.monotonic(), None)
+                status = self.status()
+                self.assertEqual(status['state'], 'done' if outcome == 'recovered' else 'failed')
+                self.assertEqual(status['controllers'], [] if outcome == 'busy' else [NEW])
+                if outcome == 'partial': self.assertIn(other, status['error'])
+
+    def test_slow_retune_ages_out_across_windows_and_reserves_both_changes(self):
+        for freq in (2437, 2462):
+            with self.subTest(freq=freq):
+                link = self.link(freq)
+                now = [time.monotonic()]
+                def tune(channel):
+                    now[0] += .010 if self.tunes else .060
+                    self.tunes.append(channel)
+                link.set_channel = tune
+                with patch.object(sl.time, 'monotonic', side_effect=lambda: now[0]):
+                    self.request()
+                    link.service_pairing(now[0], None)
+                    link.tune(1)
+                    link.tune(link.channel)
+                    link.last_beacon_at = now[0] - .041
+                    link.service_pairing(now[0], now[0] + .061)
+                    self.assertEqual(self.tunes, [1, link.channel])
+                    link.pairing.until = 0
+                    link.service_pairing(now[0], None)
+                    request = {**self.request(), 'id': 'second'}
+                    link_pairing.write_json_atomic(self.folder / link_pairing.PAIR_REQUEST, request)
+                    for _ in range(60):
+                        now[0] += .1024
+                        link.last_beacon_at = now[0] - .041
+                        beacon = now[0] + .061
+                        link.service_pairing(now[0], beacon)
+                        if link.tuned == 1: break
+                    self.assertEqual(link.tuned, 1)
+                    self.assertGreaterEqual(link.away_until - now[0], link_pairing.MIN_AWAY)
+                    now[0] = link.away_until
+                    link.service_pairing(now[0], beacon)
+                    self.assertEqual(link.tuned, link.channel)
+                    self.assertLess(now[0], beacon)
 
     def test_cancel_and_expiry(self):
         link = self.link(freq=2412)

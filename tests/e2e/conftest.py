@@ -30,3 +30,19 @@ def repo_root() -> Path:
 @pytest.fixture(scope='session')
 def tools_dir() -> Path:
     return TOOLS_DIR
+
+
+@pytest.fixture
+def live_radio_show():
+    """Choose an on-air show from the raw provider feed before testing the catalog."""
+    import radiotime
+    client = radiotime.RadioTimeClient()
+    candidates = {'p17': 'Fresh Air'}
+    for station in client.search('npr', 'stations').body:
+        if station.get('show_id') and station.get('current_track'):
+            candidates.setdefault(station['show_id'], station['current_track'])
+    for guide, title in list(candidates.items())[:15]:
+        rows = client.request('Tune.ashx', dict(c='pbrowse', id=guide)).body
+        if [row.get('key') for row in rows[:2]] == ['liveShow', 'topics']:
+            return {'id': 'show:' + guide, 'kind': 'show', 'title': title}
+    pytest.fail('No currently airing show with recent episodes found in the RadioTime feed')

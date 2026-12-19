@@ -123,7 +123,7 @@ class PairingLoopDeadlines(unittest.TestCase):
         sock.close.assert_called_once_with()
         sniffer.stop.assert_not_called()
 
-    def run_flooded_pairing(self, *, seconds, linger, busy):
+    def run_flooded_pairing(self, *, seconds, linger, busy, mixed=False):
         """Run the real pairing loop with a replenished queue and no radio."""
         class Layer:
             def __init__(self, *args, **kwargs): pass
@@ -133,21 +133,26 @@ class PairingLoopDeadlines(unittest.TestCase):
         query = pair.encode(pair.QUERY, [(0, pair.player_uuid(STATE['bssid'])),
             (1, struct.pack('!I', 5)), (3, pair.PLAYER_PUBLIC_KEY)])
         class Incoming:
+            def __init__(self, mac=FIRST): self.mac = mac
             def haslayer(self, layer): return layer is Probe
             def __getitem__(self, layer):
-                return types.SimpleNamespace(addr2=FIRST) if layer is Wifi else \
+                return types.SimpleNamespace(addr2=self.mac) if layer is Wifi else \
                     types.SimpleNamespace(payload=pair.frame_body(query))
         callbacks, now = {}, [0.0]
         sniffer, sock = Mock(), Mock()
         def sniffer_factory(**options):
             callbacks['receive'] = options['prn']
-            sniffer.start.side_effect = lambda: callbacks['receive'](Incoming())
+            def start():
+                callbacks['receive'](Incoming())
+                if mixed: callbacks['receive'](Incoming(SECOND))
+            sniffer.start.side_effect = start
             return sniffer
         def transmit(_):
             now[0] += .003
             # Even after every send attempt, input keeps the queue nonempty.
-            callbacks['receive'](Incoming())
-            if busy: raise OSError(errno.EAGAIN, 'synthetic busy injection')
+            if busy != 'recover': callbacks['receive'](Incoming())
+            if (busy is True or (busy == 'recover' and sock.send.call_count < 3)
+                    or (mixed and sock.send.call_count > 1)): raise OSError(errno.EAGAIN, 'synthetic busy injection')
         sock.send.side_effect = transmit
         scapy = types.ModuleType('scapy')
         scapy.__path__ = []
@@ -165,15 +170,24 @@ class PairingLoopDeadlines(unittest.TestCase):
                     patch.object(pair.time, 'monotonic', side_effect=lambda: now[0]), \
                     patch.object(pair.time, 'sleep', side_effect=lambda delay: now.__setitem__(0, now[0] + delay)), \
                     patch('builtins.print'):
-                pair.run(args)
-            saved = json.loads(state_path.read_text())
-            self.assertNotIn('network_key', saved)
-            self.assertIn(FIRST, {record['mac'] for record in saved['controllers']})
-            self.assertTrue(all(len(bytes.fromhex(record['key'])) == 16 for record in saved['controllers']))
+                code = pair.run(args)
+            self.assertEqual(code, pair.INCOMPLETE if busy is True or mixed else 0)
+            if busy is True:
+                self.assertFalse(state_path.exists())
+            else:
+                saved = json.loads(state_path.read_text())
+                self.assertNotIn('network_key', saved)
+                self.assertEqual([record['mac'] for record in saved['controllers']], [FIRST])
+                self.assertNotEqual(saved['controllers'][0]['key'], STATE['controllers'][0]['key'])
+                self.assertTrue(all(len(bytes.fromhex(record['key'])) == 16 for record in saved['controllers']))
         sock.outs.setblocking.assert_called_once_with(False)
         sock.close.assert_called_once_with()
         sniffer.stop.assert_called_once_with()
         return now[0], sock.send.call_count
+
+    def test_recovery_and_partial_submission_save_only_successful_controllers(self):
+        self.run_flooded_pairing(seconds=.1, linger=.05, busy='recover')
+        self.run_flooded_pairing(seconds=.1, linger=.05, busy=False, mixed=True)
 
     def test_input_flood_cannot_starve_the_global_pairing_deadline(self):
         for busy in (False, True):

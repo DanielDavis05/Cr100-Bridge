@@ -1,8 +1,7 @@
 [Unit]
 Description=CR100 SonosNet bridge
 Wants=network-online.target
-Requires=cr100-radio.service
-After=network-online.target cr100-radio.service
+After=network-online.target NetworkManager.service
 StartLimitIntervalSec=0
 
 [Service]

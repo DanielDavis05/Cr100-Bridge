@@ -226,16 +226,19 @@ class Patcher:
         self.replacements = functions()
         self.modified, self.definitions = [], []
 
+    def replace_body(self, name, body):
+        if name == 'Node_populateSettings':
+            self.modified.append(name)
+            return self.replacements[name]
+        return self.actions(body)
+
     def actions(self, data):
         source = records(data); chunks = []; mapping = {}; patches = []
         for record in source:
             mapping[record.start] = sum(map(len, chunks))
             payload, body = record.payload, record.body
             if body is not None:
-                if record.name == 'Node_populateSettings':
-                    body = self.replacements[record.name]
-                    self.modified.append(record.name)
-                else: body = self.actions(body)
+                body = self.replace_body(record.name, body)
                 payload = payload[:-2] + u16(len(body))
                 chunk = action(record.code, payload + body) if record.body_inline else action(record.code, payload) + body
             elif record.code == -1: chunk = payload
@@ -250,7 +253,7 @@ class Patcher:
             delta = mapping[target] - mapping[record.start] - len(chunks[index])
             chunks[index] = action(record.code, struct.pack('<h', delta))
         # Helpers are defined in the same action scope as the original function.
-        if any(record.name == 'Node_populateSettings' for record in source):
+        if self.replacements and any(record.name == 'Node_populateSettings' for record in source):
             helpers = b''.join(define(name, body, FUNCTION_ARGUMENTS.get(name, ())) for name, body in self.replacements.items()
                                if name != 'Node_populateSettings')
             chunks.insert(0, helpers)

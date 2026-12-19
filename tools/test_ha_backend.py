@@ -14,6 +14,7 @@ import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backends
@@ -82,6 +83,21 @@ class Events:
         self.server.shutdown()
         self.server.server_close()
         if threading.current_thread() is not self.thread: self.thread.join(3)
+
+
+class GroupQueue(unittest.TestCase):
+    def test_regroup_equal_size_notifies_once_including_hidden_coordinator(self):
+        attributes = {'group_members': ['kitchen'], 'queue_size': 2}
+        changes = []
+        backend = SimpleNamespace(ha=SimpleNamespace(state=lambda key: {'attributes': attributes}),
+                                  spotify_up_next=None, content=SimpleNamespace(queue_changed=changes.append))
+        room = ha_backend.HARoom(backend, 'kitchen')
+        version = room.queue_version()
+        changes.clear()
+        attributes['group_members'] = ['other', 'kitchen']
+        self.assertEqual(room.queue_version(), version + 1)
+        self.assertEqual(room.queue_version(), version + 1)
+        self.assertEqual(changes, ['kitchen'])
 
 
 class HABackend(unittest.TestCase):
@@ -311,6 +327,14 @@ class HABackend(unittest.TestCase):
         with self.assertRaises(queue.Empty): self.events.get(timeout=1)
         self.fake.set('media_player.kitchen', 'paused')
         self.assertIn('PAUSED_PLAYBACK', self.events.get())
+
+    def test_equal_size_regroup_publishes_new_queue_update_id(self):
+        self.fake.set('media_player.patio', queue_size=9)
+        self.assertTrue(wait_for(lambda: self.patio.state.backend.attributes.get('queue_size') == 9))
+        self.assertEqual(self.events.subscribe(self.patio, '/MediaRenderer/Queue/Event'), 200)
+        before = field(self.events.get(), 'LastChange')
+        self.fake.set('media_player.patio', group_members=['media_player.kitchen', 'media_player.patio'])
+        self.assertNotEqual(field(self.events.get(), 'LastChange'), before)
 
     def test_grouping_goes_through_home_assistant(self):
         self.assertEqual(self.events.subscribe(self.spare, '/ZoneGroupTopology/Event'), 200)

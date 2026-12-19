@@ -40,6 +40,7 @@ class BridgeQueue:
         self.cursor: int | None = None        # index into entries
         self.shuffle, self.repeat = False, 'off'
         self.order: list[int] = []            # playback order when shuffling
+        self.explicit_order = False  # a shuffled Play Next block must survive receiver playback
         self.version = 0
         self.rng = rng or random.Random()
 
@@ -75,8 +76,19 @@ class BridgeQueue:
                 raise ValueError('The queue is limited to %d tracks' % MAX_ENTRIES)
             at = self.cursor + 1 if as_next and self.cursor is not None else len(self.entries)
             self.entries[at:at] = entries
-            if self.cursor is not None and at <= self.cursor: self.cursor += len(entries)
-            self._changed()
+            if self.shuffle and self.cursor is not None:
+                # Keep played rows behind the cursor and preserve explicit Play Next blocks.
+                count = len(entries)
+                order = [i + count if i >= at else i for i in self.order]
+                added = list(range(at, at + count))
+                if not as_next: self.rng.shuffle(added)
+                slot = order.index(self.cursor) + 1 if as_next else len(order)
+                order[slot:slot] = added
+                self.order = order
+                if as_next: self.explicit_order = True
+                self.version += 1
+            else:
+                self._changed()
             return {'FirstTrackNumberEnqueued': str(at + 1), 'NumTracksAdded': str(len(entries)),
                     'NewQueueLength': str(len(self.entries))}
 
@@ -84,7 +96,8 @@ class BridgeQueue:
     def export(self):
         with self.lock:
             return {'entries': [dataclasses.asdict(entry) for entry in self.entries], 'cursor': self.cursor,
-                    'shuffle': self.shuffle, 'repeat': self.repeat}
+                    'shuffle': self.shuffle, 'repeat': self.repeat,
+                    'explicit_order': list(self.order) if self.explicit_order else None}
 
     def restore(self, data):
         """Load an export(); invalid data leaves the queue empty."""
@@ -107,24 +120,35 @@ class BridgeQueue:
             self.entries, self.cursor = entries[:MAX_ENTRIES], cursor
             self.shuffle, self.repeat = bool(data.get('shuffle')), repeat
             self._changed()
+            order = data.get('explicit_order')
+            if (self.shuffle and isinstance(order, list) and len(order) == len(entries)
+                    and all(type(i) is int for i in order) and sorted(order) == list(range(len(entries)))):
+                self.order, self.explicit_order = list(order), True
         return True
 
     def replace(self, entries):
         with self.lock:
-            self.entries, self.cursor = [], None
-            result = self.add(entries)
-            self.cursor = 0
-            return result
+            entries = list(entries)
+            if not entries: raise ValueError('Nothing to add to the queue')
+            if len(entries) > MAX_ENTRIES:
+                raise ValueError('The queue is limited to %d tracks' % MAX_ENTRIES)
+            self.entries, self.cursor = entries, 0
+            self._changed()
+            return {'FirstTrackNumberEnqueued': '1', 'NumTracksAdded': str(len(entries)),
+                    'NewQueueLength': str(len(entries))}
 
     def remove(self, number):
         with self.lock:
             index = self._index(number)
             del self.entries[index]
+            if self.explicit_order:
+                self.order = [i - 1 if i > index else i for i in self.order if i != index]
             if self.cursor is not None:
                 if index < self.cursor: self.cursor -= 1
                 elif index == self.cursor and self.cursor >= len(self.entries):
                     self.cursor = len(self.entries) - 1 if self.entries else None
-            self._changed()
+            if self.explicit_order: self.version += 1
+            else: self._changed()
 
     def clear(self):
         with self.lock:
@@ -148,15 +172,24 @@ class BridgeQueue:
         with self.lock:
             changed = bool(shuffle) != self.shuffle
             self.shuffle, self.repeat = bool(shuffle), repeat
+            if changed: self.explicit_order = False
             if changed and self.shuffle: self._reshuffle()
 
     def _reshuffle(self):
+        self.explicit_order = False
         rest = [i for i in range(len(self.entries)) if i != self.cursor]
         self.rng.shuffle(rest)
         self.order = ([self.cursor] if self.cursor is not None and self.cursor < len(self.entries) else []) + rest
 
     def _sequence(self):
         return self.order if self.shuffle and len(self.order) == len(self.entries) else list(range(len(self.entries)))
+
+    def receiver_list(self, index):
+        """Connect normally shuffles. Explicit Play Next requires a fixed permutation."""
+        with self.lock:
+            if self.explicit_order:
+                return [self.entries[i].ref for i in self.order], self.order.index(index), False
+            return [entry.ref for entry in self.entries], index, self.shuffle
 
     # --- movement ---------------------------------------------------------------------
     def advance(self, finished=False):
@@ -183,6 +216,7 @@ class BridgeQueue:
             return self.entries[self.cursor]
 
     def _reshuffle_from_start(self):
+        self.explicit_order = False
         order = list(range(len(self.entries)))
         self.rng.shuffle(order)
         self.order = order

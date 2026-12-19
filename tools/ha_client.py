@@ -20,6 +20,7 @@ from websockets.asyncio.client import connect
 RECONNECT_DELAY = 5
 AUTH_RETRY_DELAY = 60   # a rejected token will not fix itself quickly
 CALL_TIMEOUT = 10
+HANDSHAKE_TIMEOUT = 30
 
 
 class HAError(Exception):
@@ -117,44 +118,58 @@ class HomeAssistant:
                 self.log({'event': 'ha-auth-failed', 'error': str(error)}); delay = AUTH_RETRY_DELAY
             except Exception as error:
                 self.log({'event': 'ha-disconnected', 'error': repr(error)})
-            finally:
-                was_connected = self.connected.is_set()
-                self.connected.clear(); self.ws = None
-                for future in self.pending.values():
-                    if not future.done(): future.set_exception(HAError('Connection lost'))
-                self.pending.clear()
-                self.acknowledgements.clear()
-                if was_connected:
-                    self.notify_connection()
-                    self.notify_cached_states()
             await asyncio.sleep(delay)
+
+    def disconnect(self):
+        was_connected = self.connected.is_set()
+        self.connected.clear()
+        self.ws = None
+        for future in self.pending.values():
+            if not future.done(): future.set_exception(HAError('Connection lost'))
+        self.pending.clear()
+        self.acknowledgements.clear()
+        if was_connected:
+            self.notify_connection()
+            self.notify_cached_states()
 
     async def session(self):
         ws_url = 'ws' + self.url[len('http'):] + '/api/websocket'
         async with connect(ws_url, max_size=None, open_timeout=10) as ws:
-            if json.loads(await ws.recv()).get('type') != 'auth_required': raise HAError('No auth prompt')
-            await ws.send(json.dumps({'type': 'auth', 'access_token': self.token}))
-            reply = json.loads(await ws.recv())
-            if reply.get('type') != 'auth_ok': raise PermissionError(reply.get('message', reply.get('type')))
-            self.ws = ws
-            reader = asyncio.create_task(self.read(ws))
-            try:
-                # Subscribe first: the snapshot that follows is newer than any event before it.
+            async with asyncio.timeout(HANDSHAKE_TIMEOUT):
+                if json.loads(await ws.recv()).get('type') != 'auth_required': raise HAError('No auth prompt')
+                await ws.send(json.dumps({'type': 'auth', 'access_token': self.token}))
+                reply = json.loads(await ws.recv())
+                if reply.get('type') != 'auth_ok': raise PermissionError(reply.get('message', reply.get('type')))
+                # Read startup replies directly. No pending request can outlive its reader,
+                # and the snapshot is installed before consuming any later event.
                 self.subscription = next(self.ids)
-                await self.request({'type': 'subscribe_events', 'event_type': 'state_changed'}, self.subscription)
-                states = {s['entity_id']: s for s in await self.request({'type': 'get_states'})}
-                for entity_id in set(self.states) | set(states):
-                    if self.states.get(entity_id) != states.get(entity_id):
-                        self.update(entity_id, states.get(entity_id))
+                await self.initial_result(ws, self.subscription, 'subscribe_events', event_type='state_changed')
+                snapshot = await self.initial_result(ws, next(self.ids), 'get_states')
+            states = {s['entity_id']: s for s in snapshot}
+            for entity_id in set(self.states) | set(states):
+                if self.states.get(entity_id) != states.get(entity_id):
+                    self.update(entity_id, states.get(entity_id))
+            self.ws = ws
+            try:
                 self.connected.set()
                 self.connection_generation += 1
                 self.notify_connection()
                 self.notify_cached_states()
                 self.log({'event': 'ha-connected', 'version': reply.get('ha_version'), 'entities': len(states)})
-                await reader
+                await self.read(ws)
             finally:
-                reader.cancel()
-                await asyncio.gather(reader, return_exceptions=True)
+                self.disconnect()  # settle calls before waiting for the socket to close
+
+    async def initial_result(self, ws, message_id, command, **fields):
+        await ws.send(json.dumps({'id': message_id, 'type': command, **fields}))
+        async for raw in ws:
+            message = json.loads(raw)
+            # Events preceding get_states are superseded by that snapshot.
+            if message.get('type') != 'result' or message.get('id') != message_id: continue
+            if not message.get('success'):
+                raise HAError((message.get('error') or {}).get('message', 'Failed'))
+            return message.get('result')
+        raise HAError('Connection lost during ' + command)
 
     async def read(self, ws):
         async for raw in ws:
@@ -200,10 +215,16 @@ class HomeAssistant:
         future = self.loop.create_future()
         self.pending[message_id] = future
         if acknowledged is not None: self.acknowledgements[message_id] = acknowledged
-        wire = json.dumps({**payload, 'id': message_id})
-        if attempted is not None: attempted.set()
-        await self.ws.send(wire)
-        return await future
+        try:
+            wire = json.dumps({**payload, 'id': message_id})
+            if attempted is not None: attempted.set()
+            await self.ws.send(wire)
+            return await future
+        finally:
+            self.pending.pop(message_id, None)
+            self.acknowledgements.pop(message_id, None)
+            # A send can fail after disconnect has already failed its future.
+            if future.done() and not future.cancelled(): future.exception()
 
     # --- thread-safe API --------------------------------------------------------
     def call(self, payload, timeout=CALL_TIMEOUT):

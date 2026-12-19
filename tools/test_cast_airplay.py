@@ -383,10 +383,12 @@ class CastPlaybackSonosIntegrationTests(unittest.TestCase):
         self.assertEqual(len(coord_speaker.queue), 1)
         self.assertIn('Queued Song', coord_speaker.queue[0][1])
 
-        # CR100 reads metadata, artwork, and transport actions (progress/seek omitted)
+        # CR100 reads queue-style AVTransportURI (so physical Previous & Next work),
+        # track-level AirPlay URI, metadata, artwork, and transport actions (progress/seek omitted)
         mi, _ = self.living.state.action('AVTransport', 'GetMediaInfo', {'InstanceID': '0'})
-        self.assertTrue(mi['CurrentURI'].startswith(cast_playback.CAST_URI_PREFIX))
+        self.assertEqual(mi['CurrentURI'], f'x-rincon-queue:{self.living.config.udn}#0')
         pos, _ = self.living.state.action('AVTransport', 'GetPositionInfo', {'InstanceID': '0'})
+        self.assertTrue(pos['TrackURI'].startswith(cast_playback.CAST_URI_PREFIX))
         self.assertIn('So What', pos['TrackMetaData'])
         self.assertIn('Miles Davis', pos['TrackMetaData'])
         self.assertEqual(pos['TrackDuration'], 'NOT_IMPLEMENTED')

@@ -339,6 +339,50 @@ class SpotifyUIHTTP(unittest.TestCase):
         self.assertEqual(policy.runs[key].queue, [uri for uri, _ in self.speaker.queue])
         self.assertEqual(self.writes(self.member), [])
 
+    def test_from_here_uses_validated_suffix_for_ha_connect_and_relay(self):
+        from test_bridge_player import service, FakeSpeaker, FakeConnect, FakeStreamer, URL
+        parent, ids = self.browse(index=50)
+        params = {'parent': parent, 'index': '50', 'track': ids[0]}
+        expected = ['spotify:track:' + row['id'] for row in self.client.rows[50:]]
+        for use_connect in (True, False):
+            with self.subTest(connect=use_connect):
+                playback = service(FakeConnect() if use_connect else None, FakeStreamer(), {'room': URL})
+                self.addCleanup(playback.close)
+                bridge = playback.player('room', FakeSpeaker())
+                room = SimpleNamespace(available=True, backend=SimpleNamespace(name='ha'), bridge=bridge,
+                                       ref=('ha', 'room'), supports=lambda op: True, queue_edited=Mock())
+                context = SimpleNamespace(room=room, controller_ip='127.0.0.1', household=self.house,
+                                          player=self.player)
+                self.service.ui_actions.play_from(context, params)
+                self.assertEqual([row.ref for row in bridge.queue.snapshot()], expected)
+                self.assertEqual(bridge.route.name, 'connect' if use_connect else 'relay')
+                self.service.ui_actions.queue_from(context, params)
+                self.assertEqual([row.ref for row in bridge.queue.snapshot()], expected * 2)
+                self.assertEqual(bridge.queue.numbers(), (1, 140))
+        self.assertFalse(any(path.startswith('/tracks/') for path, _ in self.client.calls))
+
+    def test_ha_sonos_from_here_targets_verified_coordinator_with_prepared_tracks(self):
+        from ha_backend import HARoom
+        from room_capabilities import RoomBinding
+        parent, ids = self.browse(index=100)
+        backend = Mock()
+        backend.name = 'ha'
+        backend.binding.return_value = RoomBinding('sonos', native_id=KITCHEN, native_url=self.speaker.base)
+        backend.settings_coordinator.return_value = 'kitchen'
+        backend.ha.state.return_value = {'state': 'playing', 'attributes': {'group_members': ['kitchen', 'patio']}}
+        backend.bridge_player.return_value = None
+        member, coordinator = HARoom(backend, 'patio'), HARoom(backend, 'kitchen')
+        backend.room.return_value = coordinator
+        coordinator.supports = lambda op: True
+        coordinator.clear_queue, coordinator.play_track = Mock(), Mock()
+        context = SimpleNamespace(room=member, controller_ip='127.0.0.1', household=self.house, player=self.player)
+        self.service.ui_actions.play_from(context, {'parent': parent, 'index': '118', 'track': ids[18]})
+        coordinator.clear_queue.assert_called_once_with()
+        coordinator.play_track.assert_called_once_with(1)
+        self.assertEqual([unquote(uri) for uri, _ in self.speaker.queue[1:]],
+                         ['spotify:track:' + row['id'] for row in self.client.rows[118:]])
+        self.assertEqual(self.writes(self.member), [])
+
     def test_provider_names_are_unique_for_multiple_service_instances(self):
         other = SpotifyService('127.0.0.1', 0, self.client, service_id=241, log=self.logs.append)
         self.addCleanup(other.close)

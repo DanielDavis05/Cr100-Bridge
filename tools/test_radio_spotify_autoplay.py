@@ -56,7 +56,7 @@ class RadioAutoplayCoexistence(unittest.TestCase):
         self.play()
         run = next(iter(self.policy.runs.values()))
         self.finish(run)
-        self.assertEqual([call[2] for call in self.connection.calls if call[0] == 'play_track'], [SEED, NEXT])
+        self.assertEqual([call[2] for call in self.connection.calls if call[0] == 'play_track'], [NEXT])
 
     def test_native_radio_selection_releases_autoplay_then_spotify_can_restart(self):
         self.play()
@@ -67,14 +67,14 @@ class RadioAutoplayCoexistence(unittest.TestCase):
         self.assertEqual(status, 200, body)
         self.assertTrue(run.cancelled.is_set())
         self.assertEqual(self.speaker.uri, 'https://broadcast.test/live.mp3')
-        self.assertEqual(self.speaker.queue, [])
+        self.assertEqual([row[0] for row in self.speaker.queue], [SEED.replace(':', '%3a')])
         self.assertTrue(self.enabled)
         self.play()
         restarted = next(iter(self.policy.runs.values()))
         self.assertIsNot(restarted, run)
         self.finish(restarted)
         self.assertEqual([call[2] for call in self.connection.calls if call[0] == 'play_track'],
-                         [SEED, SEED, NEXT])
+                         [NEXT])
         self.assertIsNone(self.house.radio_playback.session(self.player.config.udn))
 
     def test_radio_alarm_releases_spotify_continuation_without_changing_preference(self):
@@ -107,13 +107,14 @@ class RadioAutoplayCoexistence(unittest.TestCase):
     def test_explicit_radio_episode_is_next_in_spotify_continuation_queue(self):
         self.play()
         run = next(iter(self.policy.runs.values()))
+        self.finish(run)  # explicit episode during a recommendation
         with patch.object(self.house.radio_catalog, 'metadata',
                           return_value=RadioItem('episode:t1', 'Explicit episode', 'episode', duration=100)):
             self.enqueue(radio_uri('episode:t1'), as_next=True)
-        self.assertEqual(run.queue, ['https://broadcast.test/live.mp3'])
+        self.assertEqual(run.queue, [SEED.replace(':', '%3a'), 'https://broadcast.test/live.mp3'])
         self.finish(run)
         self.assertEqual(self.speaker.uri, 'x-rincon-queue:' + self.speaker.uuid + '#0')
-        self.assertEqual([call[2] for call in self.connection.calls if call[0] == 'play_track'], [SEED])
+        self.assertEqual([call[2] for call in self.connection.calls if call[0] == 'play_track'], [NEXT])
 
 
 if __name__ == '__main__':

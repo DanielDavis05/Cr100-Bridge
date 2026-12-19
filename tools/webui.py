@@ -54,7 +54,7 @@ from bridge_config import (ConfigError as ApiError, LIBRARY_KEYS, MAX_ROOM_NAME,
                            apply_airplay_settings, apply_rooms, reconcile_sonos_rooms, room_key,
                            room_key_ref, update_config_file, write_json)
 from controller_state import (controller_records, merge_controller, normalize_mac, normalize_state,
-                              remove_controller)
+                              remove_controller, state_transaction)
 from controller_remote import ACTIONS as REMOTE_ACTIONS, MENUS as REMOTE_MENUS, ControllerRemote, RemoteCommandError
 from controller_visibility import (BRIDGE_COMPONENT, configured_components, validate_selection,
                                    room_component_key, visible_components)
@@ -310,6 +310,7 @@ class Bridge:
         self.run_dir = Path(run_dir) if run_dir else None
         self.players_pid, self.data, self.log = Path(players_pid), data, log
         self.config_lock = threading.Lock()
+        self.source_lock = threading.Lock()
         self.ha_factory = ha_factory or default_ha_factory
         self.token_exchange = token_exchange or default_token_exchange
         self.profile_fetch = profile_fetch or default_profile_fetch
@@ -319,6 +320,7 @@ class Bridge:
         self.smapi_cache, self.smapi_lock = (0, '', None), threading.Lock()
         self.details, self.known_ips = {}, {}
         self.spotify_pending = None
+        self.spotify_generation = 0
         self.spotify_folder_pending = None
         self.spotify_factory = spotify_factory
         self.folder_factory = folder_factory
@@ -547,13 +549,19 @@ class Bridge:
         menu choice are set aside in the config and come back when it is chosen again; a source
         chosen for the first time shows its Sonos speakers."""
         if source not in SOURCES: raise ApiError(400, 'Choose Home Assistant or Sonos.')
-        current = self.source()
-        if source == current: return {'applied': False, 'message': 'The controller already uses %s.' % SOURCES[source]}
+        unchanged = {'applied': False, 'message': 'The controller already uses %s.' % SOURCES[source]}
+        if source == self.source(): return unchanged
         listing = self.listing(source)
         platforms = self.platforms() if source == 'ha' else {}
         defaults = [key for key in listing if source == 'sonos' or platforms.get(key) == 'sonos'][:MAX_SLOTS]
 
+        current = None
         def change(config):
+            nonlocal current
+            # Discovery can overlap another switch. Stash only the source
+            # that owns the rooms in this locked snapshot.
+            current = self.source(config)
+            if current == source: return
             # Remember the outgoing rooms' slots, so the new source's speakers take unused ones
             # and every speaker keeps its player identity on the controller across switches.
             slots = config.setdefault('player_slots', {})
@@ -576,11 +584,15 @@ class Bridge:
                 else: config.pop('music_menu', None)
                 self.apply_rooms(config, [{'key': key} for key in defaults], None, source, listing, platforms)
 
-        self.update_config(change)
-        if source == 'ha': self.connect_ha()
-        elif self.ha: self.ha.close(); self.ha = None
-        self.log({'event': 'source-switched', 'from': current, 'to': source})
-        return self.reload_players()
+        # Keep connection changes in commit order without holding the file
+        # lock while waiting for the outgoing HA client to stop.
+        with self.source_lock:
+            self.update_config(change)
+            if current == source: return unchanged
+            if source == 'ha': self.connect_ha()
+            elif self.ha: self.ha.close(); self.ha = None
+            self.log({'event': 'source-switched', 'from': current, 'to': source})
+            return self.reload_players()
 
     # Sonos -------------------------------------------------------------------------
     def sonos_hosts(self, config=None):
@@ -803,10 +815,13 @@ class Bridge:
         if not isinstance(wanted, list): raise ApiError(400, 'Expected a list of rooms.')
         if len(wanted) > MAX_SLOTS: raise ApiError(400, 'The controller can show at most %d speakers.' % MAX_SLOTS)
         source = self.source()
+        stale = 'The speaker source changed. Refresh the speaker list and try again.'
+        if payload.get('source', source) != source: raise ApiError(409, stale)
         listing, platforms = self.listing(source), self.platforms() if source == 'ha' else {}
         library = payload.get('library', payload.get('library_entity')) or None
         airplay_settings = payload.get('airplay_settings')
         def apply_all(config):
+            if self.source(config) != source: raise ApiError(409, stale)
             self.apply_rooms(config, wanted, library, source, listing, platforms)
             if airplay_settings is not None:
                 apply_airplay_settings(config, airplay_settings)
@@ -857,7 +872,8 @@ class Bridge:
         if freq is None: raise ApiError(400, 'Choose channel 1, 6 or 11.')
         if self.pairing_status().get('running'):
             raise ApiError(409, 'Wait for pairing to finish before changing the channel.')
-        with self.config_lock, self._pair_lock('Wait for pairing to finish before changing the channel.'):
+        with (self.config_lock, self._pair_lock('Wait for pairing to finish before changing the channel.'),
+              state_transaction(self.state_path)):
             state = self.state()
             if not state.get('household') or state.get('freq') not in FREQ_CHANNEL:
                 raise ApiError(400, 'The bridge has not created its household yet. Start the bridge first.')
@@ -958,26 +974,26 @@ class Bridge:
         for record in records:
             record.pop('name', None)
         with self.config_lock, self._pair_lock():
-            existing = self.state()
-            bssid = self.local_bssid(existing_state=existing, imported_data=data)
-            uuid = 'RINCON_' + bssid.replace(':', '').upper() + '01400'
-            try:
-                existing_controllers = bool(controller_records(existing))
-            except (ValueError, TypeError):
-                existing_controllers = False
-            same_household = existing.get('household') == household and existing_controllers
-            if same_household:
-                merged = True
-                new_state = normalize_state({**existing, 'bssid': bssid, 'uuid': uuid, 'freq': freq,
-                                             'household': household})
-                for record in records:
-                    new_state = merge_controller(new_state, record)
-            else:
-                merged = False
-                new_state = normalize_state({'bssid': bssid, 'uuid': uuid, 'freq': freq,
-                                             'household': household, 'controllers': records})
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            write_json(self.state_path, new_state, mode=0o600)
+            with state_transaction(self.state_path):
+                existing = self.state()
+                bssid = self.local_bssid(existing_state=existing, imported_data=data)
+                uuid = 'RINCON_' + bssid.replace(':', '').upper() + '01400'
+                try:
+                    existing_controllers = bool(controller_records(existing))
+                except (ValueError, TypeError):
+                    existing_controllers = False
+                same_household = existing.get('household') == household and existing_controllers
+                if same_household:
+                    merged = True
+                    new_state = normalize_state({**existing, 'bssid': bssid, 'uuid': uuid, 'freq': freq,
+                                                 'household': household})
+                    for record in records:
+                        new_state = merge_controller(new_state, record)
+                else:
+                    merged = False
+                    new_state = normalize_state({'bssid': bssid, 'uuid': uuid, 'freq': freq,
+                                                 'household': household, 'controllers': records})
+                write_json(self.state_path, new_state, mode=0o600)
             if names:
                 def update_names(config):
                     profiles = config.get('controllers')
@@ -1018,7 +1034,7 @@ class Bridge:
         except ValueError: raise ApiError(400, 'Choose a valid controller.') from None
         busy = 'Wait for pairing to finish before forgetting a controller.'
         if self.pairing_status().get('running'): raise ApiError(409, busy)
-        with self.config_lock, self._pair_lock(busy):
+        with self.config_lock, self._pair_lock(busy), state_transaction(self.state_path):
             try:
                 changed = remove_controller(self.state(), mac)
             except LookupError:
@@ -1340,6 +1356,9 @@ class Bridge:
             self.log({'event': 'web-bridge-update-failed', 'error': repr(error)})
             with self.bridge_update_lock:
                 self.bridge_update_job.update(status='failed', error=(str(error) or 'Bridge update failed.')[:256])
+        finally:
+            # Manual updates have a single participant and no coordinator to retire the job.
+            updater.discard(token)
 
     def component_inventory(self, config, mac, runtime=None):
         """Configured rooms plus current About components; keep unavailable saved choices."""
@@ -1500,11 +1519,15 @@ class Bridge:
 
     def spotify(self):
         from spotify_auth import DEFAULT_REDIRECT_URI, status
+        from spotify_client import grant_id
         from spotify_folders import FOLDER_CLIENT_ID
         settings, token_file = self.spotify_settings()
         client_id = settings.get('client_id', '')
         authorized = bool(client_id) and status(client_id, token_file).get('authorized', False)
-        account = self.data.values.get('spotify_account') if authorized else None
+        grant = grant_id(client_id, token_file) if authorized else None
+        with self.data.lock:
+            account = self.data.values.get('spotify_account') if grant and grant == self.data.values.get('spotify_grant') else None
+        pending = self.spotify_pending
         playback_token = resolve(self.config_path, (settings.get('folders') or {}).get('token_file'),
                                  'spotify-folders-token.json')
         playback_status = status(FOLDER_CLIENT_ID, playback_token)
@@ -1515,7 +1538,7 @@ class Bridge:
                 'autoplay': settings.get('autoplay') is True,
                 'autoplay_connected': playback_status.get('authorized', False)
                                       and 'streaming' in playback_status.get('scopes', ()),
-                'signing_in': bool(self.spotify_pending and self.spotify_pending['expires'] > time.time())}
+                'signing_in': bool(pending and pending['expires'] > time.time())}
 
     def spotify_resources(self):
         """Reuse the read-only library reader; config changes replace its background worker."""
@@ -1663,6 +1686,8 @@ class Bridge:
     def spotify_library(self):
         from spotify_client import SpotifyError
         client, provider = self.spotify_resources()
+        grant = getattr(client, 'grant_id', lambda: None)
+        initial = grant()
         playlists, error, offset = [], None, 0
         try:
             for _ in range(20):
@@ -1679,6 +1704,8 @@ class Bridge:
         except SpotifyError as failure:
             error = 'Spotify playlists could not be loaded. Check sign-in or try again shortly.'
             self.log({'event': 'spotify-menu-library-failed', 'status': failure.status})
+        if initial != grant():
+            playlists, error = [], 'Spotify sign-in changed. Reload the library.'
         return {'folders': provider.get_tree(), 'playlists': playlists,
                 'folder_status': provider.status(), 'playlist_error': error}
 
@@ -1698,15 +1725,21 @@ class Bridge:
     def spotify_folders_refresh(self):
         from spotify_client import SpotifyError
         _, provider = self.spotify_resources()
-        try: tree = provider.refresh(force=True)
+        try: provider.refresh(force=True)
         except SpotifyError:
-            return {'folder_status': provider.status(), 'folders': provider.get_tree(),
-                    'refreshed': False, 'message': 'Folder refresh failed. The last complete library is still available.'}
-        return {'folder_status': provider.status(), 'folders': tree, 'refreshed': True, 'message': 'Spotify folders refreshed.'}
+            tree = provider.get_tree()
+            return {'folder_status': provider.status(), 'folders': tree, 'refreshed': False,
+                    'message': ('Folder refresh failed. The last complete library is still available.' if tree else
+                                'Folder refresh failed. Check your Spotify sign-in and try again.')}
+        return {'folder_status': provider.status(), 'folders': provider.get_tree(), 'refreshed': True, 'message': 'Spotify folders refreshed.'}
 
     def spotify_folder_snapshot(self):
         _, provider = self.spotify_resources()
         return {'folder_status': provider.status(), 'folders': provider.get_tree()}
+
+    def _spotify_folder_destination(self):
+        settings, _ = self.spotify_settings()
+        return resolve(self.config_path, (settings.get('folders') or {}).get('token_file'), 'spotify-folders-token.json')
 
     def spotify_folders_begin(self):
         from spotify_auth import AUTHORIZE_ENDPOINT, pkce_pair
@@ -1714,7 +1747,9 @@ class Bridge:
         verifier, challenge = pkce_pair()
         pending = {'verifier': verifier, 'state': secrets.token_urlsafe(24), 'redirect_uri': FOLDER_REDIRECT_URI,
                    'client_id': FOLDER_CLIENT_ID, 'expires': time.time() + SPOTIFY_SIGN_IN_TTL}
-        with self.spotify_resource_lock: self.spotify_folder_pending = pending
+        with self.spotify_resource_lock:
+            pending['token_file'] = self._spotify_folder_destination()
+            self.spotify_folder_pending = pending
         return {'url': AUTHORIZE_ENDPOINT + '?' + urllib.parse.urlencode({
             'response_type': 'code', 'client_id': FOLDER_CLIENT_ID, 'redirect_uri': FOLDER_REDIRECT_URI,
             'state': pending['state'], 'scope': ' '.join(FOLDER_SCOPES),
@@ -1743,8 +1778,9 @@ class Bridge:
             if len(codes) != 1 or not 0 < len(codes[0]) <= 8192:
                 raise ApiError(400, 'Paste the whole address containing code and state.')
             self.spotify_folder_pending = None  # one use, including failed exchanges
-            settings, _ = self.spotify_settings()
-            token_file = resolve(self.config_path, (settings.get('folders') or {}).get('token_file'), 'spotify-folders-token.json')
+            token_file = self._spotify_folder_destination()
+            if pending['token_file'] != token_file:
+                raise ApiError(400, 'Folder settings changed. Start again with Connect Spotify folders.')
             try:
                 with folder_token_lock(token_file):
                     self.token_exchange(pending, codes[0], token_file)
@@ -1789,7 +1825,11 @@ class Bridge:
                 settings['mode'] = mode
             if 'autoplay' in payload:
                 settings['autoplay'] = payload['autoplay']
-        self.update_config(change)
+        with self.spotify_resource_lock:
+            current, _ = self.spotify_settings()
+            self.update_config(change)
+            if current.get('client_id', '') != client_id:
+                self._invalidate_spotify_login()
         if live_preference_only:
             # The provider reads this flag in place. Restarting its player
             # process would discard the currently playing continuation session.
@@ -1797,47 +1837,80 @@ class Bridge:
                     'Autoplay controls what follows your queued music.'}
         return self.reload_players()
 
+    def _invalidate_spotify_login(self):
+        self.spotify_pending = self.spotify_folder_pending = None
+        self.spotify_generation += 1
+        self.data.update(spotify_account=None, spotify_grant=None)
+
+    def _spotify_destination(self):
+        from spotify_auth import DEFAULT_REDIRECT_URI
+        settings, token_file = self.spotify_settings()
+        return settings.get('client_id', ''), settings.get('redirect_uri', DEFAULT_REDIRECT_URI), token_file
+
     def spotify_begin(self):
-        from spotify_auth import DEFAULT_REDIRECT_URI, authorization_url, pkce_pair
-        settings, _ = self.spotify_settings()
-        client_id = settings.get('client_id')
-        if not client_id: raise ApiError(400, 'Save your Spotify Client ID first.')
-        verifier, challenge = pkce_pair()
-        state = secrets.token_urlsafe(24)
-        redirect_uri = settings.get('redirect_uri', DEFAULT_REDIRECT_URI)
-        self.spotify_pending = {'verifier': verifier, 'state': state, 'redirect_uri': redirect_uri,
-                                'client_id': client_id, 'expires': time.time() + SPOTIFY_SIGN_IN_TTL}
+        from spotify_auth import authorization_url, pkce_pair
+        with self.spotify_resource_lock:
+            client_id, redirect_uri, token_file = self._spotify_destination()
+            if not client_id: raise ApiError(400, 'Save your Spotify Client ID first.')
+            verifier, challenge = pkce_pair()
+            state = secrets.token_urlsafe(24)
+            self.spotify_generation += 1
+            self.spotify_pending = {'verifier': verifier, 'state': state, 'redirect_uri': redirect_uri,
+                                    'client_id': client_id, 'expires': time.time() + SPOTIFY_SIGN_IN_TTL,
+                                    'token_file': token_file, 'generation': self.spotify_generation}
         return {'url': authorization_url(client_id, redirect_uri, state, challenge)}
 
-    def spotify_finish(self, pasted):
-        pending = self.spotify_pending
-        if not pending or pending['expires'] < time.time():
+    def _check_spotify_login(self, pending):
+        if (not pending or pending['expires'] <= time.time() or pending['generation'] != self.spotify_generation
+                or self._spotify_destination() != (pending['client_id'], pending['redirect_uri'], pending['token_file'])):
             raise ApiError(400, 'Start again with Sign in to Spotify; that sign-in expired.')
-        query = urllib.parse.urlsplit((pasted or '').strip()).query or (pasted or '').strip().lstrip('?')
-        values = urllib.parse.parse_qs(query)
-        if values.get('error'):
+
+    def spotify_finish(self, pasted):
+        from spotify_client import read_token_file, token_file_lock, write_token_file
+        with self.spotify_resource_lock:
+            pending = self.spotify_pending
+            self._check_spotify_login(pending)
+            if not isinstance(pasted, str) or len(pasted) > 16384:
+                raise ApiError(400, 'Paste the whole address from Spotify.')
+            try: query = urllib.parse.urlsplit(pasted.strip()).query or pasted.strip().lstrip('?')
+            except ValueError: raise ApiError(400, 'Paste the whole address from Spotify.') from None
+            values = urllib.parse.parse_qs(query, keep_blank_values=True)
+            codes, states = values.get('code', []), values.get('state', [])
+            matches = len(states) == 1 and hmac.compare_digest(states[0].encode('utf-8'), pending['state'].encode('ascii'))
+            if values.get('error'):
+                if matches:
+                    self.spotify_pending = None
+                raise ApiError(400, 'Spotify reports that access was declined.')
+            if len(codes) != 1 or not codes[0] or len(states) != 1:
+                raise ApiError(400, 'Paste the whole address from the page Spotify sent you to. It contains "code=".')
+            if not matches:
+                raise ApiError(400, 'That address is from a different sign-in. Start again with Sign in to Spotify.')
             self.spotify_pending = None
-            raise ApiError(400, 'Spotify reports that access was declined.')
-        codes, states = values.get('code', []), values.get('state', [])
-        if len(codes) != 1 or len(states) != 1:
-            raise ApiError(400, 'Paste the whole address from the page Spotify sent you to. It contains "code=".')
-        if not hmac.compare_digest(states[0].encode('utf-8'), pending['state'].encode('ascii')):
-            raise ApiError(400, 'That address is from a different sign-in. Start again with Sign in to Spotify.')
-        _, token_file = self.spotify_settings()
-        self.token_exchange(pending, codes[0], token_file)
-        self.spotify_pending = None
-        try: account = self.profile_fetch(pending['client_id'], token_file)
-        except Exception as error:
-            self.log({'event': 'spotify-profile-failed', 'error': repr(error)}); account = None
-        self.data.update(spotify_account=account)
+
+        # Do slow network operations outside the lock. A concurrent sign-out,
+        # config edit or new login must be able to supersede this exchange.
+        with tempfile.TemporaryDirectory(prefix='spotify-login-') as directory:
+            staged = Path(directory) / 'token.json'
+            self.token_exchange(pending, codes[0], staged)
+            try: account = self.profile_fetch(pending['client_id'], staged)
+            except Exception as error:
+                self.log({'event': 'spotify-profile-failed', 'error': repr(error)}); account = None
+            token = read_token_file(staged, pending['client_id'])
+            token['grant_id'] = secrets.token_hex(32)
+            with self.spotify_resource_lock, token_file_lock(pending['token_file']), self.config_lock:
+                self._check_spotify_login(pending)
+                write_token_file(pending['token_file'], token)
+                self.data.update(spotify_account=account, spotify_grant=token['grant_id'])
         self.log({'event': 'spotify-signed-in'})
         return {'message': 'Signed in to Spotify.'}
 
     def spotify_sign_out(self):
         from spotify_client import token_file_lock, write_token_file
-        settings, token_file = self.spotify_settings()
-        with token_file_lock(token_file): write_token_file(token_file, {'client_id': settings.get('client_id', ''), 'authorization_required': True})
-        self.data.update(spotify_account=None)
+        with self.spotify_resource_lock:
+            settings, token_file = self.spotify_settings()
+            self._invalidate_spotify_login()
+            with token_file_lock(token_file):
+                write_token_file(token_file, {'client_id': settings.get('client_id', ''), 'authorization_required': True})
         self.log({'event': 'spotify-signed-out'})
         return {'message': 'Signed out of Spotify.'}
 
@@ -2057,6 +2130,7 @@ def row(key, source_name, custom_name, shown, custom_icon, entity=None, simulate
             'missing': missing, 'state': state, 'playing': playing, 'sub': sub, 'platform': platform, 'sonos': sonos,
             'airplay': bool(airplay),
             'airplay_running': bool(airplay_device and airplay_device.get('running')),
+            'airplay_error': (airplay_device.get('error') or '') if isinstance(airplay_device, dict) else '',
             'airplay_session': airplay_session}
 
 

@@ -53,7 +53,9 @@ class BridgeUpdateCoordinator:
     required UDN has sent REBOOT, then persists the resulting common version.
     """
     def __init__(self, on_complete, state_path=None, offer_ttl=900, cooldown=30, clock=time.time,
-                 compatibility_valid=lambda mac, token, player=None: False):
+                 compatibility_valid=lambda mac, token, player=None: False,
+                 activate=None, discard=None):
+        self.activate, self.discard = activate, discard
         self.on_complete, self.state_path = on_complete, Path(state_path) if state_path else None
         self.offer_ttl, self.cooldown, self.clock = offer_ttl, cooldown, clock
         self.compatibility_valid = compatibility_valid
@@ -121,7 +123,7 @@ class BridgeUpdateCoordinator:
             self.offers = value['controllers']
             for offer in self.offers.values():
                 if offer['status'] in ('accepted', 'downloading', 'installing', 'restarting', 'completing'):
-                    offer.update(status='failed', error='The update was interrupted by a bridge restart.')
+                    self._interrupted(offer)
         except FileNotFoundError:
             return
         except (OSError, ValueError, TypeError, RecursionError, OverflowError):
@@ -347,6 +349,15 @@ class BridgeUpdateCoordinator:
             offer['restart_at'] = max(offer.get('restart_at', 0), self.clock() + min(120, max(0, delay)))
             required = offer['accepted'] if offer['kind'] == 'controller-compatibility' else offer['players']
             if all(offer['states'].get(p) == 'rebooted' for p in required):
+                if self.activate and not offer.get('stub', True):
+                    try:
+                        self.activate(offer, max(0, offer['restart_at'] - self.clock()) + 5)
+                    except Exception as error:
+                        self._fail(offer, str(error))
+                        raise UpdateTransportError(str(error)) from error
+                    self._discard(offer)
+                    offer['activated'] = True
+                    offer['expires_at'] = max(offer['expires_at'], offer['restart_at'] + 5)
                 offer['status'] = 'restarting'
                 self.timer = threading.Timer(max(0, offer['restart_at'] - self.clock()),
                                              self._complete, args=(mac, token))
@@ -390,8 +401,22 @@ class BridgeUpdateCoordinator:
                 if offer and offer.get('token') == token and offer.get('status') not in ('cancelled', 'failed'):
                     self._fail(offer, str(error))
 
+    def _discard(self, offer):
+        if self.discard and not offer.get('stub', True):
+            self.discard(offer['token'])
+
+    def _interrupted(self, offer, message='The update was interrupted by a bridge restart.'):
+        if offer.get('activated') is True and not offer.get('stub', True):
+            # Activation and restart handoff already committed. A player
+            # reload can only interrupt the simulated discovery notification.
+            self.installed_version = offer['target_version']
+            offer.update(status='completed', completed_at=self.clock(), percent=100)
+        else:
+            offer.update(status='failed', error=str(message)[:256])
+
     def _fail(self, offer, message):
-        offer.update(status='failed', error=str(message)[:256])
+        self._discard(offer)
+        self._interrupted(offer, message)
         if self.active == offer['token']:
             self.active = None
         self._save()
@@ -408,9 +433,10 @@ class BridgeUpdateCoordinator:
             offer = self.offers.get(normalize_mac(mac))
             if not offer or (token is not None and offer['token'] != token):
                 return
-            if offer['status'] in ('completed', 'failed', 'cancelled', 'completing'):
+            if offer.get('activated') or offer['status'] in ('completed', 'failed', 'cancelled', 'completing'):
                 return
             offer['status'] = 'cancelled'
+            self._discard(offer)
             if self.active == offer['token']:
                 self.active = None
             self._save()

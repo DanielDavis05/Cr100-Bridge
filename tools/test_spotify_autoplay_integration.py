@@ -31,7 +31,9 @@ class Connect:
     def prepare(self):
         self.calls.append(('prepare',))
 
-    def play_track(self, base, uri):
+    def play_track(self, base, uri, *, before_play=None):
+        if before_play:
+            before_play()
         self.calls.append(('play_track', base, uri))
         self.player.uri, self.player.uri_metadata = 'x-sonos-vli:finite-test-session', ''
         self.player.transport, self.player.position, self.player.track_number = 'PLAYING', '0:00:00', 1
@@ -96,6 +98,8 @@ class AutoplayRouting(unittest.TestCase):
             '<InstanceID>0</InstanceID><CurrentURI>%s</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>'
             % html.escape(self.wire(uri)))
         self.assertEqual(status, 200, body)
+        if self.speaker.uri.startswith('x-rincon-queue:'):
+            self.speaker.play_track_metadata(FakeClient.names[uri], 'Artist', duration='0:01:40')
 
     def enqueue(self, uri, metadata='', as_next=False):
         status, body = soap(self.player, AVT, 'AVTransport', 'AddURIToQueue',
@@ -115,12 +119,34 @@ class AutoplayRouting(unittest.TestCase):
         self.tick(run, '0:00:00', 'PAUSED_PLAYBACK')
         self.tick(run, '0:00:00', 'PAUSED_PLAYBACK')
 
-    def test_on_starts_finite_connect_outside_queue_off_uses_exact_legacy_native_encoding(self):
+    def test_repeat_one_blocks_continuation_and_remains_available_on_recommendations(self):
         self.play()
-        self.assertEqual(self.speaker.queue, [])
-        self.assertEqual(self.speaker.uri, 'x-sonos-vli:finite-test-session')
-        self.assertEqual([c[2] for c in self.connection.calls if c[0] == 'play_track'], [SEED])
-        self.assertEqual(calls(self.speaker, 'AddURIToQueue'), [])
+        run = next(iter(self.policy.runs.values()))
+        def avt(action, args=''):
+            status, body = soap(self.player, AVT, 'AVTransport', action, '<InstanceID>0</InstanceID>' + args)
+            self.assertEqual(status, 200, body)
+            return body
+        avt('SetPlayMode', '<NewPlayMode>REPEAT_ONE</NewPlayMode>')
+        self.finish(run)
+        self.assertEqual(self.speaker.play_mode, 'REPEAT_ONE')
+        self.assertFalse(any(c[0] == 'play_track' for c in self.connection.calls))
+        avt('SetPlayMode', '<NewPlayMode>NORMAL</NewPlayMode>')
+        self.finish(run)
+        self.assertEqual(run.mode, 'native')
+        avt('SetPlayMode', '<NewPlayMode>REPEAT_ONE</NewPlayMode>')
+        self.assertEqual(field(avt('GetTransportSettings'), 'PlayMode'), 'REPEAT_ONE')
+        self.finish(run)
+        self.assertEqual([c[2] for c in self.connection.calls if c[0] == 'play_track'], [NEXT, NEXT])
+        self.assertEqual(len(self.speaker.queue), 1)
+
+    def test_single_is_one_native_row_with_either_preference(self):
+        self.play()
+        self.assertEqual(len(self.speaker.queue), 1)
+        self.assertEqual(self.speaker.uri, 'x-rincon-queue:' + KITCHEN + '#0')
+        self.assertEqual(self.connection.calls, [])
+        self.finish(next(iter(self.policy.runs.values())))
+        self.assertEqual([c[2] for c in self.connection.calls if c[0] == 'play_track'], [NEXT])
+        self.assertEqual(len(self.speaker.queue), 1)
         native_calls, catalogue_calls = copy.deepcopy(self.connection.calls), list(self.client.calls)
         self.enabled = False
         self.play()
@@ -137,22 +163,24 @@ class AutoplayRouting(unittest.TestCase):
     def test_provider_add_reaches_actual_policy_once_without_generic_duplicate(self):
         self.play()
         run = next(iter(self.policy.runs.values()))
+        self.finish(run)  # now on a recommendation with the seed retained in Q:0
         with patch.object(self.policy, 'queue_added', wraps=self.policy.queue_added) as added, \
                 patch.object(self.policy, 'after_action', wraps=self.policy.after_action) as after:
-            body = self.enqueue(self.wire(NEXT), as_next=True)
-        self.assertEqual(field(body, 'FirstTrackNumberEnqueued'), '1')
+            body = self.enqueue(self.wire(SEED), as_next=True)
+        self.assertEqual(field(body, 'FirstTrackNumberEnqueued'), '2')
         added.assert_called_once()
-        self.assertEqual(added.call_args.args[1], NEXT)
+        self.assertEqual(added.call_args.args[1], SEED)
         self.assertTrue(added.call_args.kwargs['as_next'])
         after.assert_not_called()
-        self.assertEqual(run.queue, [NEXT.replace(':', '%3a')])
+        self.assertEqual(run.queue, [SEED.replace(':', '%3a')] * 2)
         self.assertEqual(self.speaker.uri, 'x-sonos-vli:finite-test-session')
         self.assertEqual(self.speaker.transport, 'PLAYING')
-        self.assertEqual([c[2] for c in self.connection.calls if c[0] == 'play_track'], [SEED])
+        self.assertEqual([c[2] for c in self.connection.calls if c[0] == 'play_track'], [NEXT])
 
     def test_native_library_add_has_priority_at_actual_policy_boundary_and_foreign_tail_stops(self):
         self.play()
         run = next(iter(self.policy.runs.values()))
+        self.finish(run)  # now on a recommendation with the seed retained in Q:0
         status, body = browse(self.player, 'A:TRACKS')
         self.assertEqual(status, 200, body)
         metadata = field(body, 'Result')
@@ -160,21 +188,21 @@ class AutoplayRouting(unittest.TestCase):
         with patch.object(self.policy, 'after_action', wraps=self.policy.after_action) as after:
             self.enqueue(LIBRARY, metadata)
         after.assert_called_once()
-        self.assertEqual(run.queue, [LIBRARY])
+        self.assertEqual(run.queue, [SEED.replace(':', '%3a'), LIBRARY])
         self.assertEqual(self.speaker.uri, 'x-sonos-vli:finite-test-session')
         self.finish(run)
         self.assertEqual(self.speaker.uri, 'x-rincon-queue:' + KITCHEN + '#0')
-        self.assertEqual(self.speaker.track_number, 1)
+        self.assertEqual(self.speaker.track_number, 2)
         self.assertEqual(self.speaker.transport, 'PLAYING')
-        self.assertEqual([c[2] for c in self.connection.calls if c[0] == 'play_track'], [SEED])
+        self.assertEqual([c[2] for c in self.connection.calls if c[0] == 'play_track'], [NEXT])
         self.speaker.play_track_metadata('Explicit library song', 'Library artist', duration='0:01:40')
         self.finish(run)
         self.assertTrue(run.foreign)
         self.assertTrue(run.cancelled.is_set())
         self.assertTrue(self.enabled)
         self.assertEqual(self.speaker.transport, 'PAUSED_PLAYBACK')
-        self.assertEqual(self.speaker.queue[0][0], LIBRARY)  # retained history is not replayed
-        self.assertEqual([c[2] for c in self.connection.calls if c[0] == 'play_track'], [SEED])
+        self.assertEqual(self.speaker.queue[1][0], LIBRARY)  # retained history is not replayed
+        self.assertEqual([c[2] for c in self.connection.calls if c[0] == 'play_track'], [NEXT])
 
 
 if __name__ == '__main__':

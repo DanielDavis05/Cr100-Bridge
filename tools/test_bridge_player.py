@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for bridge-owned playback routes (Connect preferred, relay fallback)."""
 import sys
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -316,13 +317,64 @@ class ConnectControl(unittest.TestCase):
             self.assertLess(player.position(), 1)                  # a new track: clock restarted
             self.assertIn('next', player.capabilities())
             plays = len(connect.plays)
+            state = SimpleNamespace(track=SimpleNamespace(uri=track(4).ref, metadata={'title': 'Related Song'}),
+                                    next_tracks=[], prev_tracks=[], queue_revision='revision')
+            cluster = SimpleNamespace(active_device_id='different', player_state=state)
+            connect.queue_state = lambda: cluster
+            connect.queue_command = mock.Mock()
+            with self.assertRaises(BackendError): player.enqueue(track(9).ref, 'music')
+            self.assertEqual(len(player.queue), 3)
+            connect.queue_command.assert_not_called()
+            cluster.active_device_id = RECEIVER
             player.enqueue('spotify:track:%022d' % 9, 'music')     # Add to Queue does not interrupt
             self.assertEqual(len(connect.plays), plays)
             self.assertEqual(player.queue.numbers(), (3, 4))
+            args, kwargs = connect.queue_command.call_args
+            self.assertEqual(args, (RECEIVER, 'set_queue'))
+            self.assertEqual(kwargs['queue_revision'], 'revision')
+            self.assertEqual(kwargs['next_tracks'][0]['uri'], track(9).ref)
             player.select(4)                                       # Play Now does
             self.assertEqual(connect.plays[-1][2], 3)
             player.play()                                          # ...and its Play adds no restart
             self.assertEqual(len(connect.plays), plays + 1)
+
+    def test_remove_one_duplicate_during_connect_autoplay_after_restart(self):
+        import json
+        connect, speaker = FakeConnect(), FakeSpeaker()
+        playback = service(connect, FakeStreamer(), {'room': URL}, autoplay=lambda: True)
+        player = playback.player('room', speaker)
+        player.replace('spotify:album:a', 'album')
+        speaker.state.update(state='playing', source='SPOTIFY', title='Track 3')
+        self.assertTrue(player.active)
+        speaker.state.update(title='Related Song')
+        state = SimpleNamespace(track=SimpleNamespace(uri=track(4).ref, metadata={'title': 'Related Song'}),
+                                next_tracks=[], prev_tracks=[], queue_revision='rev')
+        connect.queue_state = lambda: SimpleNamespace(active_device_id=RECEIVER, player_state=state)
+        connect.queue_command = mock.Mock()
+        duplicate = track(9)
+        player.enqueue_entries([duplicate, duplicate])
+        added = connect.queue_command.call_args.kwargs['next_tracks']
+        self.assertNotEqual(added[0]['uid'], added[1]['uid'])
+        restored = playback.player('restored', speaker)
+        restored.restore(json.loads(json.dumps(player.export())))
+        state.next_tracks = [SimpleNamespace(**row) for row in added]
+        with mock.patch('spotify_up_next.set_up_next') as update:
+            restored.remove(4)
+            self.assertEqual(update.call_args.args[-1], [state.next_tracks[1]])
+        self.assertEqual(len(restored.queue), 4)
+
+    def test_connect_never_arms_a_finite_context_or_changes_repeat_on_failure(self):
+        self.player.service.autoplay = lambda: True
+        self.assertIsNone(self.player.autoplay_status())
+        self.player.replace('spotify:album:a', 'album')
+        self.assertEqual(self.player.autoplay_status(), 'armed')
+        self.player.set_mode(False, 'one')
+        self.assertIsNone(self.player.autoplay_status())
+        with mock.patch.object(self.connect, 'command', side_effect=BackendError('rejected')):
+            with self.assertRaises(BackendError):
+                self.player.set_mode(True, 'all')
+        self.assertEqual(self.player.queue.repeat, 'one')
+        self.assertFalse(self.player.queue.shuffle)
 
     def test_autoplay_status_follows_the_queue_and_tracks_past_it(self):
         connect, speaker = FakeConnect(), FakeSpeaker()
@@ -338,7 +390,7 @@ class ConnectControl(unittest.TestCase):
             speaker.state.update(title='Artist - Track 2', artist='Artist')  # back on the queue
             self.assertEqual(player.autoplay_status(), 'armed')
 
-    def test_relay_route_never_reports_autoplay(self):
+    def test_relay_without_recommendation_provider_does_not_report_autoplay(self):
         speaker = FakeSpeaker()
         player = service(None, FakeStreamer(), {}, autoplay=lambda: True).player('room', speaker)
         player.replace('spotify:album:%022d' % 1, 'album')
@@ -388,6 +440,148 @@ class ConnectControl(unittest.TestCase):
         url, uris, index, position, *_ = self.connect.plays[-1]
         self.assertEqual((len(uris), index, position), (4, 1, 42000))
 
+    def report(self, n=1, position=27):
+        self.speaker.state.update(state='playing', source='SPOTIFY', title=track(n).title, position=position)
+        self.assertTrue(self.player.active)
+
+    def test_remove_current_uses_old_occurrence_before_edit(self):
+        for row, index in [(1, 0), (2, 1), (3, 1)]:
+            with self.subTest(row=row):
+                self.speaker.state.update(title='')
+                self.player.replace('spotify:album:a', 'album')
+                self.report(row)
+                self.player.remove(row)
+                self.assertEqual(self.connect.plays[-1][1:4],
+                                 ([track(i).ref for i in (1, 2, 3) if i != row], index, 0))
+                self.assertEqual(self.player.queue.numbers(), (index + 1, 2))
+                self.assertEqual(self.player.track()[0], self.player.queue.current.title)
+
+    def test_remove_duplicate_preserves_selected_occurrence(self):
+        with mock.patch.object(self.player.service.sources, 'expand', return_value=[track(1), track(2), track(1)]):
+            self.player.replace('spotify:album:a', 'album')
+        self.player.select(3)
+        self.report()
+        self.player.remove(1)
+        self.assertEqual(self.connect.plays[-1][1:4], ([track(2).ref, track(1).ref], 1, 27000))
+        self.player.remove(2)
+        self.assertEqual(self.connect.plays[-1][1:4], ([track(2).ref], 0, 0))
+        self.player.remove(1)
+        self.assertEqual(self.connect.commands[-1][1], 'pause')
+
+    def test_edit_during_autoplay_does_not_restart(self):
+        self.player.service.autoplay = lambda: True
+        self.connect.plays.clear()
+        self.player.replace('spotify:album:a', 'album')
+        self.report(3)
+        self.speaker.state.update(title='Related')
+        self.player.remove(3)
+        self.assertEqual(len(self.connect.plays), 1)
+        self.assertEqual(self.player.autoplay_status(), 'active')
+
+    def test_paused_select_survives_stale_reports_and_restart(self):
+        self.report()
+        self.player.pause()
+        self.speaker.state.update(state='paused')
+        self.player.select(3)
+        self.assertEqual(self.player.track()[0], 'Track 3')
+        self.assertEqual(self.player.position(), 0)
+        self.assertIsNone(self.player.route.uncertain)
+        restored = self.player.service.player('restored', self.speaker)
+        restored.restore(self.player.export())
+        self.assertEqual(restored.track()[0], 'Track 3')
+        self.assertEqual(len(self.connect.plays), 1)
+        restored.play()
+        self.assertEqual(self.connect.plays[-1][2:4], (2, 0))
+        self.speaker.state.update(state='playing')
+        self.assertEqual(restored.track()[0], 'Track 3')
+        self.assertEqual([cmd[1] for cmd in self.connect.commands], ['pause'])
+
+    def test_paused_append_and_remove_before_current_keep_position(self):
+        self.report(2)
+        self.player.pause()
+        self.player.enqueue('spotify:track:b', 'music')
+        self.player.remove(1)
+        self.assertEqual(self.player.track()[0], 'Track 2')
+        self.assertEqual(len(self.connect.plays), 1)
+        self.player.play()
+        self.assertEqual(self.connect.plays[-1][1:4], ([track(i).ref for i in (2, 3, 9)], 0, 27000))
+
+    def test_paused_shuffled_play_next_sends_fixed_order_then_restores_visible_order(self):
+        self.report(2)
+        self.player.set_mode(True, 'off')
+        self.player.pause()
+        self.player.enqueue('spotify:track:b', 'music', as_next=True)
+        self.assertEqual(len(self.connect.plays), 1)
+        self.player.play()
+        _, refs, offset, position, shuffle, _ = self.connect.plays[-1]
+        self.assertEqual(refs[offset:offset + 2], [track(2).ref, track(9).ref])
+        self.assertEqual(position, 27000)
+        self.assertFalse(shuffle)
+        self.assertTrue(self.player.queue.shuffle)
+        self.player.set_mode(False, 'off')
+        self.assertEqual(self.connect.plays[-1][1:3], ([track(i).ref for i in (1, 2, 9, 3)], 1))
+
+    def test_paused_remove_current_retries_rejected_play(self):
+        self.report(2)
+        self.player.pause()
+        self.player.remove(2)
+        with mock.patch.object(self.connect, 'play_list', side_effect=BackendError('rejected')):
+            with self.assertRaises(BackendError): self.player.play()
+        self.assertEqual(self.player.track()[0], 'Track 3')
+        self.player.play()
+        self.assertEqual(self.connect.plays[-1][1:4], ([track(1).ref, track(3).ref], 1, 0))
+
+    def test_rejected_replacement_preserves_active_session(self):
+        self.report(2)
+        old, route = self.player.queue, self.player.route
+        version = old.version
+        with mock.patch.object(self.connect, 'play_list', side_effect=BackendError('rejected')):
+            with self.assertRaises(BackendError): self.player.replace('spotify:track:x', 'music')
+        self.assertIs(self.player.queue, old)
+        self.assertIs(self.player.route, route)
+        self.assertEqual(old.version, version)
+        self.assertEqual(old.numbers(), (2, 3))
+        self.assertTrue(self.player.queue_selected)
+        self.player.pause()
+        self.assertEqual(self.connect.commands[-1][:2], (RECEIVER, 'pause'))
+
+    def test_unavailable_route_and_invalid_replacement_keep_working_queue(self):
+        self.report(2)
+        previous = self.player.queue.export()
+        with mock.patch.object(self.player.service.sources, 'expand', return_value=[track(1)] * 1001):
+            with self.assertRaises(ValueError): self.player.replace('spotify:album:a', 'album')
+        with mock.patch.object(self.player.service, 'connect_available', return_value=False):
+            self.speaker.url_ok = False
+            with self.assertRaises(BackendError): self.player.replace('spotify:track:x', 'music')
+        self.assertEqual(self.player.queue.export(), previous)
+        self.assertTrue(self.player.active)
+        self.assertEqual(len(self.connect.plays), 1)
+
+    def test_failed_replacement_does_not_adopt_an_existing_autoplay_title(self):
+        self.player.service.autoplay = lambda: True
+        self.connect.plays.clear()
+        self.player.replace('spotify:album:a', 'album')
+        self.report(3)
+        self.speaker.state.update(title='Single')
+        self.assertEqual(self.player.autoplay_status(), 'active')
+        with mock.patch.object(self.connect, 'play_list', side_effect=BackendError('rejected')):
+            with self.assertRaises(BackendError): self.player.replace('spotify:track:x', 'music')
+        self.assertEqual(self.player.autoplay_status(), 'active')
+        self.assertEqual(self.player.queue.numbers(), (3, 3))
+
+    def test_replacement_timeout_followed_by_confirmed_new_song(self):
+        self.player.service.autoplay = lambda: True
+        self.connect.plays.clear()
+        self.player.replace('spotify:album:a', 'album')
+        self.report()
+        with mock.patch.object(self.connect, 'play_list', side_effect=TimeoutError()):
+            with self.assertRaises(TimeoutError): self.player.replace('spotify:track:x', 'music')
+        self.assertEqual(self.player.track()[0], 'Track 1')
+        self.speaker.state.update(title='Single')
+        self.assertEqual(self.player.track()[0], 'Single')
+        self.assertEqual(self.player.queue.numbers(), (1, 1))
+        self.assertEqual(self.player.autoplay_status(), 'armed')
+
     def test_release_keeps_queue_but_not_play(self):
         self.player.release()
         self.assertFalse(self.player.active)
@@ -402,6 +596,67 @@ class RelayFeed(unittest.TestCase):
         self.player = service(None, FakeStreamer(), source=self.source).player('room', self.speaker)
         self.player.replace('spotify:album:%022d' % 1, 'album')
         self.route = self.player.route
+
+    def station(self, on_fetch=None):
+        self.player.service.autoplay = lambda: True
+        def batch(**kwargs):
+            if on_fetch: on_fetch()
+            return [track(1).ref, track(9).ref]
+        self.player.service.connect = mock.Mock()
+        self.player.service.connect.recommendation_stream.return_value.next_batch.side_effect = batch
+        self.player.select(3)
+
+    def test_relay_continues_outside_queue_and_honors_repeat_and_explicit_next(self):
+        self.station()
+        self.assertEqual(self.player.autoplay_status(), 'armed')
+        self.route.finished(self.route.segment().generation)
+        self.assertEqual(self.player.autoplay_status(), 'active')
+        self.assertEqual(self.player.track()[0], 'Single')
+        self.assertEqual(len(self.player.queue), 3)
+        self.player.set_mode(False, 'one')
+        self.assertIsNone(self.player.autoplay_status())
+        self.player.enqueue_entries([track(5)], as_next=True)
+        self.route.finished(self.route.segment().generation)
+        self.assertEqual(self.player.track()[0], 'Single')
+        self.player.next()
+        self.assertEqual(self.player.track()[0], 'Track 5')
+
+    def test_relay_repeat_all_wraps_and_repeat_one_stays_without_recommendations(self):
+        self.station()
+        self.player.set_mode(False, 'one')
+        self.route.finished(self.route.segment().generation)
+        self.assertEqual(self.player.track()[0], 'Track 3')
+        self.player.set_mode(False, 'all')
+        self.route.finished(self.route.segment().generation)
+        self.assertEqual(self.player.track()[0], 'Track 1')
+        self.player.service.connect.recommendation_stream.assert_not_called()
+
+    def test_relay_enqueue_during_lookup_wins(self):
+        self.station(lambda: self.player.enqueue_entries([track(7)]))
+        self.route.finished(self.route.segment().generation)
+        self.assertEqual(self.player.track()[0], 'Track 7')
+
+    def test_relay_shuffle_during_recommendation_cannot_replay_history(self):
+        self.station()
+        self.route.finished(self.route.segment().generation)
+        self.player.set_mode(True, 'off')
+        self.player.enqueue_entries([track(5), track(6)])
+        self.player.enqueue_entries([track(5)], as_next=True)
+        self.player.remove(5)
+        self.route.finished(self.route.segment().generation)
+        self.assertEqual(self.player.track()[0], 'Track 5')
+        self.route.finished(self.route.segment().generation)
+        self.assertEqual(self.player.track()[0], 'Track 6')
+        self.player.service.autoplay = lambda: False
+        self.assertNotIn('next', self.player.capabilities())
+        self.route.finished(self.route.segment().generation)
+        self.assertEqual(self.route.state, 'STOPPED')
+
+    def test_relay_stop_during_lookup_wins(self):
+        self.station(self.player.stop)
+        self.route.finished(self.route.segment().generation)
+        self.assertEqual(self.route.state, 'STOPPED')
+        self.assertIsNone(self.route.segment())
 
     def test_segments_follow_the_queue_and_end_after_last_track(self):
         segment = self.route.segment()
@@ -436,6 +691,37 @@ class RelayFeed(unittest.TestCase):
         self.route.disconnected()
         self.player.play()
         self.assertEqual(self.speaker.calls[-1][0], 'play_url')
+
+    def test_paused_selection_invalidates_decoder_and_resets_offset(self):
+        segment = self.route.segment()
+        self.route.progress(segment.generation, 45)
+        self.player.pause()
+        self.player.select(3)
+        self.route.finished(segment.generation)
+        self.assertEqual(self.player.transport(), 'PAUSED_PLAYBACK')
+        self.player.play()
+        self.assertEqual(self.route.segment().start, 0)
+        self.assertEqual(self.source.opened[-1], track(3).ref)
+
+    def test_relay_shuffle_play_next_precedes_random_tail(self):
+        self.player.set_mode(True, 'off')
+        self.player.replace('spotify:album:a', 'album')
+        segment = self.route.segment()
+        self.player.enqueue('spotify:track:x', 'music', as_next=True)
+        self.route.finished(segment.generation)
+        self.assertEqual(self.player.queue.current.ref, track(9).ref)
+
+    def test_relay_playing_remove_and_failed_replacement(self):
+        segment = self.route.segment()
+        self.player.remove(1)
+        self.route.finished(segment.generation)
+        self.assertEqual(self.route.segment().start, 0)
+        self.assertEqual(self.source.opened[-1], track(2).ref)
+        self.player.pause()
+        with mock.patch.object(self.speaker, 'play_url', side_effect=BackendError('rejected')):
+            with self.assertRaises(BackendError): self.player.replace('spotify:track:x', 'music')
+        self.assertEqual(self.player.transport(), 'PAUSED_PLAYBACK')
+        self.assertEqual(self.player.track()[0], 'Track 2')
 
     def test_repeated_audio_failures_stop(self):
         failures = []

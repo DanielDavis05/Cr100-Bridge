@@ -54,7 +54,9 @@ class UpdateService:
         self.offers, self.versions, self.generations, self.floors, self.availability = {}, {}, {}, {}, {}
         self.base_version = house.zp.PROFILE['sw']
         self.coordinator = BridgeUpdateCoordinator(self.bridge_completed,
-            state_path=manager.storage / 'bridge.json', compatibility_valid=self.compatibility_valid)
+            state_path=manager.storage / 'bridge.json', compatibility_valid=self.compatibility_valid,
+            activate=release_updater.activate if release_updater else None,
+            discard=release_updater.discard if release_updater else None)
         self.version = self.coordinator.installed_version or self.base_version
         if recover:
             # A service restart must never revive a controller lockout. Keep
@@ -175,7 +177,7 @@ class UpdateService:
             if command == 'DOWNLOAD':
                 self.release_updater.download(token, offer, report_progress)
             elif command == 'FLASHWRITE':
-                self.release_updater.install(token, offer, report_progress)
+                self.release_updater.install(token, offer, report_progress, defer_activation=True)
             else:
                 raise UpdateTransportError('Unknown update command')
         except UpdateTransportError:
@@ -202,8 +204,6 @@ class UpdateService:
         if offer.get('target_commit'):
             record['commit'] = offer['target_commit']
         self.house.log(record)
-        if not compatibility and not offer.get('stub', True) and self.release_updater is not None:
-            self.release_updater.schedule_restart()
 
     def compatibility_valid(self, mac, token, player=None):
         """Revalidate the live selection and visibility at every transport phase."""

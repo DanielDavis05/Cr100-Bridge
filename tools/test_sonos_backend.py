@@ -130,6 +130,16 @@ class SonosHousehold(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.patio.volume == 30))
         self.assertEqual(calls(self.kitchen, 'SetVolume'), [])
 
+    def test_equal_size_regroup_publishes_new_queue_update_id(self):
+        from test_ha_backend import Events
+        events = Events()
+        self.addCleanup(events.close)
+        self.assertEqual(self.vkitchen.state.backend.queue_token()[1:], self.vpatio.state.backend.queue_token()[1:])
+        self.assertEqual(events.subscribe(self.vpatio, '/MediaRenderer/Queue/Event'), 200)
+        before = field(events.get(), 'LastChange')
+        self.fake.regroup(PATIO, KITCHEN)
+        self.assertNotEqual(field(events.get(), 'LastChange'), before)
+
     def test_grouping_goes_through_the_players(self):
         uri = 'x-rincon:' + self.vkitchen.config.udn
         status, _ = soap(self.vpatio, AVT, 'AVTransport', 'SetAVTransportURI',
@@ -175,6 +185,18 @@ class SonosHousehold(unittest.TestCase):
         status, body = browse(self.vkitchen, 'AI:', 'BrowseMetadata')
         self.assertEqual(status, 200)
         self.assertIn('Line-In', field(body, 'Result'))
+
+    def test_forwarded_replacement_removes_old_prefix_at_confirmed_revision(self):
+        from sonos_smapi import NativeSmapiPlan
+        room = self.backend.room(KITCHEN)
+        room.add_to_queue('http://music/old-a', '')
+        room.add_to_queue('http://music/old-b', '')
+        revision = self.kitchen.queue_update
+        room.play_native_smapi(NativeSmapiPlan((QueueItem('http://music/new', ''),), False, 'Test'))
+        self.assertEqual(self.kitchen.queue, [('http://music/new', '')])
+        removal, = calls(self.kitchen, 'RemoveTrackRangeFromQueue')
+        self.assertEqual(int(removal['UpdateID']), revision + 1)
+        self.assertEqual(self.kitchen.transport, 'PLAYING')
 
     def test_music_service_items_are_queued_as_share_links(self):
         room = self.vkitchen.state.backend
@@ -576,6 +598,25 @@ class ConnectState(unittest.TestCase):
         self.assertIn('FreePBX', values['CurrentTrackMetaData'])
         self.assertIn('<upnp:albumArtURI>/art/', values['CurrentTrackMetaData'])
 
+    def test_stop_timeout_requires_positive_readback_without_replaying_stop(self):
+        for reply in ({'CurrentTransportState': 'STOPPED'}, {'CurrentTransportState': 'PLAYING'},
+                      {}, sonos_upnp.UPnPFault('GetTransportInfo')):
+            timeout = sonos_upnp.UPnPFault('Stop', detail='timed out')
+            timeout.__cause__ = TimeoutError()
+            with self.subTest(reply=reply), patch('sonos_backend.soap', side_effect=[timeout, reply]) as send:
+                if reply == {'CurrentTransportState': 'STOPPED'}:
+                    self.room.stop()
+                else:
+                    with self.assertRaisesRegex(BackendError, 'Stop failed'):
+                        self.room.stop()
+                self.assertEqual([c.args[2] for c in send.call_args_list], ['Stop', 'GetTransportInfo'])
+                self.assertEqual(send.call_args.args[0], self.speaker.base)
+                self.assertEqual(send.call_args.kwargs['timeout'], 1)
+        with patch('sonos_backend.soap', side_effect=sonos_upnp.UPnPFault('Stop', 701)) as send:
+            with self.assertRaises(BackendError):
+                self.room.stop()
+            send.assert_called_once()
+
     def test_position_reconciliation_recovers_missing_track_event_without_reentry(self):
         # A phone advances the track, but no GENA metadata event arrives.
         metadata = self.metadata('Recovered song', 'Recovered artist', 'Recovered album')
@@ -595,6 +636,49 @@ class ConnectState(unittest.TestCase):
             response['RelTime'] = '0:00:13'
             self.backend.read_position(self.speaker)
             self.assertEqual(len(notifications), 1)
+
+    def test_failed_transition_position_read_preserves_sample_and_throttles_retries(self):
+        self.speaker.position, self.speaker.position_at = 20, 49999
+        with patch('sonos_backend.time.monotonic', return_value=50000) as clock, \
+             patch('sonos_backend.soap', side_effect=[sonos_upnp.UPnPFault('GetPositionInfo'),
+                                                     {'RelTime': '0:00:04'}]) as read:
+            self.event(CurrentTrackURI='new', CurrentTrackDuration='0:00:00')
+            self.assertEqual(self.room.position(), 21)
+            self.assertEqual(self.room.position(), 21)
+            self.assertEqual(read.call_count, 1)
+            clock.return_value += sonos_backend.POSITION_TTL
+            self.assertEqual(self.room.position(), 4)
+            self.assertEqual(read.call_count, 2)
+
+    def test_no_initial_sample_does_not_interpolate_from_boot(self):
+        self.speaker.position_at = None
+        with patch('sonos_backend.soap', side_effect=sonos_upnp.UPnPFault('GetPositionInfo')):
+            self.assertEqual(self.room.position(), 0)
+
+    def test_regroup_equal_queues_notifies_once_per_coordinator_change(self):
+        patio = sonos_backend.Speaker(PATIO, 'http://127.0.0.1:1401', 'Patio')
+        patio.avt = dict(self.speaker.avt, CurrentTrackURI='different')
+        self.backend.speakers[PATIO] = patio
+        changes = []
+        self.backend.content = SimpleNamespace(queue_changed=changes.append)
+        version = self.room.queue_version()
+        changes.clear()
+        self.backend.groups = [(PATIO, [PATIO, KITCHEN])]
+        self.assertEqual(self.room.queue_version(), version + 1)
+        self.assertEqual(self.room.queue_version(), version + 1)
+        self.assertEqual(changes, [KITCHEN])
+
+    def test_signed_delta_seek_uses_current_position_and_clamps_to_track(self):
+        self.speaker.position = 90
+        with patch('sonos_backend.soap', return_value={}) as call:
+            for unit, target, expected in (
+                    ('TIME_DELTA', '-0:00:10', '0:01:20'), ('TIME_DELTA', '+0:00:10', '0:01:40'),
+                    ('TIME_DELTA', '-0:01:10', '0:00:20'), ('TIME_DELTA', '-1:00:10', '0:00:00'),
+                    ('TIME_DELTA', '0:02:00', '0:03:00'), ('REL_TIME', '0:00:10', '0:00:10')):
+                with self.subTest(unit=unit, target=target):
+                    self.room.action('AVTransport', 'Seek', {'Unit': unit, 'Target': target})
+                    call.assert_called_with(self.speaker.base, 'AVTransport', 'Seek',
+                                            [('InstanceID', 0), ('Unit', 'REL_TIME'), ('Target', expected)])
 
     def test_real_player_dlna_seek_action_enables_seek(self):
         # Exact strings read from an S1 ZP80 and an S2 player on a Spotify queue.

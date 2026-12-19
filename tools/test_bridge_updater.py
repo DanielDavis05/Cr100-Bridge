@@ -2,18 +2,21 @@
 import fcntl
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import urllib.error
 
 import bridge_updater
 import build_info
 import distribution
+import update_service
+import update_transport
 
 
 class _FakeResponse:
@@ -39,6 +42,289 @@ def _make_source_tarball(prefix='DanielDavis05-Cr100-Bridge-1234567'):
             rel = path.relative_to(distribution.ROOT)
             bundle.add(path, arcname=str(Path(prefix) / rel), recursive=False)
     return buf.getvalue()
+
+
+class ReleaseTransactionTests(unittest.TestCase):
+    """Exercise the real phase handler with in-memory streams and a fake build."""
+
+    mac = '00:0e:58:01:02:03'
+    offer = {'current_commit': 'a' * 40, 'target_commit': 'b' * 40}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.config = self.root / 'config.json'
+        self.config.write_text('{}')
+        self.bin = self.root / 'bin'
+        self.units = self.root / 'units'
+        self.old = self.root / 'old'
+        for path in (self.bin, self.units, self.old):
+            path.mkdir()
+        (self.old / build_info.STAMP).write_text(json.dumps({'commit': 'a' * 40}))
+        self.current = self.root / 'current'
+        self.current.symlink_to(self.old)
+        self.cli = self.bin / 'cr100-bridge'
+        self.cli.write_bytes(b'old cli')
+        self.cli.chmod(0o751)
+        (self.units / 'a.service').symlink_to('../old/unit')
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode='w:gz') as bundle:
+            bundle.addfile(tarfile.TarInfo('src/tools/distribution.py'))
+        self.archive = buf.getvalue()
+        self.restarted = Mock()
+        self.runner = Mock(side_effect=self.build)
+        self.updater = self.make_updater()
+        self.stages = self.updater.storage / 'bridge-staging'
+        house = Mock(controller_resolver=lambda _: self.mac, devices=lambda: [], lock=threading.Lock())
+        house.zp.PROFILE = {'sw': '34.16-37101'}
+        self.service = update_service.UpdateService(house, Mock(storage=self.updater.storage),
+            'unused', release_updater=self.updater, recover=False)
+        self.addCleanup(self.service.close)
+        self.c = self.service.coordinator
+
+    def make_updater(self):
+        updater = bridge_updater.BridgeReleaseUpdater(
+            self.config, install_root=self.root, bin_dir=self.bin, systemd_dir=self.units,
+            compatible_path=None, command_runner=self.runner, restart_callback=self.restarted,
+            opener=lambda *a, **kw: _FakeResponse(self.archive))
+        self.addCleanup(updater.close)
+        return updater
+
+    def build(self, cmd, **kwargs):
+        if '--copy' in cmd:
+            release = Path(cmd[-1])
+            (release / 'scripts').mkdir()
+            (release / 'scripts/cr100-bridge').write_bytes(b'new cli')
+            (release / 'systemd').mkdir()
+            for name in ('a.service', 'b.service'):
+                (release / 'systemd' / name).write_bytes(b'new unit')
+            (release / build_info.STAMP).write_text(json.dumps({'commit': 'b' * 40}))
+
+    def begin(self, players):
+        token = self.c.offer(self.mac, players, '34.16-37101', release=self.offer)['token']
+        for p in players:
+            self.c.begin(self.mac, p, token)
+        return token
+
+    def session(self, commands):
+        handler = object.__new__(update_transport._Upgrade)
+        handler.connection = Mock()
+        handler.server = Mock(transport=self.service.transport, players=['one', 'two'])
+        handler.client_address = ('unused', 0)
+        handler.rfile = io.BytesIO(b'HELLO\nDOWNLOAD\n' + commands)
+        handler.wfile = io.BytesIO()
+        handler.handle()
+        result = handler.wfile.getvalue()
+        self.assertIn(b'COMPLETE?phase=DOWNLOAD\n', result)
+        if b'FLASHWRITE' in commands:
+            self.assertIn(b'COMPLETE?phase=FLASHWRITE\n', result)
+        return result
+
+    def assert_unchanged(self):
+        self.assertEqual(self.current.resolve(), self.old)
+        self.assertEqual(self.updater.current_commit(), 'a' * 40)
+        self.assertEqual(self.cli.read_bytes(), b'old cli')
+        self.assertEqual(self.cli.stat().st_mode & 0o777, 0o751)
+        self.assertEqual(list(self.bin.iterdir()), [self.cli])
+        self.assertEqual(list(self.units.iterdir()), [self.units / 'a.service'])
+        self.assertEqual(os.readlink(self.units / 'a.service'), '../old/unit')
+        self.assertFalse((self.root / '.current-new').is_symlink())
+        self.assertFalse(list((self.root / 'releases').glob('release-*')))
+        self.assertFalse(list(self.stages.iterdir()))
+        self.assertFalse(self.updater._jobs)
+        self.restarted.assert_not_called()
+
+    def test_disconnect_before_last_reboot_abandons_prepared_release(self):
+        for players in (['one'], ['one', 'two']):
+            with self.subTest(players=players):
+                self.begin(players)
+                if len(players) == 2:
+                    self.session(b'FLASHWRITE\nREBOOT\n')
+                    self.assertEqual(self.current.resolve(), self.old)
+                self.session(b'FLASHWRITE\n')
+                self.assertEqual(self.c.status(self.mac)['status'], 'failed')
+                self.assert_unchanged()
+
+    def test_download_disconnect_cancel_expire_and_close(self):
+        for commands in (b'', b'CANCEL\n', b'FLASHWRITE\nCANCEL\n'):
+            self.begin(['one'])
+            self.session(commands)
+            self.assert_unchanged()
+        for end in ('expire', 'close'):
+            token = self.begin(['one'])
+            self.updater.download(token, self.offer, Mock())
+            if end == 'expire':
+                self.c.offers[self.mac]['expires_at'] = 0
+                self.c.tick()
+            else:
+                self.service.close()
+            self.assert_unchanged()
+
+    def test_cancel_and_new_process_scan_preserve_another_live_download(self):
+        self.updater.download('manual', self.offer, Mock())
+        active = self.updater._jobs['manual'].staged_root
+        orphan = self.stages / 'stage-abandoned'
+        orphan.mkdir()
+        (orphan / 'file').touch()
+        self.make_updater()
+        self.assertFalse(orphan.exists())
+        self.begin(['one'])
+        self.session(b'CANCEL\n')
+        self.assertEqual(list(self.stages.iterdir()), [active])
+        self.assertEqual(list(self.updater._jobs), ['manual'])
+        self.updater.close()
+        self.assert_unchanged()
+
+    def test_setup_failure_wakes_waiter(self):
+        for target in ('pathlib.Path.mkdir', 'tempfile.mkdtemp'):
+            with self.subTest(target=target):
+                started, waiting = threading.Event(), threading.Event()
+                errors = []
+
+                def fail(*args, **kwargs):
+                    started.set()
+                    self.assertTrue(waiting.wait(2))
+                    raise OSError('no space')
+
+                def download():
+                    try:
+                        self.updater.download(target, self.offer, lambda _: waiting.set())
+                    except (OSError, RuntimeError) as error:
+                        errors.append(str(error))
+
+                with patch(target, side_effect=fail):
+                    leader, follower = [threading.Thread(target=download, daemon=True) for _ in range(2)]
+                    leader.start()
+                    self.assertTrue(started.wait(2))
+                    follower.start()
+                    for thread in (leader, follower):
+                        thread.join(3)
+                        self.assertFalse(thread.is_alive())
+                self.assertEqual(errors, ['no space', 'no space'])
+
+    def test_rollback_unit_reload_and_current_failures(self):
+        original = os.replace
+        for fault in ('b.service', 'reload', 'current'):
+            with self.subTest(fault=fault):
+                def replace(src, dst):
+                    if Path(dst).name == fault:
+                        raise OSError('injected failure')
+                    original(src, dst)
+
+                reloads = [OSError('reload failed'), None] if fault == 'reload' else None
+                self.begin(['one'])
+                with patch('os.replace', side_effect=replace), patch.object(
+                        self.updater, '_reload_units', side_effect=reloads) as reload:
+                    self.assertIn(b'ERROR?phase=REBOOT', self.session(b'FLASHWRITE\nREBOOT\n'))
+                    self.assertEqual(reload.call_count, 1 if fault == 'b.service' else 2)
+                self.assertEqual(self.c.status(self.mac)['status'], 'failed')
+                self.assert_unchanged()
+
+    def test_manual_web_worker_activates_and_schedules_once(self):
+        import webui
+
+        self.updater.restart_callback = None
+        bridge = Mock(bridge_update_lock=threading.Lock(), bridge_update_job={})
+        bridge.bridge_release_updater.return_value = self.updater
+        with patch.object(bridge_updater, 'DEFAULT_INSTALL_ROOT', self.root):
+            webui.Bridge._install_bridge_release(bridge, self.offer)
+        self.assertEqual(bridge.bridge_update_job, {'status': 'restarting', 'percent': 100})
+        self.assertFalse(self.updater._jobs)
+        self.assertEqual(self.updater.current_commit(), 'b' * 40)
+        self.assertEqual(self.cli.read_bytes(), b'new cli')
+        self.assertEqual(sum(call.args[0][0] == 'systemd-run' for call in self.runner.call_args_list), 1)
+
+    def test_cancel_during_download_does_not_publish_or_leak_the_tree(self):
+        def cancel(percent):
+            if percent == 75:
+                self.updater.discard('active')
+
+        with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+            self.updater.download('active', self.offer, cancel)
+        self.assert_unchanged()
+
+    def test_scheduler_failure_rolls_back_host_and_release(self):
+        self.updater.restart_callback = None
+        with patch.object(bridge_updater, 'DEFAULT_INSTALL_ROOT', self.root), patch.object(
+                self.updater, '_schedule_system_restart', side_effect=OSError('unavailable')):
+            self.begin(['one'])
+            self.assertIn(b'ERROR?phase=REBOOT', self.session(b'FLASHWRITE\nREBOOT\n'))
+            self.assert_unchanged()
+
+    def test_delayed_reboot_survives_reload_without_post_update_tasks(self):
+        self.updater.restart_callback = None
+        with patch.object(bridge_updater, 'DEFAULT_INSTALL_ROOT', self.root), patch.object(
+                bridge_updater, 'HOST_INSTALL_LOCK', self.updater._install_lock_path), patch(
+                'subprocess.run') as run:
+            self.begin(['one'])
+            self.session(b'FLASHWRITE\nREBOOT?Delay=30\n')
+            self.assertEqual(self.c.status(self.mac)['status'], 'restarting')
+            self.service.close()
+            restored = update_transport.BridgeUpdateCoordinator(Mock(), self.c.state_path)
+            self.addCleanup(restored.close)
+            self.assertEqual(restored.status(self.mac)['status'], 'completed')
+            self.assertEqual(restored.installed_version, '34.16-37102')
+            restart, = [call.args[0] for call in self.runner.call_args_list
+                        if call.args[0][0] == 'systemd-run']
+            self.assertAlmostEqual(float(restart[-1]), 35, delta=1)
+            with patch('bridge_updater.time.monotonic', side_effect=[0, 36]):
+                bridge_updater._restart_release(Path(restart[-2]), float(restart[-1]))
+            run.assert_called_once_with(['systemctl', '--no-block', 'restart',
+                                         'cr100-webui.service', 'cr100-bridge.service'], check=True)
+
+    def test_pending_build_is_protected_until_its_owner_exits(self):
+        self.begin(['one', 'two'])
+        self.session(b'FLASHWRITE\nREBOOT\n')
+        job, = self.updater._jobs.values()
+        release = job.release_dir
+        self.make_updater()
+        self.assertTrue(release.exists())
+        job.install_lock.close()  # emulate the kernel releasing a crashed process's lock
+        self.make_updater()
+        self.assertFalse(release.exists())
+        self.c.cancel(self.mac)
+        self.assert_unchanged()
+
+    def test_failed_swap_does_not_restart_prior_release(self):
+        self.updater.restart_callback = None
+        with patch.object(bridge_updater, 'DEFAULT_INSTALL_ROOT', self.root), patch.object(
+                bridge_updater, 'HOST_INSTALL_LOCK', self.updater._install_lock_path), patch(
+                'subprocess.run') as run, patch.object(
+                bridge_updater, '_swap_current_symlink', side_effect=OSError('failed swap')):
+            self.begin(['one'])
+            self.assertIn(b'ERROR?phase=REBOOT', self.session(b'FLASHWRITE\nREBOOT\n'))
+            restart, = [call.args[0] for call in self.runner.call_args_list
+                        if call.args[0][0] == 'systemd-run']
+            bridge_updater._restart_release(Path(restart[-2]), 0)
+            run.assert_not_called()
+            self.assert_unchanged()
+
+    def test_system_restart_survives_player_close_and_expedite(self):
+        lock = self.root / 'host.lock'
+        self.updater.restart_callback = None
+        with patch.object(bridge_updater, 'DEFAULT_INSTALL_ROOT', self.root), patch.object(
+                bridge_updater, 'HOST_INSTALL_LOCK', lock), patch('subprocess.run') as run:
+            self.begin(['one', 'two'])
+            self.session(b'FLASHWRITE\nREBOOT\n')
+            self.assertEqual(self.current.resolve(), self.old)
+            self.session(b'FLASHWRITE\nREBOOT\n')
+            with self.c.condition:
+                self.assertTrue(self.c.condition.wait_for(
+                    lambda: self.c.status(self.mac)['status'] == 'completed', timeout=2))
+            self.assertEqual(self.updater.current_commit(), 'b' * 40)
+            self.assertEqual(self.cli.read_bytes(), b'new cli')
+            self.assertFalse(self.updater._jobs)
+            self.updater.expedite_restart()
+            self.service.close()
+            commands = [call.args[0] for call in self.runner.call_args_list]
+            self.assertEqual(sum('--copy' in cmd for cmd in commands), 1)
+            restart, = [cmd for cmd in commands if cmd[0] == 'systemd-run']
+            self.assertEqual(restart[-3], '--restart-release')
+            self.assertEqual(float(restart[-1]), 5)
+            bridge_updater._restart_release(Path(restart[-2]), float(restart[-1]))
+            run.assert_called_once_with(['systemctl', '--no-block', 'restart',
+                                         'cr100-webui.service', 'cr100-bridge.service'], check=True)
 
 
 class BridgeUpdaterTests(unittest.TestCase):

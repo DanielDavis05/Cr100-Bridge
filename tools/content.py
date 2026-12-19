@@ -101,6 +101,9 @@ class ContentSource:
     # --- registry and cache ------------------------------------------------------
     def register(self, node):
         with self.lock:
+            previous = self.nodes.get(node.object_id)
+            if previous and previous.uri and self.by_uri.get(previous.uri) == node.object_id:
+                del self.by_uri[previous.uri]
             self.nodes[node.object_id] = node
             self.nodes.move_to_end(node.object_id)
             if node.uri: self.by_uri[node.uri] = node.object_id
@@ -123,6 +126,10 @@ class ContentSource:
         with self.lock: self.cache.pop((key, 'Q:0'), None)
 
     # --- CR100 side -------------------------------------------------------------------
+    def page(self, key, object_id, start, count):
+        nodes = self.children(key, object_id)
+        return nodes[start:start + min(count or PAGE_LIMIT, PAGE_LIMIT)], len(nodes)
+
     def browse(self, key, udn, object_id, flag, start=0, count=0):
         """(DIDL-Lite, NumberReturned, TotalMatches) for a CR100 Browse."""
         if flag == 'BrowseMetadata':
@@ -130,10 +137,9 @@ class ContentSource:
             if object_id.startswith('Q:0/'):
                 node = self.decorate_queue(key, [node], int(object_id[len('Q:0/'):]) - 1)[0]
             return self.didl([node], udn), 1, 1
-        nodes = self.children(key, object_id)
-        page = nodes[start:start + min(count or PAGE_LIMIT, PAGE_LIMIT)]
+        page, total = self.page(key, object_id, start, count)
         if object_id == 'Q:0': page = self.decorate_queue(key, page, start)
-        return self.didl(page, udn), len(page), len(nodes)
+        return self.didl(page, udn), len(page), total
 
     def didl(self, nodes, udn, *, queue_source=None):
         return DIDL_OPEN + ''.join(self.entry(node, udn, queue_source=queue_source) for node in nodes) + '</DIDL-Lite>'

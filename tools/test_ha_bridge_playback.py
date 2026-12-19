@@ -98,6 +98,21 @@ class HABridgePlayback(unittest.TestCase):
         self.assertEqual(len(self.connect.plays), 1)
         self.assertIn('seek', self.room.operation_capabilities())
 
+    def test_play_after_confirmed_aux_takeover_keeps_aux(self):
+        self.backend.attach_bridge_playback(self.playback)
+        self.room.play_provider(ALBUM, 'album')
+        player = self.playback.players[BOSE]
+        self.fake.set(BOSE, 'playing', source='SPOTIFY', media_title='Track 1')
+        self.assertTrue(wait_for(lambda: player.active and player.route.confirmed))
+        self.fake.set(BOSE, 'paused', source='AUX', media_title='')
+        self.assertTrue(wait_for(lambda: self.room.attributes.get('source') == 'AUX'))
+        with mock.patch.object(bridge_player, 'LOST_GRACE', 0):
+            self.assertFalse(player.active)
+        self.room.play()
+        self.assertTrue(wait_for(lambda: any(s == 'media_play' and e == BOSE for s, e, _ in self.fake.calls)))
+        self.assertEqual(len(self.connect.plays), 1)
+        self.assertEqual(len(player.queue), 3)
+
     def test_other_selections_release_the_queue(self):
         self.backend.attach_bridge_playback(self.playback)
         self.room.play_provider(ALBUM, 'album')

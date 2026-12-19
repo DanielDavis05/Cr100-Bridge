@@ -87,6 +87,25 @@ class Services(unittest.TestCase):
                 service.supervise(self.state, self.folder / 'config.json', self.run, stop=Stop())
         return started
 
+    def test_supervisor_can_retry_transient_radio_failure(self):
+        unit = (service.HERE.parent / 'systemd/cr100-bridge.service').read_text()
+        self.assertNotIn('Requires=cr100-radio.service', unit)
+        self.assertIn('Restart=on-failure', unit)
+        self.assertIn('StartLimitIntervalSec=0', unit)
+        with patch.object(service, 'check_routes'), patch.object(service, 'prepare_radio',
+                side_effect=OSError('driver starting')), patch.object(service.subprocess, 'Popen') as spawn:
+            with self.assertRaisesRegex(OSError, 'driver starting'):
+                service.supervise(self.state, self.folder / 'config.json', self.run)
+            spawn.assert_not_called()
+        started = self.run_bridge(lambda *_: None, 1)
+        self.assertEqual([len(group) for group in started.values()], [1, 1, 1])
+
+    def test_1100_consecutive_crashes_leave_the_link_up(self):
+        started = self.run_bridge(lambda name, n, age: 1 if name == 'dhcp' and n < 1100 else None, 34000)
+        delays = [r['restart_in'] for r in self.logs if r['event'] == 'helper-exited']
+        self.assertEqual(delays, [1, 2, 4, 8, 16] + [30] * 1095)
+        self.assertEqual([len(started[name]) for name in ('link', 'players', 'dhcp')], [1, 1, 1101])
+
     def test_players_crash_restarts_them_alone_with_backoff(self):
         # A bad config: the players exit at once, every time.
         started = self.run_bridge(lambda name, n, age: 2 if name == 'players' else None, 20)
@@ -146,12 +165,12 @@ class Services(unittest.TestCase):
         spawn.assert_called_once()
         self.assertTrue(link.terminated)
 
-    def pair_attempt(self, output):
+    def pair_attempt(self, output, code=0):
         def spawn(args, **kwargs):
             self.pair_command = args
             if output is not None:
                 Path(args[args.index('--state') + 1]).write_text(json.dumps(output))
-            return Process(args, 0)
+            return Process(args, code)
         with patch.object(service, 'prepare_radio'), patch.object(service, 'radio_mac', return_value=STATE['bssid']), \
                 patch.object(service.subprocess, 'Popen', side_effect=spawn), \
                 patch.object(service.subprocess, 'run') as command:
@@ -236,6 +255,40 @@ class Services(unittest.TestCase):
         self.pair_attempt(previous)
         self.assertEqual(self.pair_command[self.pair_command.index('--freq') + 1], '2462')
         self.assertEqual(self.pair_command[self.pair_command.index('--mac') + 1], STATE['bssid'])
+
+    def test_staging_failure_always_restarts_existing_bridge(self):
+        for failure in (patch.object(service.tempfile, 'mkstemp', side_effect=OSError('full disk')),
+                        patch.object(Path, 'unlink', side_effect=OSError('cannot unlink'))):
+            with failure, self.assertRaises(OSError):
+                self.pair_attempt(None)
+            self.commands.assert_any_call(['systemctl', '--no-block', 'start', 'cr100-bridge.service'], check=True)
+            self.assertEqual(json.loads(self.state.read_text()), STATE)
+
+    def test_cleanup_failure_preserves_original_error_and_restarts(self):
+        original = Path.unlink
+        def unlink(path, *args, **kwargs):
+            if kwargs.get('missing_ok'): raise OSError('cleanup failed')
+            return original(path, *args, **kwargs)
+        with patch.object(Path, 'unlink', unlink), self.assertRaisesRegex(RuntimeError, 'No CR100 responded'):
+            self.pair_attempt(None)
+        self.commands.assert_any_call(['systemctl', '--no-block', 'start', 'cr100-bridge.service'], check=True)
+        self.assertEqual(json.loads(self.state.read_text()), STATE)
+
+    def test_partial_pair_reports_failure_but_preserves_submitted_controller(self):
+        import netstart_pair
+        added = {'mac': '02:00:00:00:00:03', 'aid': 2, 'key': '03' * 16}
+        output = {**STATE, 'controllers': STATE['controllers'] + [added]}
+        with self.assertRaisesRegex(RuntimeError, 'submit all'):
+            self.pair_attempt(output, code=netstart_pair.INCOMPLETE)
+        self.assertEqual(json.loads(self.state.read_text()), output)
+        self.commands.assert_any_call(['systemctl', '--no-block', 'start', 'cr100-bridge.service'], check=True)
+
+    def test_helper_no_query_exit_reports_timeout_and_restarts(self):
+        import netstart_pair
+        with self.assertRaisesRegex(RuntimeError, 'No CR100 responded'):
+            self.pair_attempt(None, code=netstart_pair.NO_QUERY)
+        self.commands.assert_any_call(['systemctl', '--no-block', 'start', 'cr100-bridge.service'], check=True)
+        self.assertEqual(json.loads(self.state.read_text()), STATE)
 
     def test_pair_timeout_preserves_and_restarts_previous_pairing(self):
         with self.assertRaisesRegex(RuntimeError, 'No CR100 responded'): self.pair_attempt(None)

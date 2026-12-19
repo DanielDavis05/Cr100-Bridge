@@ -470,6 +470,46 @@ class SpeakerSource(Fixture):
         self.assertEqual(self.saved()['sonos'], {'hosts': [self.host]})
         self.assertEqual(self.bridge.sonos()['speakers'], ['Bedroom', 'Kitchen'])
 
+    def test_overlapping_switches_stash_the_original_source_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.bridge.save_sonos([self.host])
+        self.bridge.save_speakers({'rooms': [{'key': 'media_player.patio'}], 'library': 'media_player.patio'})
+        original = self.saved()
+        ready = threading.Barrier(2, timeout=5)
+        listing = self.bridge.listing
+        def discover(source):
+            speakers = listing(source)
+            ready.wait()
+            return speakers
+        with patch.object(self.bridge, 'listing', discover), patch.object(self.bridge, 'reload_players') as reload:
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(self.bridge.switch_source, ['sonos', 'sonos']))
+            reload.assert_called_once()
+        self.bridge.switch_source('ha')
+        self.assertTrue(self.bridge.ha.connected.wait(5))
+        for field in ('rooms', 'music_menu'):
+            self.assertEqual(self.saved()[field], original[field])
+
+    def test_speaker_save_rejects_a_switch_during_discovery_and_a_stale_form(self):
+        self.bridge.save_sonos([self.host])
+        listing = self.bridge.listing
+        def discover(source):
+            speakers = listing(source)
+            if source == 'ha': self.bridge.switch_source('sonos')
+            return speakers
+        payload = {'rooms': [], 'airplay_settings': {'enabled': False}}
+        with patch.object(self.bridge, 'listing', discover), self.assertRaises(webui.ApiError) as error:
+            self.bridge.save_speakers(payload)
+        self.assertEqual(error.exception.status, 409)
+        switched = self.saved()
+        self.assertEqual(switched['backend'], 'sonos')
+        self.assertEqual(len(switched['rooms']), 2)
+        self.assertNotIn('airplay', switched)
+        with self.assertRaises(webui.ApiError) as error:
+            self.bridge.save_speakers({**payload, 'source': 'ha'})
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(self.saved(), switched)
+
     def test_switching_sets_rooms_aside_and_brings_them_back(self):
         ha_rooms = self.saved()['rooms']
         ha_settings = self.saved()['home_assistant']

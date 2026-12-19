@@ -112,9 +112,15 @@ class CatalogTests(unittest.TestCase):
                 return [dict(type='link', text='Listen now', key='liveShow', URL='http://opml.radiotime.com/Tune.ashx?c=sbrowse&id=p17'),
                         dict(text='Recent Episodes', key='topics', children=[dict(type='audio', text='An Episode', guide_id='t123',
                              URL='http://opml.radiotime.com/Tune.ashx?id=t123&sid=p17', topic_duration='1800', item='topic')])]
+            if query.get('c') == 'sbrowse':
+                return [dict(text='20m left', children=[station(1), station(2)]),
+                        dict(text='1h left', children=[station(2), station(3)])]
             return [dict(element='audio', url='https://podcast.test/123.mp3', media_type='mp3')]
         catalog, calls = self.make(handler)
         choices = catalog.children('show:p17')
+        live = next(item for item in choices if item.title == 'Listen now')
+        self.assertNotEqual(live.id, 'show:p17')
+        self.assertEqual([item.id for item in catalog.children(live.id)], ['station:s1', 'station:s2', 'station:s3'])
         episodes = catalog.children(next(item.id for item in choices if item.title == 'Recent Episodes'))
         self.assertEqual(episodes[0].duration, 1800)
         self.assertEqual(episodes[0].kind, 'episode')

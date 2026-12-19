@@ -124,8 +124,34 @@ class HardwareClockLink(unittest.TestCase):
             self.assertFalse(station.queue)
             link.check_hearing(station, later + sl.CHECK_SILENCE + .1)
             self.assertIsNotNone(station.check_from)
+            with patch.object(sl, 'PACE_WINDOW', 0):
+                for _ in range(sl.CHECK_INDICATIONS): link.send_beacon()
             link.check_hearing(station, later + sl.CHECK_SILENCE + sl.CHECK_WINDOW + .3)
         self.assertTrue(station.searching)
+
+    def test_busy_beacons_never_count_as_unanswered_indications(self):
+        for queued in (False, True):
+            with self.subTest(queued=queued):
+                link = self.link(RadioClock())
+                station = next(iter(link.stations.values()))
+                station.associated = station.dozing = True
+                now = time.monotonic()
+                station.last_rx = now - sl.CHECK_SILENCE - 1
+                if queued: station.queue.append((now, bytes(14)))
+                link.check_hearing(station, now)
+                with patch.object(link, 'send', return_value=sl.BUSY):
+                    for _ in range(100): link.send_beacon()
+                now += sl.CHECK_WINDOW + 1
+                link.check_hearing(station, now)
+                self.assertFalse(station.searching)
+                self.assertEqual(station.tim_sent, 0)
+                with patch.object(sl, 'PACE_WINDOW', 0):
+                    for _ in range(sl.CHECK_INDICATIONS - 1): link.send_beacon()
+                    link.check_hearing(station, now)
+                    self.assertFalse(station.searching)
+                    link.send_beacon()
+                link.check_hearing(station, now)
+                self.assertTrue(station.searching)
 
     def test_tsf_reset_during_link_still_requires_supervised_restart(self):
         clock, records = RadioClock(), []

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Home Assistant picture fetching keeps credentials on their exact origin."""
+"""Offline WebSocket lifecycle, state ordering and authenticated picture fetching."""
+import asyncio
 import http.server
+import json
 import sys
 import threading
 import unittest
@@ -10,6 +12,105 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ha_client
+
+
+class Socket:
+    """Replies queued synchronously, like frames already buffered by websockets."""
+    def __init__(self, stop=None, silent=False, events=()):
+        self.stop, self.silent, self.events = stop, silent, events
+        self.frames = asyncio.Queue()
+        self.push('prompt', {'type': 'auth_required'})
+
+    def push(self, step, frame):
+        if step != self.stop: self.frames.put_nowait(json.dumps(frame))
+        elif not self.silent: self.frames.put_nowait(None)
+
+    async def __aenter__(self): return self
+    async def __aexit__(self, *args): pass
+
+    async def send(self, raw):
+        message = json.loads(raw)
+        command = message['type']
+        if command == 'auth':
+            self.push(command, {'type': 'auth_ok'})
+        elif command == 'subscribe_events':
+            self.subscription = message['id']
+            self.push(command, {'type': 'result', 'id': message['id'], 'success': True})
+        elif command == 'get_states':
+            snapshot = [{'entity_id': 'player', 'state': 'paused'}]
+            self.push(command, {'type': 'result', 'id': message['id'], 'success': True, 'result': snapshot})
+            for state in self.events:
+                self.push('event', {'type': 'event', 'id': self.subscription,
+                                    'event': {'data': {'entity_id': 'player', 'new_state': state}}})
+        else:
+            self.frames.put_nowait(None)
+
+    async def recv(self):
+        frame = await self.frames.get()
+        if frame is None: raise ConnectionError('closed')
+        return frame
+
+    def __aiter__(self): return self
+
+    async def __anext__(self):
+        frame = await self.frames.get()
+        if frame is None: raise StopAsyncIteration
+        return frame
+
+
+class Session(unittest.TestCase):
+    def start(self, *sockets):
+        client = ha_client.HomeAssistant('http://example.invalid', 'token', lambda _: None)
+        connect = patch('ha_client.connect', side_effect=sockets)
+        self.addCleanup(connect.stop)
+        attempts = connect.start()
+        self.addCleanup(client.close)
+        client.start()
+        self.assertTrue(client.connected.wait(2))
+        # Let the reader drain all already-buffered frames.
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), client.loop).result(2)
+        self.assertEqual(attempts.call_count, len(sockets))
+        return client
+
+    @patch('ha_client.RECONNECT_DELAY', 0)
+    def test_disconnect_before_each_reply_retries_immediately(self):
+        stages = ('prompt', 'auth', 'subscribe_events', 'get_states')
+        client = self.start(*(Socket(stage) for stage in stages), Socket())
+        self.assertEqual(client.connection_generation, 1)
+        self.assertEqual(client.pending, {})
+
+    @patch('ha_client.RECONNECT_DELAY', 0)
+    @patch('ha_client.HANDSHAKE_TIMEOUT', 0.05)
+    def test_silent_peer_at_each_stage_times_out_and_reconnects(self):
+        stages = ('prompt', 'auth', 'subscribe_events', 'get_states')
+        client = self.start(*(Socket(stage, silent=True) for stage in stages), Socket())
+        self.assertEqual(client.connection_generation, 1)
+        self.assertEqual(client.pending, {})
+
+    def test_buffered_event_after_snapshot_wins_including_deletion(self):
+        for state in ({'entity_id': 'player', 'state': 'playing'}, None):
+            with self.subTest(state=state):
+                client = self.start(Socket(events=[state]))
+                self.assertEqual(client.states, {'player': state} if state else {})
+                client.close()
+
+    def test_send_failure_releases_pending_request(self):
+        socket = Socket()
+        client = self.start(socket)
+        with patch.object(socket, 'send', side_effect=ConnectionError('closed')):
+            with self.assertRaises(ha_client.HARequestUncertain) as caught:
+                client.call({'type': 'call_service'}, timeout=1)
+        self.assertIsInstance(caught.exception.__cause__, ConnectionError)
+        self.assertEqual((client.pending, client.acknowledgements), ({}, {}))
+
+    def test_reader_exit_fails_outstanding_service_without_acknowledging(self):
+        client = self.start(Socket())
+        with self.assertRaises(ha_client.HARequestUncertain) as caught:
+            client.call({'type': 'call_service'}, timeout=1)
+        self.assertNotIsInstance(caught.exception, ha_client.HARequestTimeout)
+        self.assertFalse(caught.exception.acknowledged.is_set())
+        self.assertFalse(client.connected.is_set())
+        self.assertEqual((client.pending, client.acknowledgements), ({}, {}))
 
 
 class Fetch(unittest.TestCase):
@@ -78,6 +179,7 @@ class Fetch(unittest.TestCase):
         self.ha.url = 'http://127.0.0.1:%d' % server.server_address[1]
         with self.assertRaises(urllib.error.HTTPError) as error:
             self.ha.fetch('/picture')
+        error.exception.close()
         self.assertEqual(error.exception.code, 302)
         self.assertEqual(requests, [('/picture', 'Bearer private-token')])
 

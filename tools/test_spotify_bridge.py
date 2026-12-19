@@ -11,7 +11,7 @@ import fake_ha
 import ha_backend
 from ha_client import HomeAssistant
 from spotify_service import SpotifyService
-from test_ha_backend import AVT, field
+from test_ha_backend import AVT, field, wait_for
 from test_ha_content import browse
 from test_smapi_stub import smapi, NS
 from test_zoneplayers import HOUSEHOLD, soap, zp
@@ -120,6 +120,133 @@ class SpotifyBridge(unittest.TestCase):
         self.assertIn(('play_media', 'media_player.kitchen',
             {'media_content_id': ALBUM_URI, 'media_content_type': 'album', 'enqueue': 'add'}), self.fake.calls)
         self.assertFalse(any(entity == 'media_player.patio' for _, entity, _ in self.fake.calls))
+
+    def test_repeat_menu_reads_back_one_preserving_shuffle_and_deduplicates_writes(self):
+        from ui_events import encode_request
+        room = self.kitchen.state.backend
+        self.fake.set(room.key, shuffle=True, repeat='off')
+        self.assertTrue(wait_for(lambda: room.play_mode == 'SHUFFLE_NOREPEAT'))
+
+        def read(variable):
+            status, body = soap(self.kitchen, '/SystemProperties/Control', 'SystemProperties', 'GetString',
+                                '<VariableName>%s</VariableName>' % variable)
+            self.assertEqual(status, 200, body)
+            return field(body, 'StringValue')
+
+        self.assertEqual(read('CR100_UIRepeat'), 'off')
+        wire = encode_request('repeat-one', 'queue.repeat.set', self.kitchen.config.udn, {'repeat': 'one'})
+        for _ in range(2):
+            status, body = soap(self.kitchen, '/SystemProperties/Control', 'SystemProperties', 'SetString',
+                '<VariableName>CR100_UIEvent</VariableName><StringValue>%s</StringValue>' % html.escape(wire))
+            self.assertEqual(status, 200, body)
+        self.assertIn('|ok|', read('CR100_UIResult:repeat-one'))
+        self.assertTrue(wait_for(lambda: room.play_mode == 'SHUFFLE_REPEAT_ONE'))
+        self.assertEqual(read('CR100_UIRepeat'), 'one')
+        self.assertEqual(read('CR100_UIPlaybackIcon'), 'one')
+        self.assertEqual([c for c in self.fake.calls if c[0] in ('repeat_set', 'shuffle_set')],
+                         [('repeat_set', room.key, {'repeat': 'one'})])
+        self.fake.set(room.key, media_content_id='x-sonos-vli:unowned')
+        self.assertTrue(wait_for(lambda: read('CR100_UIRepeat') == 'unavailable'))
+
+    def test_two_mode_changes_use_one_verified_sonos_write(self):
+        from room_capabilities import RoomBinding
+        room = self.kitchen.state.backend
+        base = 'http://127.0.0.1:1400'
+        binding = RoomBinding('sonos', native_id='RINCON_TEST', native_url=base)
+        with patch.object(room.backend, 'binding', return_value=binding), \
+             patch.object(room.backend, 'settings_coordinator', return_value=room.key), \
+             patch.object(room, '_sonos_upnp_avt', side_effect=[{}, {'PlayMode': 'SHUFFLE_REPEAT_ONE'}]) as avt:
+            room.set_play_mode(True, 'one')
+            self.assertEqual([c.args for c in avt.call_args_list],
+                             [(base, 'SetPlayMode', [('NewPlayMode', 'SHUFFLE_REPEAT_ONE')]),
+                              (base, 'GetTransportSettings')])
+        self.assertFalse(any(c[0] in ('shuffle_set', 'repeat_set') for c in self.fake.calls))
+
+    def test_ha_sonos_single_stages_one_row_and_reads_the_physical_repeat_mode(self):
+        from fake_sonos import FakeHousehold
+        from room_capabilities import RoomBinding
+        from spotify_autoplay import SpotifyAutoplay
+        from test_sonos_backend import KITCHEN
+        from test_spotify_autoplay import FakeClient, SEED
+        speakers = FakeHousehold()
+        self.addCleanup(speakers.close)
+        speaker = speakers.add(KITCHEN, 'Kitchen')
+        speaker.queue = [('http://library.invalid/previous', '')]
+        speaker.play_mode = 'REPEAT_ONE'
+        room = self.kitchen.state.backend
+        binding = RoomBinding('sonos', native_id=KITCHEN, native_url=speaker.base)
+        policy = SpotifyAutoplay(FakeClient(), None, lambda: True, self.logs.append)
+        self.addCleanup(policy.close)
+        with patch.object(room.backend, 'binding', return_value=binding), patch.object(policy, 'start'):
+            self.assertTrue(policy.play_provider(room, SEED, 'music'))
+            run = next(iter(policy.runs.values()))
+            self.assertEqual(run.mode, 'queue')
+            self.assertEqual(run.queue, [SEED.replace(':', '%3a')])
+            self.assertEqual(len(speaker.queue), 1)
+            self.assertEqual(speaker.transport, 'PLAYING')
+            self.assertEqual(speaker.uri, 'x-rincon-queue:' + KITCHEN + '#0')
+            self.assertEqual(room.shuffle_repeat(), (False, 'off'))
+            self.assertFalse(policy._eligible(run, fresh=True))
+            self.assertIsNone(policy.connect)
+
+    def test_ha_sonos_autoplay_distinguishes_repeat_wrap_from_stopped_rewind(self):
+        from room_capabilities import RoomBinding
+        from spotify_autoplay import SpotifyAutoplay
+        from test_spotify_autoplay import FakeClient, FakeConnect, FakeTransport, LATER, SEED, NEXT, speaker_state
+
+        room = self.kitchen.state.backend
+        original = room.backend.binding
+        binding = RoomBinding('sonos', native_id='RINCON_TEST', native_url='http://127.0.0.1:1400')
+        def lookup(key):
+            return binding if key == room.key else original(key)
+
+        def avt(action, args=''):
+            status, body = soap(self.kitchen, AVT, 'AVTransport', action, '<InstanceID>0</InstanceID>' + args)
+            self.assertEqual(status, 200, body)
+            return body
+
+        def mode(value, repeat):
+            avt('SetPlayMode', '<NewPlayMode>%s</NewPlayMode>' % value)
+            self.assertIn(('repeat_set', room.key, {'repeat': repeat}), self.fake.calls)
+            self.assertTrue(wait_for(lambda: room.play_mode == value))
+            self.assertEqual(field(avt('GetTransportSettings'), 'PlayMode'), value)
+
+        # HA receives the mode writes. The policy observes the native coordinator
+        # independently, including the distinction HA can lose between stop and pause.
+        with patch.object(room.backend, 'binding', lookup):
+            transport = FakeTransport(room, [])
+            transport.rows = [LATER, SEED]
+            connect = FakeConnect(transport, [])
+            policy = SpotifyAutoplay(FakeClient(), None, lambda: True, self.logs.append,
+                transport_factory=lambda _: transport, connect_factory=lambda *a, **kw: connect,
+                submit=lambda job: job())
+            self.addCleanup(policy.close)
+            self.house.playback_policies = [policy]
+            source = 'x-rincon-queue:%s#0' % binding.native_id
+            first = speaker_state(source=source, uri=LATER, title=FakeClient.names[LATER], index=1)
+            last = speaker_state(source=source, uri=SEED, index=2, position=99)
+            transport.current = first
+            with patch.object(policy, 'start'):  # drive observations synchronously
+                mode('REPEAT_ALL', 'all')
+                avt('Play', '<Speed>1</Speed>')
+                run = next(iter(policy.runs.values()))
+
+                def observe(snapshot):
+                    transport.current = snapshot
+                    policy._tick(run)
+
+                observe(first)
+                observe(last)
+                observe(first)
+                observe(dict(first, position=1))
+                self.assertFalse(any(call[0] == 'play_track' for call in connect.calls))
+                mode('NORMAL', 'off')
+                observe(last)
+                for _ in range(2):
+                    observe(dict(first, state='STOPPED'))
+                self.assertEqual([call[2] for call in connect.calls if call[0] == 'play_track'], [NEXT])
+                self.assertEqual(transport.commands, [])
+                self.assertFalse(any(call[0] == 'play_queue' for call in self.fake.calls))
 
     def test_play_now_replaces_queue_and_invalid_items_do_not_touch_speakers(self):
         uri = 'x-sonos-http:%s.mp3?sid=240&flags=0' % quote(TRACK_URI, safe='')

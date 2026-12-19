@@ -380,12 +380,16 @@ class RadioTimeClient:
                     line = match.group(1)
                 targets.append(urljoin(url, line))
             result = []
+            format_error = None
             for target in targets[:32]:
                 try:
                     result.extend(self.resolve_url(target, formats, depth + 1, seen))
-                except RadioTimeError:
-                    continue
+                except RadioTimeError as error:
+                    if error.code == 'format':
+                        format_error = error
             if not result:
+                if format_error is not None:
+                    raise format_error
                 raise RadioTimeError('Station playlist has no compatible streams', 'playlist')
             return list({stream.url: stream for stream in result}.values())
         media_type = {'m3u8': 'hls', 'mp3': 'mp3', 'aac': 'aac', 'aacp': 'aac',

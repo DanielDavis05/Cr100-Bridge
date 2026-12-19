@@ -13,7 +13,10 @@ import time
 from urllib.parse import unquote
 
 from backends import BackendError
+from provider_playback import SpotifyPlaybackAdapter
+from sonos_smapi import NativeSmapiPlan
 from sonos_upnp import UPnPFault
+from spotify_media import _entry
 from spotify_menu import FeatureLocked, LOCK_MESSAGE, scoped_id
 from ui_events import UIEventError, UIResult
 
@@ -31,6 +34,7 @@ class OccurrencePlan:
     index: int
     key: tuple
     epoch: int
+    entries: tuple
 
     @property
     def songs(self): return self.tracks[self.index:]
@@ -160,6 +164,7 @@ class SpotifyUIActions:
         return value
 
     def plan(self, context, params):
+        self.service.sync_grant()
         if set(params) != {'parent', 'index', 'track'} or not re.fullmatch(r'0|[1-9][0-9]{0,5}', params['index']):
             raise UIEventError('invalid_parameters', 'Choose a track in an album or playlist')
         parent_id, track_id = native_id(params['parent']), native_id(params['track'])
@@ -194,7 +199,7 @@ class SpotifyUIActions:
                 if kind == 'playlist' and (not hit['snapshot'] or snapshot != hit['snapshot']):
                     raise UIEventError('collection_changed', 'This playlist changed or could not be verified. Reopen it.')
                 path = '/%ss/%s/%s' % (kind, ident, 'tracks' if kind == 'album' else 'items')
-                nodes, offset, total = [], 0, None
+                nodes, entries, offset, total = [], [], 0, None
                 for _ in range(MAX_COLLECTION // 50):
                     page = self._fresh(path, {'offset': offset, 'limit': 50})
                     rows, page_total = page.get('items'), page.get('total')
@@ -213,6 +218,7 @@ class SpotifyUIActions:
                         if not node.get('canPlay'):
                             raise UIEventError('unavailable_track', 'This collection contains an unplayable track')
                         nodes.append(node)
+                        entries.append(_entry(item))
                     offset += len(rows)
                     if offset == total: break
                 if total is None or len(nodes) != total or total != hit['total'] or index >= total:
@@ -222,9 +228,10 @@ class SpotifyUIActions:
                 if self._snapshot(kind, ident) != snapshot:
                     raise UIEventError('collection_changed', 'This playlist changed while loading. Try again.')
                 self._check_scope()
-            return OccurrencePlan(tuple(node['id'] for node in nodes), index, key, hit['epoch'])
+            return OccurrencePlan(tuple(node['id'] for node in nodes), index, key, hit['epoch'], tuple(entries[index:]))
 
     def _validate_plan(self, plan):
+        self.service.sync_grant()
         with self.lock:
             current = self.contexts.get(plan.key)
             if current is None or current['epoch'] != plan.epoch or current['expires'] <= self.clock() \
@@ -235,12 +242,19 @@ class SpotifyUIActions:
 
     def _target(self, context, replace):
         room = context.room
-        if room is None or not room.available or getattr(room.backend, 'name', '') != 'sonos':
-            raise UIEventError('unsupported_room', 'Play from here currently requires a direct Sonos room')
-        coordinator = room.backend.coordinator_of(room.key)
-        room = room.backend.room(coordinator)
+        if room is None or not room.available or room.backend.name not in ('sonos', 'ha'):
+            raise UIEventError('unsupported_room', 'This room has no supported queue')
+        if room.backend.name == 'sonos':
+            room = room.backend.room(room.backend.coordinator_of(room.key))
+        elif room.bridge is None:
+            members = room.group_members()
+            if not members or room.key not in members:
+                raise UIEventError('unsupported_room', 'Cannot identify the Sonos coordinator')
+            room = room.backend.room(members[0])
+            if not room.binding.native_sonos or not room._native_sonos_coordinator()[0]:
+                raise UIEventError('unsupported_room', 'A verified Sonos coordinator is required')
         if not room.available:
-            raise UIEventError('unsupported_room', 'The Sonos group coordinator is unavailable')
+            raise UIEventError('unsupported_room', 'The group coordinator is unavailable')
         for operation in ('provider_enqueue', 'queue_clear', 'queue_play') if replace else ('provider_enqueue',):
             if not room.supports(operation):
                 raise UIEventError('unsupported_room', 'This room does not expose the required queue controls')
@@ -253,6 +267,8 @@ class SpotifyUIActions:
         A timeout/unreadable acknowledgement can follow a successful enqueue;
         retrying an alternate encoding in that case can duplicate the occurrence.
         """
+        if room.backend.name == 'ha':
+            return room.enqueue_native_smapi(NativeSmapiPlan(tuple(prepared), False, 'Spotify'))
         failure = None
         for item in prepared:
             try:
@@ -279,7 +295,14 @@ class SpotifyUIActions:
         # Validate all native encodings before clearing or changing the queue.
         songs = plan.songs
         try:
-            plans = [(song, room.backend.playback_adapters.prepare(song, 'music')) for song in songs]
+            bridge = getattr(room, 'bridge', None)
+            if bridge is not None:
+                if any(entry is None or entry.ref != song for entry, song in zip(plan.entries, songs)):
+                    raise ValueError('Invalid track')
+                plans = []
+            else:
+                adapter = room.backend.playback_adapters if room.backend.name == 'sonos' else SpotifyPlaybackAdapter()
+                plans = [(song, adapter.prepare(song, 'music')) for song in songs]
         except (BackendError, ValueError):
             raise UIEventError('unsupported_encoding', 'This music cannot be queued on the selected speaker') from None
         key = tuple(room.ref)
@@ -306,7 +329,13 @@ class SpotifyUIActions:
                     if callable(callback): callback(room, 'AVTransport', 'SetAVTransportURI', {})
             added = 0
             try:
-                if replace: room.clear_queue()
+                if bridge is not None:
+                    if replace: bridge.replace_entries(plan.entries)
+                    else: bridge.enqueue_entries(plan.entries)
+                    added = len(songs)
+                    room.queue_edited()
+                elif replace:
+                    room.clear_queue()
                 for song, prepared in plans:
                     if tuple(self._target(context, replace).ref) != initial_target:
                         raise BackendError('Room changed groups during queue update')
@@ -325,7 +354,7 @@ class SpotifyUIActions:
                 if replace:
                     if tuple(self._target(context, replace).ref) != initial_target:
                         raise BackendError('Room changed groups before playback')
-                    room.play_track(1)
+                    if bridge is None: room.play_track(1)
                     coordinator = context.household.coordinator.get(context.player.config.udn, context.player.config.udn)
                     context.household.source_action_committed(coordinator, 'AVTransport', 'SetAVTransportURI', {})
                     if policy is not None:

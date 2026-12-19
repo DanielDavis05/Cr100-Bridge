@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
+import secrets
 import json
 import math
 import os
@@ -180,6 +182,27 @@ def write_token_file(path, token):
                 pass
 
 
+def _grant_id(token):
+    # Pre-upgrade tokens have no random grant ID. Keep their identity stable
+    # across the first refresh, including rotation of the refresh token.
+    value = token.get('grant_id')
+    if isinstance(value, str) and len(value) == 64:
+        return value
+    return hashlib.sha256(json.dumps([token.get('client_id'), token.get('refresh_token')
+                                      or token.get('access_token')]).encode()).hexdigest()
+
+
+def grant_id(client_id, token_file):
+    """Local cache namespace shared by the player and setup processes."""
+    try:
+        token = read_token_file(token_file, client_id)
+    except SpotifyError:
+        return None
+    if token.get('authorization_required') or not (token.get('access_token') or token.get('refresh_token')):
+        return None
+    return _grant_id(token)
+
+
 def save_token_response(path, client_id, response, previous=None):
     """Validate an OAuth reply and retain the old refresh token if omitted."""
     previous = previous or {}
@@ -200,6 +223,7 @@ def save_token_response(path, client_id, response, previous=None):
     except (ValueError, TypeError, AttributeError):
         raise SpotifyError(502, 'Spotify returned invalid credentials') from None
     token = {'client_id': client_id, 'access_token': access, 'refresh_token': refresh,
+             'grant_id': _grant_id(previous) if previous else secrets.token_hex(32),
              'expires_at': time.time() + seconds, 'scope': scope}
     write_token_file(path, token)
     return token
@@ -210,6 +234,9 @@ class SpotifyClient:
         self.client_id, self.token_file, self.log = client_id, Path(token_file).expanduser(), log
         self.lock = threading.RLock()
         self.rate_limit_until = 0.0
+
+    def grant_id(self):
+        return grant_id(self.client_id, self.token_file)
 
     def _refresh(self, token):
         with token_file_lock(self.token_file):

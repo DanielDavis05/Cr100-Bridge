@@ -7,7 +7,29 @@ bridge creates one on first run, and forgetting every controller returns to it.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import os
+from pathlib import Path
 import re
+
+
+@contextlib.contextmanager
+def state_transaction(path):
+    """Serialize read/modify/replace across processes, including first creation.
+
+    Lock the stable containing directory on Linux. Atomic replacement changes
+    the file inode. Only the outer writer takes this lock, never write_state.
+    """
+    directory = Path(path).parent
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
 
 MAX_AID = 2007
 _MAC = re.compile(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\Z')

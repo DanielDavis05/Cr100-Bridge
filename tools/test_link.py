@@ -343,6 +343,7 @@ def test_silent_cr100_checked_with_tim_then_probed():
     with link.lock:
         link.stations[CR].last_rx = time.monotonic() - sl.CHECK_SILENCE - 3
         link.stations[CR].check_from = time.monotonic() - sl.CHECK_WINDOW - 0.1
+        link.stations[CR].tim_sent = sl.CHECK_INDICATIONS
         link.check_hearing(link.stations[CR], time.monotonic())
     assert link.stations[CR].searching and logs[-1]['reason'] == 'check-unanswered'
     link.radio.sent.clear()
@@ -357,6 +358,7 @@ def test_silent_cr100_checked_with_tim_then_probed():
     link.from_tap(b'\xff' * 6 + bytes(6) + b'\x08\x00' + b'x' * 40)
     link.stations[CR].queue[0] = (time.monotonic() - sl.CHECK_WINDOW - 0.1, link.stations[CR].queue[0][1])
     link.stations[CR].last_rx = link.stations[CR].queue[0][0] - 1
+    link.stations[CR].tim_sent = sl.CHECK_INDICATIONS
     with link.lock: link.check_hearing(link.stations[CR], time.monotonic())
     assert link.stations[CR].searching and logs[-1]['reason'] == 'tim-unanswered'
 
@@ -370,6 +372,7 @@ def test_unpolled_frames_expire_and_clear_tim_while_cr100_sleeps():
     link.from_tap(b'\xff' * 6 + bytes(6) + b'\x08\x00' + b'x' * 40)
     queued_at = time.monotonic() - sl.QUEUE_TTL - 0.1
     station.queue[0] = (queued_at, station.queue[0][1])
+    station.tim_sent = sl.CHECK_INDICATIONS
     with link.lock: link.service_stations(time.monotonic())
     # The same pass still reports the unanswered TIM, then drops the frame.
     assert station.searching and logs[-1]['reason'] == 'tim-unanswered'

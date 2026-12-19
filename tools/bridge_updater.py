@@ -2,6 +2,7 @@
 """GitHub release checker, downloader, and atomic installer for CR100 Bridge self-updates."""
 from __future__ import annotations
 
+from contextlib import ExitStack, suppress
 import fcntl
 import json
 import os
@@ -102,7 +103,10 @@ def _swap_current_symlink(install_root, release_dir):
     temp_link = install_root / '.current-new'
     temp_link.unlink(missing_ok=True)
     temp_link.symlink_to(release_dir)
-    os.replace(temp_link, current_link)
+    try:
+        os.replace(temp_link, current_link)
+    finally:
+        temp_link.unlink(missing_ok=True)
     return previous
 
 
@@ -126,14 +130,32 @@ def _prune_releases(releases_dir, current_release, previous_release):
             shutil.rmtree(path, ignore_errors=True)
 
 
-def _default_restart():
-    if sys.platform == 'linux' and os.geteuid() == 0 and Path('/run/systemd/system').is_dir():
-        subprocess.Popen(
-            ['systemctl', '--no-block', 'restart', 'cr100-webui.service', 'cr100-bridge.service'],
-            start_new_session=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+def _restart_release(release, delay):
+    """Run in a transient systemd service outside both applications' cgroups."""
+    deadline = time.monotonic() + delay
+    while time.monotonic() < deadline:
+        if (release / '.restart-now').exists():
+            # Allow the DoPostUpdateTasks response to leave the player.
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+            break
+        time.sleep(0.1)
+    # The service is started before the atomic swap. A failed or superseded
+    # activation must never restart unrelated software.
+    with HOST_INSTALL_LOCK.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (DEFAULT_INSTALL_ROOT / 'current').resolve() == release:
+            subprocess.run(['systemctl', '--no-block', 'restart', 'cr100-webui.service',
+                            'cr100-bridge.service'], check=True)
+
+
+def _lock_directory(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
 
 
 class _TokenJob:
@@ -147,6 +169,26 @@ class _TokenJob:
         self.staged_root = None
         self.source_dir = None
         self.error = None
+        self.stage_fd = None
+        self.release_dir = None
+        self.install_lock = None
+        self.discarded = False
+
+    def clean_download(self):
+        if self.staged_root:
+            shutil.rmtree(self.staged_root, ignore_errors=True)
+            self.staged_root = None
+        if self.stage_fd is not None:
+            os.close(self.stage_fd)
+            self.stage_fd = None
+
+    def clean_release(self):
+        if self.release_dir:
+            shutil.rmtree(self.release_dir, ignore_errors=True)
+            self.release_dir = None
+        if self.install_lock:
+            self.install_lock.close()
+            self.install_lock = None
 
 
 class BridgeReleaseUpdater:
@@ -157,7 +199,7 @@ class BridgeReleaseUpdater:
                  systemd_dir=Path('/etc/systemd/system'),
                  compatible_path=Path('/proc/device-tree/compatible'),
                  opener=urllib.request.urlopen, command_runner=subprocess.run,
-                 restart_callback=_default_restart, clock=time.monotonic,
+                 restart_callback=None, clock=time.monotonic,
                  wall_clock=time.time, cache_ttl=CHECK_CACHE_TTL):
         self.config_path = Path(config_path).resolve() if config_path else None
         base = self.config_path.parent if self.config_path else Path.cwd()
@@ -184,6 +226,45 @@ class BridgeReleaseUpdater:
         self._restart_timer = None
         self._restart_pending = False
         self._closed = False
+        self._scheduled_release = None
+        self._install_lock_path = (HOST_INSTALL_LOCK if self.install_root == DEFAULT_INSTALL_ROOT
+                                   else self.install_root / '.install.lock')
+        self._recover_staging()
+
+    def _recover_staging(self):
+        # The Web UI and player share storage. Serialize creation with scans,
+        # and skip any tree that still has an owner in either process.
+        root = self.storage / 'bridge-staging'
+        with suppress(OSError), ExitStack() as stack:
+            stack.callback(os.close, _lock_directory(root))
+            for path in root.glob('stage-*'):
+                with suppress(OSError), ExitStack() as stage:
+                    stage.callback(os.close, _lock_directory(path))
+                    shutil.rmtree(path)
+
+        # FLASHWRITE builds the venv at its final absolute path. Only reclaim
+        # marked, unselected builds after the installer has released its lock.
+        releases = self.install_root / 'releases'
+        with suppress(OSError):
+            if not any(releases.glob('release-*/.preparing')):
+                return
+            with self._install_lock_path.open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                active = (self.install_root / 'current').resolve()
+                for marker in releases.glob('release-*/.preparing'):
+                    if not marker.parent.is_symlink() and marker.parent.resolve() != active:
+                        shutil.rmtree(marker.parent, ignore_errors=True)
+
+    def discard(self, token):
+        with self._lock:
+            job = self._jobs.pop(token, None)
+        if job:
+            with job.condition:
+                job.discarded = True
+                if 'running' not in (job.download_state, job.install_state):
+                    job.clean_download()
+                    job.clean_release()
+                job.condition.notify_all()
 
     @staticmethod
     def _source_from_config(config):
@@ -387,10 +468,14 @@ class BridgeReleaseUpdater:
         if not isinstance(target_commit, str) or not SHA_RE.fullmatch(target_commit):
             raise ValueError('Missing or invalid target commit SHA')
         with self._lock:
+            if self._closed:
+                raise RuntimeError('Bridge updater closed')
             job = self._jobs.get(token)
             if job is None:
                 job = _TokenJob(target_commit)
                 self._jobs[token] = job
+            elif job.target_commit != target_commit:
+                raise ValueError('Bridge update target changed')
             return job
 
     def _wait_phase(self, job, state_attr, percent_attr, progress, fail_message):
@@ -398,6 +483,8 @@ class BridgeReleaseUpdater:
         progress(0)
         while True:
             with job.condition:
+                if job.discarded:
+                    raise RuntimeError(job.error or 'Bridge update cancelled')
                 state = getattr(job, state_attr)
                 percent = getattr(job, percent_attr)
                 error = job.error
@@ -422,6 +509,8 @@ class BridgeReleaseUpdater:
             raise ValueError('Invalid repository name')
         job = self._job_for(token, target_commit)
         with job.condition:
+            if job.discarded:
+                raise RuntimeError('Bridge update cancelled')
             if job.download_state == 'done':
                 leader = False
                 already_done = True
@@ -442,13 +531,21 @@ class BridgeReleaseUpdater:
         if not leader:
             self._wait_phase(job, 'download_state', 'download_percent', progress, 'Bridge download failed')
             return
-        staging_root = self.storage / 'bridge-staging'
-        staging_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        staged = Path(tempfile.mkdtemp(prefix='stage-', dir=str(staging_root)))
-        archive_path = staged / 'source.tar.gz'
         try:
+            staging_root = self.storage / 'bridge-staging'
+            staging_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with ExitStack() as stack:
+                fd = os.open(staging_root, os.O_DIRECTORY | os.O_NOFOLLOW)
+                stack.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                staged = job.staged_root = Path(tempfile.mkdtemp(prefix='stage-', dir=str(staging_root)))
+                job.stage_fd = _lock_directory(staged)
+            archive_path = staged / 'source.tar.gz'
+
             def set_percent(value):
                 with job.condition:
+                    if job.discarded:
+                        raise RuntimeError('Bridge update cancelled')
                     job.download_percent = value
                     job.condition.notify_all()
                 progress(value)
@@ -497,26 +594,31 @@ class BridgeReleaseUpdater:
                 'tag': '',
             }
             (source_dir / build_info.STAMP).write_text(json.dumps(stamp, indent=2, sort_keys=True) + '\n')
+            progress(100)
             with job.condition:
-                job.staged_root = staged
+                if job.discarded:
+                    raise RuntimeError('Bridge update cancelled')
                 job.source_dir = source_dir
                 job.download_state = 'done'
                 job.download_percent = 100
                 job.condition.notify_all()
-            progress(100)
         except Exception as error:
-            shutil.rmtree(staged, ignore_errors=True)
             with job.condition:
+                job.clean_download()
                 job.download_state = 'failed'
                 job.error = str(error)[:256]
                 job.condition.notify_all()
+            self.discard(token)
             raise
 
-    def install(self, token, offer, progress):
+    def install(self, token, offer, progress, *, defer_activation=False):
         target_commit = offer.get('target_commit')
-        job = self._job_for(token, target_commit)
+        with self._lock:
+            job = self._jobs.get(token)
+        if not job or job.target_commit != target_commit:
+            raise ValueError('Bridge update package was not downloaded')
         with job.condition:
-            if job.download_state != 'done' or not job.source_dir:
+            if job.discarded or job.download_state != 'done' or not job.source_dir:
                 raise ValueError('Bridge update package was not downloaded')
             if job.install_state == 'done':
                 leader = False
@@ -538,12 +640,11 @@ class BridgeReleaseUpdater:
         if not leader:
             self._wait_phase(job, 'install_state', 'install_percent', progress, 'Bridge installation failed')
             return
-        install_lock = release_dir = None
-        activated = False
+
         try:
-            lock_path = HOST_INSTALL_LOCK if self.install_root == DEFAULT_INSTALL_ROOT else self.install_root / '.install.lock'
+            lock_path = self._install_lock_path
             lock_path.parent.mkdir(parents=True, exist_ok=True)
-            install_lock = lock_path.open('a')
+            install_lock = job.install_lock = lock_path.open('a')
             try:
                 fcntl.flock(install_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -555,11 +656,14 @@ class BridgeReleaseUpdater:
             self._validate_offer_source(self._source(), offer)
             releases_dir = self.install_root / 'releases'
             releases_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
-            release_dir = Path(tempfile.mkdtemp(prefix='release-', dir=str(releases_dir)))
+            release_dir = job.release_dir = Path(tempfile.mkdtemp(prefix='release-', dir=str(releases_dir)))
+            (release_dir / '.preparing').touch()
             release_dir.chmod(0o755)
 
             def set_percent(value):
                 with job.condition:
+                    if job.discarded:
+                        raise RuntimeError('Bridge update cancelled')
                     job.install_percent = value
                     job.condition.notify_all()
                 progress(value)
@@ -593,44 +697,67 @@ class BridgeReleaseUpdater:
                 check=True,
                 timeout=30,
             )
-            self._maybe_patch_firmware(release_dir, venv_python)
-
-            previous = None
-
-            def activate(config):
-                nonlocal previous
-                self._validate_offer_source(self._source_from_config(config), offer)
-                self._install_host_units(release_dir)
-                previous = _swap_current_symlink(self.install_root, release_dir)
-
-            if self.config_path and self.config_path.is_file():
-                update_config_file(self.config_path, activate)
-            else:
-                activate({})
-            activated = True
-            _prune_releases(releases_dir, release_dir, previous)
-            with self._lock:
-                self.installed_commit = target_commit
-                self._cached_check = None
             with job.condition:
+                if job.discarded:
+                    raise RuntimeError('Bridge update cancelled')
+                job.clean_download()
+                # Keep the installer lock until all controller participants
+                # reboot or abandon the job. Manual Web UI installs commit now.
+                if not defer_activation:
+                    self._activate(job, offer)
                 job.install_state = 'done'
                 job.install_percent = 100
                 job.condition.notify_all()
             progress(100)
         except Exception as error:
-            if release_dir and not activated:
-                shutil.rmtree(release_dir, ignore_errors=True)
             with job.condition:
+                job.clean_download()
+                job.clean_release()
                 job.install_state = 'failed'
                 job.error = str(error)[:256]
                 job.condition.notify_all()
+            self.discard(token)
             raise
-        finally:
-            if install_lock is not None:
-                install_lock.close()
-            if job.staged_root:
-                shutil.rmtree(job.staged_root, ignore_errors=True)
-                job.staged_root = None
+
+    def activate(self, offer, delay):
+        with self._lock:
+            job = self._jobs.get(offer['token'])
+        if not job:
+            raise RuntimeError('Missing staged bridge release')
+        with job.condition:
+            if job.discarded or job.install_state != 'done' or not job.release_dir:
+                raise RuntimeError('Bridge release is not ready')
+            self._activate(job, offer, delay)
+
+    def _activate(self, job, offer, delay=None):
+        release = job.release_dir
+        previous = None
+
+        def activate(config):
+            nonlocal previous
+            self._validate_offer_source(self._source_from_config(config), offer)
+            self._maybe_patch_firmware(release, release / '.venv/bin/python')
+            with ExitStack() as cleanup, ExitStack() as rollback:
+                self._install_host_units(release, cleanup, rollback)
+                if self.restart_callback is None and self.install_root == DEFAULT_INSTALL_ROOT:
+                    self._schedule_system_restart(release, 5 if delay is None else delay)
+                (release / '.preparing').unlink()
+                previous = _swap_current_symlink(self.install_root, release)
+                job.release_dir = None
+                rollback.pop_all()
+
+        if self.config_path and self.config_path.is_file():
+            update_config_file(self.config_path, activate)
+        else:
+            activate({})
+        with self._lock:
+            self.installed_commit = job.target_commit
+            self._cached_check = None
+        if delay is not None and self.restart_callback is not None:
+            self.schedule_restart(delay)
+        with suppress(OSError):
+            _prune_releases(release.parent, release, previous)
+        job.clean_release()
 
     def _maybe_patch_firmware(self, release_dir, venv_python):
         if not self.compatible_path or not self.compatible_path.is_file():
@@ -661,44 +788,60 @@ class BridgeReleaseUpdater:
             return
         self.command_runner([str(venv_python), str(patch_script), '--apply'], check=True, timeout=30)
 
-    def _install_host_units(self, release_dir):
-        if self.bin_dir and self.bin_dir.is_dir() and os.access(self.bin_dir, os.W_OK):
-            cli_src = release_dir / 'scripts/cr100-bridge'
-            if cli_src.is_file():
-                target = self.bin_dir / 'cr100-bridge'
-                fd, temp_name = tempfile.mkstemp(prefix='.cr100-bridge-', dir=str(self.bin_dir))
-                try:
-                    with os.fdopen(fd, 'wb') as out:
-                        out.write(cli_src.read_bytes())
-                        os.fchmod(out.fileno(), 0o755)
-                    os.replace(temp_name, target)
-                finally:
-                    Path(temp_name).unlink(missing_ok=True)
-        if self.systemd_dir and self.systemd_dir.is_dir() and os.access(self.systemd_dir, os.W_OK):
-            updated = False
-            for service in sorted((release_dir / 'systemd').glob('*.service')):
-                target = self.systemd_dir / service.name
-                fd, temp_name = tempfile.mkstemp(prefix='.' + service.name + '-', dir=str(self.systemd_dir))
-                try:
-                    with os.fdopen(fd, 'wb') as out:
-                        out.write(service.read_bytes())
-                        os.fchmod(out.fileno(), 0o644)
-                    os.replace(temp_name, target)
-                    updated = True
-                finally:
-                    Path(temp_name).unlink(missing_ok=True)
-            if updated and self.systemd_dir == Path('/etc/systemd/system') and Path('/run/systemd/system').is_dir():
-                self.command_runner(['systemctl', 'daemon-reload'], check=True, timeout=15)
+    def _reload_units(self):
+        if self.systemd_dir == Path('/etc/systemd/system') and Path('/run/systemd/system').is_dir():
+            self.command_runner(['systemctl', 'daemon-reload'], check=True, timeout=15)
+
+    def _install_host_units(self, release_dir, cleanup, rollback):
+        def replace(source, directory, mode):
+            target = directory / source.name
+            # Same-filesystem hard links preserve ownership, mode and symlinks.
+            work = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=directory, prefix='.cr100-')))
+            backup, new = work / 'old', work / 'new'
+            existed = target.exists() or target.is_symlink()
+            if existed:
+                os.link(target, backup, follow_symlinks=False)
+            new.write_bytes(source.read_bytes())
+            new.chmod(mode)
+            os.replace(new, target)
+            if existed:
+                rollback.callback(os.replace, backup, target)
+            else:
+                rollback.callback(target.unlink, missing_ok=True)
+
+        cli = release_dir / 'scripts/cr100-bridge'
+        if self.bin_dir and self.bin_dir.is_dir() and cli.is_file():
+            replace(cli, self.bin_dir, 0o755)
+        if self.systemd_dir and self.systemd_dir.is_dir():
+            services = sorted((release_dir / 'systemd').glob('*.service'))
+            if services:
+                rollback.callback(self._reload_units)
+                for service in services:
+                    replace(service, self.systemd_dir, 0o644)
+                self._reload_units()
+
+    def _schedule_system_restart(self, release, delay):
+        self.command_runner(['systemd-run', '--collect', '--property=Type=exec',
+                             '/usr/bin/python3', str(Path(__file__).resolve()),
+                             '--restart-release', str(release), str(delay)], check=True, timeout=15)
+        with self._restart_lock:
+            self._scheduled_release = release
 
     def schedule_restart(self, delay=5.0):
+        # Production activation already handed off to systemd before the swap.
+        # Only injected callbacks use a local timer.
         with self._restart_lock:
-            if self._closed:
+            if self._closed or self.restart_callback is None:
                 return
             self._restart_pending = True
             self._arm_restart_timer_locked(delay)
 
     def expedite_restart(self, delay=1.0):
         with self._restart_lock:
+            if self._scheduled_release:
+                with suppress(OSError):
+                    (self._scheduled_release / '.restart-now').touch()
+                return
             if self._closed or not self._restart_pending:
                 return
             self._arm_restart_timer_locked(delay)
@@ -713,7 +856,7 @@ class BridgeReleaseUpdater:
 
     def _run_restart(self):
         with self._restart_lock:
-            if self._closed or not self._restart_pending:
+            if not self._restart_pending:
                 return
             self._restart_pending = False
             self._restart_timer = None
@@ -722,9 +865,12 @@ class BridgeReleaseUpdater:
             callback()
 
     def close(self):
-        with self._restart_lock:
+        with self._lock:
             self._closed = True
-            self._restart_pending = False
-            if self._restart_timer is not None:
-                self._restart_timer.cancel()
-                self._restart_timer = None
+            tokens = list(self._jobs)
+        for token in tokens:
+            self.discard(token)
+
+
+if __name__ == '__main__' and len(sys.argv) == 4 and sys.argv[1] == '--restart-release':
+    _restart_release(Path(sys.argv[2]), float(sys.argv[3]))

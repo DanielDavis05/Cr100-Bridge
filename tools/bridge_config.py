@@ -122,6 +122,7 @@ def apply_rooms(config, wanted, library, source, listing, platforms, automatic=F
         if 'devices_area' in previous: room['devices_area'] = previous['devices_area']
         # Per-speaker AirPlay 2 toggle and optional overrides.
         hidden_airplay = config.get('room_airplay') or {}
+        hidden_airplay_opts = (config.get('room_airplay_options') or {}).get(key) or {}
         if 'airplay' in item:
             airplay_on = bool(item.get('airplay'))
         elif 'airplay' in previous:
@@ -130,12 +131,14 @@ def apply_rooms(config, wanted, library, source, listing, platforms, automatic=F
             airplay_on = bool(hidden_airplay.get(key))
         if airplay_on:
             room['airplay'] = True
-        airplay_name = (item['airplay_name'] if 'airplay_name' in item else previous.get('airplay_name') or '').strip()
+        airplay_name = (item['airplay_name'] if 'airplay_name' in item
+                        else previous.get('airplay_name') or hidden_airplay_opts.get('airplay_name') or '').strip()
         if len(airplay_name) > 63:
             raise ConfigError(400, 'Keep AirPlay names to 63 characters.')
         if airplay_name:
             room['airplay_name'] = airplay_name
-        airplay_format = (item['airplay_format'] if 'airplay_format' in item else previous.get('airplay_format') or '').strip().lower()
+        airplay_format = (item['airplay_format'] if 'airplay_format' in item
+                          else previous.get('airplay_format') or hidden_airplay_opts.get('airplay_format') or '').strip().lower()
         if airplay_format and airplay_format not in ('wav', 'mp3'):
             raise ConfigError(400, 'AirPlay format must be wav or mp3.')
         if airplay_format:
@@ -160,20 +163,28 @@ def apply_rooms(config, wanted, library, source, listing, platforms, automatic=F
         assigned[key] = slots[key] = free[0]
     for key, room in new_rooms: room['slot'] = assigned[key]
     config['rooms'] = [room for _, room in new_rooms]
-    # Icons and AirPlay toggles of speakers hidden now are kept, so showing one again restores them.
+    # Icons and AirPlay preferences of speakers hidden now are kept, so showing one again restores them.
     kept = dict(config.get('room_icons') or {})
     kept_airplay = dict(config.get('room_airplay') or {})
+    kept_airplay_opts = dict(config.get('room_airplay_options') or {})
     for room in rooms:
-        if room_key_ref(room) and room.get('icon'): kept[room_key(room)] = room['icon']
-        if room_key_ref(room) and room.get('airplay'): kept_airplay[room_key(room)] = True
+        if room_key_ref(room):
+            rkey = room_key(room)
+            if room.get('icon'): kept[rkey] = room['icon']
+            if room.get('airplay'): kept_airplay[rkey] = True
+            opts = {k: room[k] for k in ('airplay_name', 'airplay_format') if room.get(k)}
+            if opts: kept_airplay_opts[rkey] = opts
     for key, room in new_rooms:
         if room_key_ref(room):
             kept.pop(key, None)
             kept_airplay.pop(key, None)
+            kept_airplay_opts.pop(key, None)
     if kept: config['room_icons'] = kept
     else: config.pop('room_icons', None)
     if kept_airplay: config['room_airplay'] = kept_airplay
     else: config.pop('room_airplay', None)
+    if kept_airplay_opts: config['room_airplay_options'] = kept_airplay_opts
+    else: config.pop('room_airplay_options', None)
     config['player_slots'] = {k: v for k, v in slots.items() if k.startswith(('media_player.', 'sonos:'))}
     if library is not None and (library not in keys or not library.startswith(prefix)
                                 or (source == 'ha' and platforms.get(library, 'sonos') != 'sonos')):

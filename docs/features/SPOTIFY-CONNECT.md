@@ -1,5 +1,8 @@
 # Starting Spotify Connect autoplay from the bridge
 
+See [queue playback, repeat and Autoplay](QUEUE-PLAYBACK.md) for current behavior.
+The research sections below describe earlier experiments and design decisions.
+
 ## Spotify Up Next on the CR100
 
 Open the room's **Queue** on the CR100 during Spotify Connect playback. The
@@ -426,7 +429,8 @@ the listener's own Spotify music) or `active` (the current track was started by
 Autoplay). `SpotifyAutoplay.status()` answers from its run table: a run whose
 current track came from `_recommend()` is `active`; the flag is set before the
 speaker is told to play the recommendation and cleared when an explicit queue
-row takes over. Without a run, a Spotify row in the Sonos queue reads `armed`.
+row takes over. Repeat suppresses the Autoplay icon. With repeat off, a Spotify row in the
+Sonos queue can read `armed` while the bridge adopts it.
 External Spotify Connect sessions are never adopted and read `off`.
 
 While a room reads `armed` or `active`, its AVTransport event carries

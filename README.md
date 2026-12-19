@@ -55,6 +55,8 @@ Open **Music Services** to forward accounts already linked in the Sonos app. Cho
 
 Choose **Spotify → Sonos-managed** and enable **Show Spotify on the controller** to use your Sonos Spotify account independently of the other services. For non-Sonos rooms, complete both bridge Spotify sign-ins in **Bridge-managed** mode first. Other forwarded services require a Sonos room.
 
+See [queue playback, repeat and Spotify Autoplay](docs/features/QUEUE-PLAYBACK.md) for play modes and speaker-specific behavior.
+
 Artwork from private addresses is blocked by default. For a trusted local artwork server, add its exact scheme, IP address and port to `sonos_smapi.trusted_art_origins` in the bridge configuration, for example `["http://192.168.1.20:32400"]`. Only add servers you trust to receive artwork requests.
 
 ## Controller firmware

@@ -110,6 +110,17 @@ class MemoryHousehold(unittest.TestCase):
     def tearDown(self):
         self.house.close()
 
+    def test_leave_unjoins_visible_coordinator_with_hidden_or_visible_physical_leader(self):
+        for members in (['hidden', 'den'], ['den', 'hall']):
+            with self.subTest(members=members):
+                self.one.groups['den'] = members
+                self.house.sync_groups()
+                self.assertEqual(self.house.coordinator[self.den.config.udn], self.den.config.udn)
+                self.one.calls.clear()
+                self.house.leave(self.den.config.udn)
+                self.house.leave(self.den.config.udn)
+                self.assertEqual(self.one.calls, [('den', 'unjoin')])
+
     def test_actions_and_state_go_through_the_room(self):
         status, body = soap(self.den, AVT, 'AVTransport', 'Play', '<InstanceID>0</InstanceID><Speed>1</Speed>')
         self.assertEqual(status, 200)

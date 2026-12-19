@@ -394,11 +394,11 @@ def test_live_radiotime_webui_radio_tab_end_to_end(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.fullstack
-def test_show_listen_now_opens_live_airings(tmp_path: Path):
+def test_show_listen_now_opens_live_airings(tmp_path: Path, live_radio_show):
     _, _, catalog = _live_catalog(tmp_path)
-    p17 = catalog.browse('show:p17')
-    listen_now = next(i for i in p17.items if i.title.lower() == 'listen now')
-    assert listen_now.id != 'show:p17', 'Listen now collided with parent show:p17!'
+    show = catalog.browse(live_radio_show['id'])
+    listen_now = next(i for i in show.items if i.title.lower() == 'listen now')
+    assert listen_now.id != live_radio_show['id'], 'Listen now collided with parent show!'
     airings = catalog.browse(listen_now.id)
     assert airings.total >= 1 and any(i.kind == 'station' for i in airings.items)
     assert all(i.title.lower() != 'listen now' for i in airings.items)

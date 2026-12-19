@@ -138,6 +138,45 @@ def _service_active(name):
         return False
 
 
+def _process_running(name):
+    """Fallback Linux /proc check when systemd is unavailable."""
+    proc_root = Path('/proc')
+    if not proc_root.is_dir():
+        return False
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if (entry / 'comm').read_text(encoding='utf-8', errors='replace').strip() == name:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _port_has_established_client(port):
+    """Only rule out a connection when both TCP tables could be inspected."""
+    target_hex = f'{int(port):04X}'
+    complete = True
+    for table in ('/proc/net/tcp', '/proc/net/tcp6'):
+        try:
+            lines = Path(table).read_text(encoding='ascii', errors='replace').splitlines()[1:]
+        except OSError:
+            complete = False
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            local_addr, state = parts[1], parts[3]
+            if state != '01':
+                continue
+            _, _, port_hex = local_addr.rpartition(':')
+            if port_hex.upper() == target_hex:
+                return True
+    return False if complete else None
+
+
 def probe_airplay2(binary=None, *, run=subprocess.run, check_services=True):
     """Inspect whether AirPlay 2 binaries and companion daemons are installed."""
     path = _find_binary('shairport-sync', binary)
@@ -174,7 +213,9 @@ def probe_airplay2(binary=None, *, run=subprocess.run, check_services=True):
     info['metadata'] = 'metadata' in tokens
     info['dbus'] = 'dbus' in tokens
     if check_services:
-        info['nqptp_active'] = _service_active('nqptp') or Path('/dev/shm/nqptp').exists()
+        shm = Path('/dev/shm')
+        nqptp_shm = shm.is_dir() and any(shm.glob('nqptp*'))
+        info['nqptp_active'] = _service_active('nqptp') or _process_running('nqptp') or nqptp_shm
         info['avahi_active'] = _service_active('avahi-daemon') or Path('/run/avahi-daemon/socket').exists()
     else:
         info['nqptp_active'] = True
@@ -182,8 +223,8 @@ def probe_airplay2(binary=None, *, run=subprocess.run, check_services=True):
     missing = []
     if not info['airplay2']:
         missing.append('shairport-sync is built without AirPlay 2 support (--with-airplay-2)')
-    if not (info['stdout_backend'] or info['pipe_backend']):
-        missing.append('shairport-sync lacks stdout/pipe audio output')
+    if not info['stdout_backend']:
+        missing.append('shairport-sync lacks stdout audio output')
     if not info['metadata']:
         missing.append('shairport-sync lacks metadata support (--with-metadata)')
     if not info['nqptp_installed'] and not info['nqptp_active']:
@@ -345,7 +386,7 @@ class AirPlayInstance:
     def __init__(self, room_key, udn, name, slot, run_dir, callbacks, *,
                  binary=None, interface='', base_port=DEFAULT_BASE_PORT,
                  udp_base=DEFAULT_UDP_BASE, dbus_bus='system',
-                 process_factory=None, dbus_runner=None, log=None):
+                 process_factory=None, dbus_runner=None, log=None, manager=None):
         self.room_key = room_key
         self.udn = udn
         self.name = sanitize_airplay_name(name)
@@ -371,7 +412,7 @@ class AirPlayInstance:
         self.running = False
         self.last_error = ''
         self._supervisor = None
-        self._meta_thread = None
+        self.manager = manager
 
     def render_config(self):
         """Generate an isolated AirPlay 2 shairport-sync.conf for this room."""
@@ -423,15 +464,22 @@ class AirPlayInstance:
             os.mkfifo(self.meta_pipe, 0o600)
         self.config_path.write_text(self.render_config(), encoding='utf-8')
 
+    def _set_status(self, proc, error=''):
+        with self.lock:
+            running = proc is not None
+            changed = (self.running, self.last_error) != (running, error)
+            self.process = proc
+            self.running = running
+            self.last_error = error
+        if changed and self.manager is not None:
+            self.manager._status_changed(self)
+
     def start(self):
         if not self.binary:
-            self.last_error = 'shairport-sync binary not found'
+            self._set_status(None, 'shairport-sync binary not found')
             return False
         self._prepare_files()
         self.stop_event.clear()
-        self._meta_thread = threading.Thread(
-            target=self._read_metadata_loop, name=f'airplay-meta-{self.slot}', daemon=True)
-        self._meta_thread.start()
         self._supervisor = threading.Thread(
             target=self._supervise_loop, name=f'airplay-proc-{self.slot}', daemon=True)
         self._supervisor.start()
@@ -441,14 +489,11 @@ class AirPlayInstance:
         self.stop_event.set()
         with self.lock:
             proc = self.process
-            self.process = None
-            self.running = False
+        self._set_status(None)
         if proc is not None:
             self._terminate(proc)
         if self._supervisor and self._supervisor is not threading.current_thread():
             self._supervisor.join(timeout=2)
-        if self._meta_thread and self._meta_thread is not threading.current_thread():
-            self._meta_thread.join(timeout=1)
 
     @staticmethod
     def _terminate(proc):
@@ -463,57 +508,94 @@ class AirPlayInstance:
         except (OSError, ProcessLookupError):
             pass
         finally:
-            if proc.stdout:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
 
     def _supervise_loop(self):
         delay = RESTART_FIRST
         while not self.stop_event.is_set():
             started = time.monotonic()
             proc = None
+            stderr_chunks = []
+            stderr_thread = None
+            error_text = ''
+            # A fresh FIFO reader and parser keep buffered metadata from crossing restarts.
+            meta_stop = threading.Event()
+            meta_thread = threading.Thread(
+                target=self._read_metadata_loop, args=(meta_stop,),
+                name=f'airplay-meta-{self.slot}', daemon=True)
+            meta_thread.start()
             try:
                 proc = self.process_factory(
                     [self.binary, '-c', str(self.config_path)],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, bufsize=0, close_fds=True)
-                with self.lock:
-                    self.process = proc
-                    self.running = True
-                    self.last_error = ''
+                self._set_status(proc)
+                if self.stop_event.is_set():
+                    return
+                if proc.stderr is not None:
+                    stderr_thread = threading.Thread(
+                        target=self._drain_stderr, args=(proc.stderr, stderr_chunks),
+                        name=f'airplay-err-{self.slot}', daemon=True)
+                    stderr_thread.start()
                 self.log({'event': 'airplay-started', 'room': self.room_key,
                           'name': self.name, 'port': self.port})
                 self._pump_pcm(proc)
-                stderr_tail = b''
-                if proc.stderr:
-                    try:
-                        stderr_tail = proc.stderr.read(4096)
-                    except OSError:
-                        pass
                 code = proc.wait()
+                if stderr_thread is not None:
+                    stderr_thread.join(timeout=1)
                 if not self.stop_event.is_set():
-                    detail = stderr_tail.decode('utf-8', errors='replace').strip()
-                    self.last_error = detail or f'exited with code {code}'
+                    detail = b''.join(stderr_chunks).decode('utf-8', errors='replace').strip()
+                    error_text = detail or f'exited with code {code}'
                     self.log({'event': 'airplay-exited', 'room': self.room_key,
-                              'code': code, 'error': self.last_error})
+                              'code': code, 'error': error_text})
             except OSError as error:
-                self.last_error = str(error)
+                error_text = str(error)
                 self.log({'event': 'airplay-launch-failed', 'room': self.room_key, 'error': str(error)})
             finally:
-                with self.lock:
-                    if self.process is proc:
-                        self.process = None
-                    self.running = False
+                meta_stop.set()
+                self._set_status(None, error_text if not self.stop_event.is_set() else '')
                 if proc is not None:
                     self._terminate(proc)
+                meta_thread.join()
             if self.stop_event.is_set():
                 return
+            if proc is not None:
+                if self.manager is None:
+                    self._on_meta_event('receiver_exit', {})
+                else:
+                    self.manager._receiver_exited(self)
             if time.monotonic() - started >= STABLE_AFTER:
                 delay = RESTART_FIRST
             self.stop_event.wait(delay)
             delay = min(RESTART_MAX, delay * 2)
+
+    @staticmethod
+    def _drain_stderr(stream, chunks, max_bytes=4096):
+        """Continuously drain stderr into a bounded tail so shairport-sync never blocks on a full pipe."""
+        total = 0
+        try:
+            fd = stream.fileno()
+        except (OSError, ValueError, AttributeError):
+            fd = None
+        while True:
+            try:
+                data = os.read(fd, 4096) if fd is not None else stream.read(4096)
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+            total += len(data)
+            while total > max_bytes and len(chunks) > 1:
+                total -= len(chunks.pop(0))
+            if total > max_bytes and chunks:
+                chunks[0] = chunks[0][-max_bytes:]
+                total = len(chunks[0])
 
     def _pump_pcm(self, proc):
         on_pcm = self.callbacks.get('pcm')
@@ -530,9 +612,9 @@ class AirPlayInstance:
             if callable(on_pcm):
                 on_pcm(self.room_key, data)
 
-    def _read_metadata_loop(self):
+    def _read_metadata_loop(self, meta_stop):
         parser = ShairportMetadataParser(self._on_meta_event)
-        while not self.stop_event.is_set():
+        while not meta_stop.is_set():
             fd = None
             try:
                 # Open RDWR + NONBLOCK so opening the FIFO never blocks on shutdown.
@@ -540,7 +622,7 @@ class AirPlayInstance:
                 import selectors
                 with selectors.DefaultSelector() as sel:
                     sel.register(fd, selectors.EVENT_READ)
-                    while not self.stop_event.is_set():
+                    while not meta_stop.is_set():
                         if not sel.select(0.25):
                             continue
                         try:
@@ -551,7 +633,7 @@ class AirPlayInstance:
                             break
                         parser.feed(chunk)
             except OSError:
-                self.stop_event.wait(0.5)
+                meta_stop.wait(0.5)
             finally:
                 if fd is not None:
                     try:
@@ -594,6 +676,12 @@ class AirPlayInstance:
     def drop_session(self):
         return self._dbus_call(DBUS_MAIN_INTERFACE, 'DropSession')
 
+    def has_connected_client(self):
+        with self.lock:
+            if not self.running:
+                return False
+        return _port_has_established_client(self.port)
+
     def snapshot(self):
         with self.lock:
             return {
@@ -628,11 +716,28 @@ class AirPlayManager:
         self.lock = threading.RLock()
         self.instances = {}          # room_key -> AirPlayInstance
         self._probe_cache = None
+        self.revision = 0
+        self._exit_lock = threading.RLock()
+
+    def _status_changed(self, instance):
+        with self.lock:
+            if self.instances.get(instance.room_key) is instance:
+                self.revision += 1
+
+    def _receiver_exited(self, instance):
+        # Serialize the identity check and synchronous callback with replacement.
+        # Playback may call back into the manager, so release the state lock first.
+        with self._exit_lock:
+            if self.instance(instance.room_key) is instance and not instance.stop_event.is_set():
+                instance._on_meta_event('receiver_exit', {})
 
     def probe(self, refresh=False):
         with self.lock:
             if refresh or self._probe_cache is None:
-                self._probe_cache = self._probe_fn()
+                status = self._probe_fn()
+                if self._probe_cache != status:
+                    self.revision += 1
+                self._probe_cache = status
             return dict(self._probe_cache)
 
     def sync_rooms(self, specs):
@@ -645,7 +750,7 @@ class AirPlayManager:
         wanted = {spec['room_key']: spec for spec in specs}
         to_stop = []
         to_start = []
-        with self.lock:
+        with self._exit_lock, self.lock:
             for key in list(self.instances):
                 inst = self.instances[key]
                 spec = wanted.get(key)
@@ -664,10 +769,12 @@ class AirPlayManager:
                             base_port=self.base_port, udp_base=self.udp_base,
                             dbus_bus=self.dbus_bus,
                             process_factory=self.process_factory,
-                            dbus_runner=self.dbus_runner, log=self.log,
+                            dbus_runner=self.dbus_runner, log=self.log, manager=self,
                         )
                         self.instances[key] = inst
                         to_start.append(inst)
+            if to_start or to_stop:
+                self.revision += 1
         for inst in to_stop:
             inst.stop()
         for inst in to_start:
@@ -690,6 +797,10 @@ class AirPlayManager:
         inst = self.instance(room_key)
         return inst.drop_session() if inst else False
 
+    def has_connected_client(self, room_key):
+        inst = self.instance(room_key)
+        return inst.has_connected_client() if inst else None
+
     def status(self):
         probe = self.probe()
         with self.lock:
@@ -697,8 +808,10 @@ class AirPlayManager:
         return {'probe': probe, 'devices': devices}
 
     def close(self):
-        with self.lock:
+        with self._exit_lock, self.lock:
             instances = list(self.instances.values())
+            if instances:
+                self.revision += 1
             self.instances.clear()
         for inst in instances:
             inst.stop()

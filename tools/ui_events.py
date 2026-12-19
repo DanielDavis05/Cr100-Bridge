@@ -154,6 +154,7 @@ class UIEventGateway:
         self.register('bridge.info', self._info, scope='bridge', mutates=False)
         self.register('bridge.status', self._status, scope='bridge', mutates=False)
         self.register('radio.setting.apply', self._radio_setting_apply)
+        self.register('queue.repeat.set', self._set_repeat)
 
     def register(self, name, handler, *, scope='room', mutates=True):
         if not isinstance(name, str) or not NAME.fullmatch(name) or not callable(handler):
@@ -309,6 +310,54 @@ class UIEventGateway:
             self._prune()
             return result
 
+    def _repeat_target(self, player):
+        if player.state.informational or player.state.backend is None:
+            return None, None
+        udn = self.household.coordinator.get(player.config.udn, player.config.udn)
+        room = self.household.by_udn[udn].state.backend
+        if room is None or not room.available:
+            return None, None
+        for source in (self.household.radio_playback, self.household.cast_playback):
+            if source and source.session(udn):
+                return None, None
+        for policy in self.autoplay_policies():
+            reader = getattr(policy, 'finite_repeat', None)
+            if reader and reader(room) is not None:
+                return room, policy
+        if room.binding.is_sonos:
+            avt = getattr(room, 'avt', None)
+            if avt is not None:
+                if not room.playing_queue(avt): return None, None
+            elif not room.attributes.get('queue_position') or (room.attributes.get('media_content_id') or '').startswith('x-sonos-vli:'):
+                return None, None
+        elif not getattr(room, 'playing_bridge', lambda: None)():
+            return None, None
+        return (room, None) if room.supports('repeat') else (None, None)
+
+    def repeat_now(self, player):
+        room, policy = self._repeat_target(player)
+        if room is None: return 'unavailable'
+        return policy.finite_repeat(room) if policy else room.shuffle_repeat()[1]
+
+    def _set_repeat(self, context, params):
+        from backends import BackendError
+        if set(params) != {'repeat'} or params['repeat'] not in ('one', 'off', 'all'):
+            raise UIEventError('invalid_parameters', 'Choose a repeat mode')
+        room, policy = self._repeat_target(context.player)
+        if room is None or (policy and params['repeat'] == 'all'):
+            raise UIEventError('unsupported_room', 'Repeat is unavailable for this source')
+        desired = params['repeat']
+        try:
+            if policy:
+                if policy.finite_repeat(room, desired) != desired:
+                    raise BackendError('Playback changed. Reopen Play Mode.')
+            else:
+                room.set_play_mode(room.shuffle_repeat()[0], desired)
+        except BackendError as error:
+            raise UIEventError('play_mode_failed', str(error)) from None
+        room.backend.changed(room.key)
+        return UIResult({'one': 'Repeat Track', 'all': 'Repeat Queue', 'off': 'Repeat off'}[desired])
+
     def autoplay_preference(self):
         """The saved household Spotify Autoplay setting: on, off or unavailable."""
         if self.autoplay_config_path is None: return 'unavailable'
@@ -375,10 +424,16 @@ class UIEventGateway:
             else:
                 value = devices.feedback(player, address) if devices else 'deferred'
             return {'StringValue': value}
-        if variable in (ROOM_CAPABILITIES_VARIABLE, AUTOPLAY_VARIABLE, AUTOPLAY_NOW_VARIABLE, QUEUE_SOURCE_VARIABLE):
+        if variable in (ROOM_CAPABILITIES_VARIABLE, AUTOPLAY_VARIABLE, AUTOPLAY_NOW_VARIABLE, QUEUE_SOURCE_VARIABLE,
+                        'CR100_UIRepeat', 'CR100_UIPlaybackIcon'):
             if action != 'GetString':
                 raise UIEventError('invalid_request', 'Controller settings status is read-only')
             self._identity(address)
+            if variable in ('CR100_UIRepeat', 'CR100_UIPlaybackIcon'):
+                repeat = self.repeat_now(player)
+                if variable == 'CR100_UIRepeat' or repeat == 'one':
+                    return {'StringValue': repeat}
+                return {'StringValue': self.autoplay_now(player)}
             if variable == AUTOPLAY_VARIABLE:
                 return {'StringValue': self.autoplay_preference()}
             if variable == AUTOPLAY_NOW_VARIABLE:

@@ -24,6 +24,21 @@ class StoreTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / 'radio.json'
 
+    def test_full_favorites_rejects_both_additions_without_committing(self):
+        events = []
+        store = RadioStore(self.path, on_change=events.append)
+        before = store.import_data(dict(version=1, favorites=[station(i) for i in range(10000)]))
+        saved = self.path.read_bytes()
+        events.clear()
+        for add in (lambda: store.add_favorite(station(10000)),
+                    lambda: store.add_custom('Extra', 'https://example.org/live.mp3')):
+            with self.assertRaisesRegex(ValueError, 'favorites must be a bounded list'):
+                add()
+            self.assertEqual(store._state, before)
+            self.assertEqual(self.path.read_bytes(), saved)
+            self.assertEqual(RadioStore(self.path).snapshot(), before)
+            self.assertEqual(events, [])
+
     def test_restart_and_cross_instance_read(self):
         one, two = RadioStore(self.path), RadioStore(self.path)
         one.add_favorite(station())

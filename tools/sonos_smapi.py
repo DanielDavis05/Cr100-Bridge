@@ -20,6 +20,7 @@ import html
 import http.client
 import io
 import ipaddress
+import os
 import re
 import socket
 import ssl
@@ -29,6 +30,8 @@ from typing import Callable
 from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 import xml.etree.ElementTree as ET
 
+from backends import BackendError
+import sonos_upnp
 from provider_playback import QueueItem
 from smapi_service import SmapiFault, SmapiService, text
 
@@ -80,6 +83,108 @@ class NativeSmapiPlan:
     fallback_uri: str | None = None
     fallback_kind: str | None = None
     expand_tracks: Callable[[], tuple[QueueItem, ...]] | None = None
+
+
+def _queue_state(base, index=0, count=1):
+    # AVTransport and HA's event caches can describe a stream or an earlier queue.
+    try:
+        state = sonos_upnp.soap(base, 'ContentDirectory', 'Browse', [
+            ('ObjectID', 'Q:0'), ('BrowseFlag', 'BrowseDirectChildren'), ('Filter', '*'),
+            ('StartingIndex', index), ('RequestedCount', count), ('SortCriteria', '')])
+        return int(state['TotalMatches']), int(state['UpdateID']), state.get('Result', '')
+    except (sonos_upnp.UPnPFault, KeyError, TypeError, ValueError) as error:
+        raise BackendError('Could not verify the Sonos queue') from error
+
+
+def _remove_range(call, first, count, update):
+    call('RemoveTrackRangeFromQueue', [('UpdateID', update), ('StartingIndex', first),
+                                       ('NumberOfTracks', count)])
+
+
+def _rollback_tracks(base, call, original, first, attempted):
+    # An unanswered add may have committed. Only remove rows we can still
+    # identify, using the read's revision to guard against a subsequent edit.
+    matched = 0
+    revision = None
+    while True:
+        total, update, xml = _queue_state(base, first - 1 + matched,
+                                          min(EXPAND_PAGE_SIZE, len(attempted) - matched))
+        if revision is not None and update != revision:
+            return
+        revision = update
+        added = total - original
+        if added <= matched or added > len(attempted):
+            return
+        rows = sonos_upnp.parse_didl(xml)[:added - matched]
+        if not rows or any(row['res'] != attempted[matched + i].uri for i, row in enumerate(rows)):
+            return
+        matched += len(rows)
+        if matched == added:
+            _remove_range(call, first, added, update)
+            return
+
+
+def enqueue_native_plan(plan, base, call, *, as_next=False, desired=0, replace=False):
+    """Stage a replacement at the tail, then drop the old prefix in one action."""
+    def add(item, position, next_track):
+        response = call('AddURIToQueue', [
+            ('EnqueuedURI', item.uri), ('EnqueuedURIMetaData', item.metadata),
+            ('DesiredFirstTrackNumberEnqueued', position), ('EnqueueAsNext', int(next_track))])
+        try:
+            first, added, length = (int(response[key]) for key in
+                                    ('FirstTrackNumberEnqueued', 'NumTracksAdded', 'NewQueueLength'))
+        except (KeyError, TypeError, ValueError) as error:
+            raise BackendError('Incomplete Sonos queue response') from error
+        if first < 1 or added < 1 or first + added - 1 > length:
+            raise BackendError('Invalid Sonos queue response')
+        return first, added, length
+
+    rejection = BackendError('No playable Sonos item')
+    original = _queue_state(base)[0] if replace else None
+    for item in plan.candidates:
+        try:
+            first, added, length = add(item, desired, as_next)
+            break
+        except BackendError as error:
+            if not sonos_upnp.container_rejected(error):
+                raise
+            rejection = error
+    else:
+        if not plan.candidates:
+            raise rejection
+        tracks = tuple(plan.expand_tracks()) if callable(plan.expand_tracks) else ()
+        if not tracks:
+            raise rejection
+        if original is None:
+            original = _queue_state(base)[0]
+        first = desired or original + 1
+        added = 0
+        try:
+            for offset, item in enumerate(tracks):
+                position, count, length = add(item, first + offset if as_next else 0, as_next and not offset)
+                if not offset and as_next:
+                    first = position
+                if position != first + offset or count != 1 or length != original + offset + 1:
+                    raise BackendError('Sonos queue changed during insertion')
+                added += 1
+        except BackendError:
+            try:
+                _rollback_tracks(base, call, original, first, tracks[:offset + 1])
+            except BackendError as cleanup:
+                raise BackendError('Could not confirm removal of partially queued tracks') from cleanup
+            raise
+
+    if replace:
+        if first != original + 1 or length != original + added:
+            raise BackendError('Sonos queue changed during replacement')
+        if original:
+            total, update, _ = _queue_state(base)
+            if total != length:
+                raise BackendError('Sonos queue changed during replacement')
+            _remove_range(call, 1, original, update)
+            first, length = 1, added
+    return {'FirstTrackNumberEnqueued': str(first), 'NumTracksAdded': str(added),
+            'NewQueueLength': str(length)}
 
 
 def _host_from_url(value):
@@ -167,30 +272,53 @@ def resolve_sonos_speaker(config, backends=None, *, allow_ssdp=True):
     return next(_speaker_candidates(config, backends, allow_ssdp=allow_ssdp), ('', ''))
 
 
-def discover_household(config, backends, log, discover=None):
-    seen = set()
-    for host, source in _speaker_candidates(config, backends, allow_ssdp=discover is None):
-        if host in seen:
-            continue
-        seen.add(host)
+_RECOVERED_HOST = 'CR100_SMAPI_RECOVERED_HOST'
+_DISCOVERY_BATCH = 3
+
+
+def discover_household(config, backends, log, discover=None, *, offset=0):
+    # Keep SSDP lazy. Never use a hint as an address in its own right.
+    candidates = {}
+    for host, source in _speaker_candidates(config, backends, allow_ssdp=False):
+        candidates.setdefault(host, source)
+    hosts = list(candidates)
+    recovered = os.environ.pop(_RECOVERED_HOST, '') if discover is None else ''
+    if hosts:
+        start = hosts.index(recovered) if recovered in candidates else offset % len(hosts)
+        hosts = hosts[start:] + hosts[:start]
+
+    def attempts():
+        for host in hosts[:_DISCOVERY_BATCH]:
+            yield host, candidates[host]
+        if len(hosts) < _DISCOVERY_BATCH and discover is None:
+            for host, source in _speaker_candidates(config, backends):
+                if host not in candidates:
+                    yield host, source
+                    break
+
+    tried = False
+    for host, source in attempts():
+        tried = True
         try:
             return host, source, list((discover or discover_sonos_services)(host))
         except Exception as error:
             log({'event': 'sonos-smapi-discovery-failed', 'speaker': host,
                  'source': source, 'error': type(error).__name__})
-        if len(seen) >= 3:
-            break
-    if not seen:
+    if not tried:
         log({'event': 'sonos-smapi-no-speaker'})
     return None
 
 
 def retry_discovery(config, backends, log, reload_event):
     """Use the normal player reload path only after discovery recovers."""
-    for delay in (15, 30, 60, 120, 300):
+    for attempt, delay in enumerate((15, 30, 60, 120, 300), 1):
         if reload_event.wait(delay):
             return
-        if discover_household(config, backends, log) is not None:
+        found = discover_household(config, backends, log, offset=attempt * _DISCOVERY_BATCH)
+        if found is not None:
+            # zoneplayers reloads with execv. Without the hint the new process
+            # would start at the same three unreachable speakers every time.
+            os.environ[_RECOVERED_HOST] = found[0]
             log({'event': 'sonos-smapi-discovery-recovered'})
             reload_event.set()
             return
@@ -295,6 +423,13 @@ def _is_truthy(value):
     if isinstance(value, bool):
         return value
     return str(value or '').strip().lower() in ('1', 'true', 'yes')
+
+
+def _provider_allows_playback(item):
+    raw = getattr(item, 'raw', None) or {}
+    return all(_is_truthy(fields['canPlay'])
+               for fields in (raw, raw.get('trackMetadata'), raw.get('streamMetadata'))
+               if isinstance(fields, dict) and 'canPlay' in fields)
 
 
 def _safe_int(value, default=0):
@@ -550,6 +685,7 @@ class SonosSmapiService(SmapiService):
             )
             return '<mediaCollection>%s</mediaCollection>' % fields if wrap else fields
 
+        playable = 'true' if _provider_allows_playback(item) else 'false'
         # mediaMetadata: live stream / radio program vs on-demand track/episode
         if base_type in _DIRECT_ITEM_TYPES:
             cr100_type = 'program' if base_type == 'program' else 'stream'
@@ -559,8 +695,8 @@ class SonosSmapiService(SmapiService):
             fields = (
                 '<id>%s</id><itemType>%s</itemType><title>%s</title>'
                 '<mimeType>audio/mpeg</mimeType>%s'
-                '<canPlay>true</canPlay><canAddToFavorites>false</canAddToFavorites>'
-                % (text(token), cr100_type, text(title), stream_meta)
+                '<canPlay>%s</canPlay><canAddToFavorites>false</canAddToFavorites>'
+                % (text(token), cr100_type, text(title), stream_meta, playable)
             )
             return '<mediaMetadata>%s</mediaMetadata>' % fields if wrap else fields
 
@@ -577,9 +713,9 @@ class SonosSmapiService(SmapiService):
             '<id>%s</id><itemType>track</itemType><title>%s</title>'
             '<mimeType>audio/mpeg</mimeType><trackMetadata>'
             '<artist>%s</artist><album>%s</album><duration>%d</duration>%s'
-            '<canPlay>true</canPlay><canSkip>true</canSkip>'
+            '<canPlay>%s</canPlay><canSkip>true</canSkip>'
             '<canAddToFavorites>false</canAddToFavorites></trackMetadata>'
-            % (text(token), text(title), text(artist), text(album), duration, image_field)
+            % (text(token), text(title), text(artist), text(album), duration, image_field, playable)
         )
         return '<mediaMetadata>%s</mediaMetadata>' % fields if wrap else fields
 
@@ -865,7 +1001,8 @@ class SonosSmapiService(SmapiService):
                             or not index + len(page.items) <= total <= EXPAND_MAX_TRACKS):
                         raise ValueError('Incomplete or oversized collection')
                     for child in page.items:
-                        if child.kind != 'mediaMetadata' or time.monotonic() >= deadline:
+                        if (child.kind != 'mediaMetadata' or not _provider_allows_playback(child)
+                                or time.monotonic() >= deadline):
                             raise ValueError('Unsupported or slow collection')
                         queue_item, resolved = self._build_native_item_queue_entry(browser, child)
                         if _normalize_base_type(resolved) in _DIRECT_ITEM_TYPES or time.monotonic() >= deadline:
@@ -892,6 +1029,8 @@ class SonosSmapiService(SmapiService):
         if item is None:
             raise ValueError('Item is no longer in cache; browse again before playing.')
 
+        if item.kind != 'mediaCollection' and not _provider_allows_playback(item):
+            raise ValueError('This item is unavailable for playback.')
         fallback_uri, fallback_kind = self._spotify_fallback(item)
 
         if item.kind == 'mediaCollection' and not self._is_playable_collection(item):
