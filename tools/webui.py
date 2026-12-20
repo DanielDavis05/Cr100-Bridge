@@ -64,7 +64,7 @@ _HERE = Path(__file__).resolve().parent
 STATIC_DIR = _HERE / 'webui'
 STATIC_TYPES = {'.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
                 '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',
-                '.ico': 'image/x-icon', '.wasm': 'application/wasm'}
+                '.woff2': 'font/woff2', '.ico': 'image/x-icon', '.wasm': 'application/wasm'}
 # Vendored Ruffle (tools/webui/vendor/ruffle): large, versioned with the release, so cached.
 VENDOR_CACHE = 'public, max-age=86400'
 # The vendored Ruffle player compiles WebAssembly and puts two fixed <style> blocks in its
@@ -72,8 +72,8 @@ VENDOR_CACHE = 'public, max-age=86400'
 RUFFLE_STYLE_HASHES = ("'sha256-/41hDcsIIBAm1cVarG/JxHYyotFaqJ4QezRVgbAgUtg='",
                        "'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='")
 CSP = ("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; "
-       "style-src 'self' https://fonts.googleapis.com %s; "
-       "font-src https://fonts.gstatic.com; img-src 'self' data:; frame-ancestors 'none'"
+       "style-src 'self' %s; "
+       "font-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
        % ' '.join(RUFFLE_STYLE_HASHES))
 PREVIEW_TYPES = {'.swf': 'application/x-shockwave-flash', '.ttf': 'font/ttf'}
 PREVIEW_SMAPI_LIMIT = 16 * 1024

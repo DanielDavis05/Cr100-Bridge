@@ -9,6 +9,8 @@ const ICONS = {
   speaker: glyph('<rect x="5" y="2" width="14" height="20" rx="3"/><circle cx="12" cy="14" r="4"/><circle cx="12" cy="6.5" r=".8"/>'),
   controller: glyph('<rect x="1.5" y="5" width="21" height="14" rx="3"/><rect x="5" y="8.5" width="8" height="6" rx="1"/><circle cx="17.6" cy="12" r="2"/>'),
   note: glyph('<circle cx="12" cy="12" r="10"/><path d="M5.8 9q7-2.2 12.4.9M7 12.5q5-1.9 10 .7M8 15.7q4-1.3 8 .5"/>'),
+  music: glyph('<path d="M9 17V5l12-3v12M9 9l12-3"/><ellipse cx="5.5" cy="17.5" rx="3.5" ry="3"/><ellipse cx="17.5" cy="14.5" rx="3.5" ry="3"/>'),
+  search: glyph('<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>'),
   house: glyph('<path d="M3 5h6m6 0h6M3 12h12m6 0h0M3 19h2m6 0h10"/><circle cx="12" cy="5" r="2.5"/><circle cx="18" cy="12" r="2.5"/><circle cx="8" cy="19" r="2.5"/>'),
   key: glyph('<rect x="2" y="6" width="20" height="12" rx="3"/><path d="M6 12h.1m4 0h.1m5 0h3"/>'),
   radio: glyph('<path d="m4 8 14-6"/><rect x="2" y="8" width="20" height="13" rx="2"/><circle cx="8.5" cy="14.5" r="3"/><path d="M15 13h4m-4 3h2"/>'),
@@ -64,11 +66,11 @@ function editInPlace(target, { value, label, maxlength = 80, className = '' }, o
   return input;
 }
 
-// Status badges: the CR100's signal-bar glyph for controllers, a house for Home Assistant.
-function bars(lit, colour = '#a6d84a') {
+// Signal bars are shared by the header and the virtual controller.
+function bars(lit, colour = '#a6d84a', unlit = 'rgba(255,255,255,.25)') {
   const heights = [5, 8, 11, 14];
   return `<svg viewBox="0 0 30 15" aria-hidden="true">${heights.map((h, i) =>
-    `<rect x="${3 + i * 7}" y="${15 - h}" width="5" height="${h}" rx="1" fill="${i < lit ? colour : 'rgba(255,255,255,.25)'}"/>`).join('')}</svg>`;
+    `<rect x="${3 + i * 7}" y="${15 - h}" width="5" height="${h}" rx="1" fill="${i < lit ? colour : unlit}"/>`).join('')}</svg>`;
 }
 // --- small helpers --------------------------------------------------------------------------
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) =>
@@ -295,9 +297,11 @@ function showGate(setup) {
   $('#gate').hidden = false;
   $('#title').textContent = 'Bridge';
   $('#gate-title').textContent = setup ? 'Set a password' : 'Sign in';
+  document.title = `${$('#gate-title').textContent} – CR100 Bridge`;
+  $('#gate-password').minLength = setup ? 8 : 0;
   $('#gate-text').textContent = setup
-    ? 'This bridge has no password yet. Choose one so anyone on your network who opens this page will need it, or select No password to leave it open.'
-    : 'Enter the bridge password.';
+    ? 'Use at least 8 characters to protect your bridge settings on this network.'
+    : 'Enter your password to manage this bridge.';
   $('#gate-confirm-row').hidden = !setup;
   $('#gate-confirm').required = setup;
   $('#gate-password').autocomplete = setup ? 'new-password' : 'current-password';
@@ -434,60 +438,106 @@ views.speakers = {
     // The CR100 sorts rooms by name itself (MainUI compareZPObjsByTitle), so the list does too.
     const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
     let baseline = saved();
+    let filter = 'all', query = '';
+    const renderRooms = (shown) => {
+      const filters = [['all', 'All rooms', rows.length], ['shown', 'Shown', shown.length], ['hidden', 'Hidden', rows.length - shown.length]];
+      const group = el(`<section class="rooms" aria-label="Rooms">
+        <div class="room-toolbar">
+          <div role="group" aria-label="Filter rooms">${filters.map(([name, label, count]) =>
+            `<button type="button" data-filter="${name}" aria-pressed="${filter === name}">${label} <span>${count}</span></button>`).join('')}</div>
+          <label class="room-search">${ICONS.search}<input type="search" aria-label="Search rooms" placeholder="Search rooms" value="${escapeHtml(query)}"></label>
+        </div>
+        <div class="room-head" aria-hidden="true"><span>Room</span><span>Status</span><span>AirPlay 2</span><span>Show on CR100</span></div>
+        <div class="room-list"></div>
+        <p class="empty" role="status" hidden></p>
+      </section>`);
+      const list = $('.room-list', group);
+      const sorted = [...rows].sort(byName);
+      list.append(...sorted.map(line));
+      const updateList = () => {
+        const term = query.trim().toLowerCase();
+        let visible = 0;
+        sorted.forEach((row, i) => {
+          const matches = (filter === 'all' || row.shown === (filter === 'shown')) &&
+            [row.name, row.source_name, row.sub].some(value => value?.toLowerCase().includes(term));
+          list.children[i].hidden = !matches;
+          if (matches) visible++;
+        });
+        for (const button of group.querySelectorAll('[data-filter]')) {
+          button.setAttribute('aria-pressed', button.dataset.filter === filter);
+        }
+        const empty = $('.empty', group);
+        empty.hidden = visible > 0;
+        empty.textContent = term ? 'No matching rooms.' : filter === 'shown' ? 'No rooms shown. Choose All rooms to add one.' : 'No hidden rooms.';
+      };
+      group.addEventListener('click', event => {
+        const button = event.target.closest('[data-filter]');
+        if (button) { filter = button.dataset.filter; updateList(); }
+      });
+      $('input[type="search"]', group).addEventListener('input', event => { query = event.target.value; updateList(); });
+      updateList();
+      main.append(group);
+    };
 
     const render = () => {
-      const shown = rows.filter((r) => r.shown).sort(byName), hidden = rows.filter((r) => !r.shown).sort(byName);
+      const shown = rows.filter((r) => r.shown).sort(byName);
       main.innerHTML = '';
-      main.append(el('<p class="lede">Choose which rooms appear on your CR100s. Set individual room lists in <a href="#controllers">Controllers</a>.</p>'));
-      if (data.speaker_health && !data.speaker_health.healthy) {
-        main.append(el(`<div class="popup notice" role="status"><h3>Controller speakers need attention</h3><p>${escapeHtml(data.speaker_health.message)}</p><p>Saved selection: ${escapeHtml(data.speaker_health.selected.join(', ') || 'None')}. Save your changes below to update it.</p></div>`));
-      }
-      if (!data.source_connected) {
+      if (rows.length) main.append(el('<p class="lede">Choose which rooms appear on the CR100. Set up individual room lists in <a href="#controllers">Controllers</a>.</p>'));
+      if (!rows.length) {
+        const message = data.source_connected ? 'Check the speaker source, then refresh this list.'
+          : data.source === 'sonos' ? 'Connect a Sonos speaker to your network or choose Home Assistant as your source.'
+          : 'Connect Home Assistant or choose Sonos as your speaker source.';
+        main.append(el(`<section class="popup speaker-empty">${ICONS.speaker}
+          <h2>No speakers found</h2><p>${message}</p>
+          <a class="inline-button" href="#source">Choose speaker source ${ARROW}</a></section>`));
+      } else if (!data.source_connected) {
         const problem = data.source === 'sonos' ? 'The Sonos speakers are not answering' : 'Home Assistant is not connected';
-        main.append(el(`<div class="popup notice"><h3>${problem}</h3><p>The list may be out of date. Check the Speaker source page.</p></div>`));
+        main.append(el(`<div class="popup notice"><h3>${problem}</h3><p>The list may be out of date. <a href="#source">Check speaker source</a></p></div>`));
+      } else if (data.speaker_health && !data.speaker_health.healthy && data.speaker_health.selected?.length) {
+        main.append(el(`<div class="popup notice" role="status"><p>${escapeHtml(data.speaker_health.message)}</p></div>`));
       }
+      if (rows.length) renderRooms(shown);
+
+      const sonos = shown.filter((r) => r.sonos);
+      const panel = el(`<div class="popup library-setting">
+        <label for="library"><strong>Music menu</strong>
+          <span class="hint">Source for Favorites, playlists and the music library${data.source === 'sonos' ? '.' : '. Select a Sonos speaker to share these with other rooms.'}</span></label>
+        <select id="library"></select></div>`);
+      const select = $('#library', panel);
+      select.append(new Option('Each speaker’s own library', ''));
+      sonos.forEach((r) => select.append(new Option(r.name, r.key)));
+      select.value = sonos.some((r) => r.key === library) ? library : '';
+      select.addEventListener('change', () => { library = select.value; changed(); });
+      if (rows.length) main.append(panel);
+
+      main.append(el('<h2 class="group-title">AirPlay 2</h2>'));
       const anyAirplay = shown.some((r) => r.airplay);
       const airplayProbe = data.airplay && data.airplay.probe;
       if (!airplaySettings.enabled) {
         main.append(el(`<div class="popup notice" role="status"><h3>AirPlay 2 is disabled</h3>
-          <p>Global AirPlay 2 casting is currently disabled in bridge configuration. Enable it in the AirPlay 2 section below and save to advertise checked speakers.</p></div>`));
+          <p>Turn on receivers in the AirPlay 2 settings below, then save your changes.</p></div>`));
       } else if (anyAirplay && airplayProbe && !airplayProbe.available) {
         main.append(el(`<div class="popup notice" role="status"><h3>AirPlay 2 needs setup on the bridge</h3>
           <p>${escapeHtml(airplayProbe.reason || 'AirPlay 2 binaries are not installed yet.')}</p>
           <p>Run <code>sudo /opt/cr100-bridge/current/scripts/install-airplay2.sh</code> on the Raspberry Pi, then restart the bridge.</p></div>`));
       }
-      const rooms = (title, entries, empty) => {
-        const group = el(`<section class="rooms"><h2 class="group-title">${title}<span class="count">${entries.length}</span></h2></section>`);
-        if (entries.length) group.append(...entries.map(line));
-        else group.append(el(`<p class="empty">${empty}</p>`));
-        main.append(group);
-      };
-      rooms('Available to controllers', shown, hidden.length ? 'Turn on Available for a hidden speaker below.' : 'No speakers found. Check <a href="#source">Speaker source</a>.');
-      rooms('Hidden from controllers', hidden, 'No speakers are hidden.');
-
-      const sonos = shown.filter((r) => r.sonos);
-      const panel = el(`<div class="popup"><label class="field flush"><span>Read Favourites, playlists and the library from</span><select id="library"></select>
-        <span class="hint">They are the same on every Sonos speaker${data.source === 'sonos' ? '' : '; pick one so speakers that are not Sonos get them too'}.</span></label></div>`);
-      const select = $('#library', panel);
-      select.append(new Option('Each speaker itself', ''));
-      sonos.forEach((r) => select.append(new Option(r.name, r.key)));
-      select.value = sonos.some((r) => r.key === library) ? library : '';
-      select.addEventListener('change', () => { library = select.value; changed(); });
-      main.append(el('<h2 class="group-title">Music menu</h2>'), panel);
-
       const maxVolValid = parseMaxVolume(maxVolumeRaw) !== null;
-      const apPanel = el(`<div class="popup">
-        <label class="check"><input type="checkbox" id="airplay-enabled" ${airplaySettings.enabled ? 'checked' : ''}><span class="box"></span><span>Enable AirPlay 2 receivers</span></label>
-        <label class="field"><span>Stream format</span><select id="airplay-format">
-          <option value="wav">Lossless WAV (lowest latency, recommended for Sonos S1)</option>
-          <option value="mp3">MP3 320 kbps (fallback for speakers that reject live WAV)</option>
-        </select><span class="hint">Creates an AirPlay 2 receiver for each speaker with AirPlay 2 checked above. Grouped Sonos rooms play in sync through their coordinator.</span></label>
-        <label class="check"><input type="checkbox" id="airplay-volume-sync" ${airplaySettings.volume_sync ? 'checked' : ''}><span class="box"></span><span>Sync AirPlay volume with the speaker</span></label>
-        <label class="field flush"><span>Maximum AirPlay volume (%)</span><input type="number" id="airplay-max-volume" required min="1" max="100" value="${escapeHtml(maxVolumeRaw)}">
-          <span class="hint" id="airplay-max-volume-hint">${maxVolValid ? 'Limits how loud an iPhone or Mac volume slider can set the speaker (1–100).' : 'Enter a whole number between 1 and 100.'}</span></label>
+      const apPanel = el(`<div class="popup airplay-settings">
+        <div>
+          <label class="check"><input type="checkbox" id="airplay-enabled" ${airplaySettings.enabled ? 'checked' : ''}><span class="box"></span><span>Enable AirPlay 2 receivers</span></label>
+          <label class="field"><span>Stream format</span><select id="airplay-format">
+            <option value="wav">Lossless WAV (recommended for S1)</option>
+            <option value="mp3">MP3 (320 kbps)</option>
+          </select><span class="hint">Only rooms shown on the CR100 can receive AirPlay. Use MP3 if a speaker cannot play live WAV.</span></label>
+        </div>
+        <div>
+          <label class="check"><input type="checkbox" id="airplay-volume-sync" ${airplaySettings.volume_sync ? 'checked' : ''}><span class="box"></span><span>Sync AirPlay volume with the speaker</span></label>
+          <label class="field flush"><span>Maximum AirPlay volume (%)</span><input type="number" id="airplay-max-volume" required min="1" max="100" value="${escapeHtml(maxVolumeRaw)}">
+            <span class="hint" id="airplay-max-volume-hint">${maxVolValid ? 'Limit the volume an AirPlay device can set (1–100).' : 'Enter a whole number between 1 and 100.'}</span></label>
+        </div>
       </div>`);
       const apEnabled = $('#airplay-enabled', apPanel);
-      apEnabled.addEventListener('change', () => { airplaySettings.enabled = apEnabled.checked; render(); });
+      apEnabled.addEventListener('change', () => { airplaySettings.enabled = apEnabled.checked; render(); $('#airplay-enabled', main).focus({ preventScroll: true }); });
       const apFmt = $('#airplay-format', apPanel);
       apFmt.value = airplaySettings.format;
       apFmt.addEventListener('change', () => { airplaySettings.format = apFmt.value; changed(); });
@@ -500,13 +550,13 @@ views.speakers = {
         const val = parseMaxVolume(maxVolumeRaw);
         if (val !== null) {
           airplaySettings.max_volume = val;
-          apMaxHint.textContent = 'Limits how loud an iPhone or Mac volume slider can set the speaker (1–100).';
+          apMaxHint.textContent = 'Limit the volume an AirPlay device can set (1–100).';
         } else {
           apMaxHint.textContent = 'Enter a whole number between 1 and 100.';
         }
         changed();
       });
-      main.append(el('<h2 class="group-title">AirPlay 2</h2>'), apPanel);
+      main.append(apPanel);
       changed();
     };
 
@@ -526,21 +576,19 @@ views.speakers = {
         : (row.shown && row.airplay && !row.airplay_running && row.airplay_error
           ? `<span class="chip">AirPlay error: ${escapeHtml(row.airplay_error)}</span>`
           : (row.shown && row.airplay_running ? '<span class="chip">AirPlay 2</span>' : ''));
-      const apToggle = row.shown
-        ? `<label class="check"><input type="checkbox" class="airplay-toggle" aria-label="AirPlay 2 for ${escapeHtml(row.name)}" ${row.airplay ? 'checked' : ''}><span class="box"></span><span>AirPlay 2</span></label>`
-        : '';
-      const node = el(`<div class="line">
-        <div class="tile${row.shown ? '' : ' off'}">${row.shown
-          ? `<button type="button" class="room-icon" title="Change icon" aria-label="Icon for ${escapeHtml(row.name)}: ${escapeHtml(labels[row.icon] || row.icon)}. Change it"><img src="${iconSrc(row.icon)}" alt=""></button>`
-          : `<span class="room-icon"><img src="${iconSrc(row.icon)}" alt=""></span>`}<span class="name">${escapeHtml(row.name)}</span></div>
-        <div class="row">
-          <div class="what"><div class="main">${escapeHtml(text.main)}${source}${apChip}</div><div class="sub">${escapeHtml(text.sub)}</div></div>
-          <div class="tools"></div>
-          ${apToggle}
-          <label class="check"><input type="checkbox" class="avail-toggle" aria-label="${escapeHtml(row.name)} available to controllers" ${row.shown ? 'checked' : ''}><span class="box"></span><span>Available</span></label>
-        </div></div>`);
+      const name = escapeHtml(row.name);
+      const node = el(`<div class="line${row.shown ? '' : ' hidden-room'}">
+        <div class="tile">${row.shown
+          ? `<button type="button" class="room-icon" title="Change icon" aria-label="Icon for ${name}: ${escapeHtml(labels[row.icon] || row.icon)}. Change it"><img src="${iconSrc(row.icon)}" alt=""></button>`
+          : `<span class="room-icon"><img src="${iconSrc(row.icon)}" alt=""></span>`}
+          <div class="room-info"><div class="room-name"><span class="name">${name}</span><div class="tools"></div></div>
+            <span class="room-address">${escapeHtml(text.sub)}</span></div>
+        </div>
+        <div class="room-state">${escapeHtml(text.main)}${source}${apChip}</div>
+        <label class="check" ${row.shown ? '' : 'title="Show this room on the CR100 to enable AirPlay"'}><input type="checkbox" class="airplay-toggle" aria-label="AirPlay 2 for ${name}" ${row.shown ? (row.airplay ? 'checked' : '') : 'disabled'}><span class="box"></span><span>AirPlay 2</span></label>
+        <label class="check"><input type="checkbox" class="avail-toggle" aria-label="${name} available to controllers" ${row.shown ? 'checked' : ''}><span class="box"></span><span>Show on CR100</span></label>
+      </div>`);
       const tools = $('.tools', node);
-      $('.tile', node).append(tools);
       node.classList.toggle('playing', row.state === 'playing');
       $('button.room-icon', node)?.addEventListener('click', (event) => pickIcon(row, event.currentTarget));
       if (row.shown) {
@@ -548,7 +596,7 @@ views.speakers = {
         rename.addEventListener('click', () => startRename(node, row));
         tools.append(rename);
       }
-      $('.airplay-toggle', node)?.addEventListener('change', (event) => {
+      $('.airplay-toggle', node).addEventListener('change', (event) => {
         row.airplay = event.target.checked;
         render();
         focusRow(row, '.airplay-toggle');
@@ -565,7 +613,8 @@ views.speakers = {
 
     const focusRow = (row, selector) => {
       const node = [...main.querySelectorAll('.line')].find((n) => n.dataset.key === row.key);
-      if (node) $(selector, node)?.focus();
+      if (node && !node.hidden) $(selector, node)?.focus();
+      else $('[data-filter][aria-pressed="true"]', main)?.focus();
     };
 
     // Show the room glyphs on the same slate backing as the controller.
@@ -610,8 +659,8 @@ views.speakers = {
       const isDirty = saved() !== baseline;
       setDirty(isDirty);
       softkeys([
-        { label: 'Undo changes', disabled: !isDirty, run: async () => { setDirty(false); await show('speakers'); } },
-        { label: 'Refresh', run: async () => { if (!dirty || confirm('Discard your changes and reload the list?')) { setDirty(false); await show('speakers'); } } },
+        isDirty ? { label: 'Undo changes', run: async () => { setDirty(false); await show('speakers'); } } : null,
+        isDirty ? null : { label: 'Refresh', run: () => show('speakers') },
         { label: 'Save changes', disabled: !isDirty, run: save },
       ]);
     };
@@ -619,7 +668,7 @@ views.speakers = {
     const save = async () => {
       const parsedMax = parseMaxVolume(maxVolumeRaw);
       if (parsedMax === null) {
-        toast('Check AirPlay settings', 'Maximum AirPlay volume must be a whole number between 1 and 100.');
+        toast('Check AirPlay settings', 'Maximum AirPlay volume must be a whole number between 1 and 100.', true);
         $('#airplay-max-volume', main)?.focus();
         return;
       }
@@ -636,6 +685,7 @@ views.speakers = {
       if (!main.isConnected) return;
       baseline = submitted;
       changed();
+      refreshStatus();
       toast('Saved', result.message);
     };
 
@@ -730,24 +780,30 @@ views.controllers = {
       main.append(el('<section class="panel smart-device-status" hidden></section>'));
       updateDevicesStatus(data);
       if (!data.radio_running) {
-        main.append(el(`<div class="popup notice"><h3>The bridge radio is not running</h3><p>Controllers cannot connect until the bridge is started on the Pi.</p></div>`));
+        main.append(el(`<div class="popup notice"><h3>Bridge radio is off</h3><p>Start the bridge on the Pi to connect controllers.</p></div>`));
       }
       if (data.speaker_health && !data.speaker_health.healthy) {
-        main.append(el(`<div class="popup notice" role="status"><h3>Controller speakers need attention</h3><p>${escapeHtml(data.speaker_health.message)}</p><p>A working radio connection does not mean the controller’s speakers are ready.</p></div>`));
+        main.append(el(`<div class="popup notice" role="status"><p>${escapeHtml(data.speaker_health.message)} <a href="#speakers">Check speakers</a></p></div>`));
       }
       const pairingRunning = Boolean(data.pairing?.running);
       const last = data.controllers.length === 1;
-      data.controllers.forEach((c) => main.append(card(c, { pairingRunning, last })));
-      if (!data.controllers.length) main.append(el('<p class="empty">No controllers paired yet.</p>'));
-
       const pairing = data.pairing || {};
       const pairState = pairing.running ? ['wait', 'Waiting for a CR100. Put it in add-to-household setup mode within 3 minutes.']
+        : !pairing.available ? ['bad', 'Pairing requires the installed bridge services on the Pi.']
         : pairing.failed ? ['alert', 'Pairing failed. Check the Pi’s service logs, then try again.']
-        : data.channel !== 1 && data.controllers.length
+        : !data.controllers.length ? ['idle', 'After you start pairing, put the CR100 in add-to-household mode within 3 minutes.']
+        : data.channel !== 1
           ? ['idle', 'While pairing, the bridge also listens on channel 1, which may cause some slowness.']
           : null;
       const channelChoices = [1, 6, 11].map((value) => `<option value="${value}" ${data.channel === value ? 'selected' : ''}>Channel ${value}${value === 1 ? ' (recommended)' : ''}</option>`).join('');
-      main.append(el(`<h2 class="group-title">Pairing</h2>`), el(`<section class="popup pairing">
+      main.append(el(`<div class="pair-start">
+        <p>${data.controllers.length ? `${data.controllers.length} paired controller${last ? '' : 's'}` : 'No controllers paired yet'}</p>
+        <button type="button" class="inline-button" id="pair-controller" ${!pairing.available || pairing.running ? 'disabled' : ''}>${pairing.running ? 'Pairing…' : ICONS.plus + (data.controllers.length ? 'Add controller' : 'Pair controller')}</button>
+      </div>`));
+      if (pairState) main.append(el(`<p role="status" class="pair-status ${pairState[0]}">${pairState[1]}</p>`));
+      data.controllers.forEach((c) => main.append(card(c, { pairingRunning, last })));
+
+      main.append(el(`<h2 class="group-title">Pairing settings</h2>`), el(`<section class="popup pairing">
         <div class="pair-row"><h3>Household</h3><span class="pair-value">${escapeHtml(data.household || 'Not paired')}</span></div>
         <div class="pair-row"><h3 id="wireless-channel-title">Wireless channel</h3>
           ${data.household ? `<div class="radio-actions"><select id="radio-channel" aria-labelledby="wireless-channel-title" ${!pairing.available || pairing.running ? 'disabled' : ''}>
@@ -758,9 +814,7 @@ views.controllers = {
           <div class="radio-actions">
             <button type="button" class="inline-button quiet" id="pairing-export" ${!data.controllers.length || pairing.running ? 'disabled' : ''}>Export pairing</button>
             <span class="file-pick"><label><input type="file" id="pairing-import" accept="application/json,.json" ${pairing.running ? 'disabled' : ''}><span class="inline-button quiet">Import pairing…</span></label></span>
-            <button type="button" class="inline-button" id="pair-controller" ${!pairing.available || pairing.running ? 'disabled' : ''}>${pairing.running ? 'Pairing…' : data.controllers.length ? 'Add controller' : 'Pair controller'}</button>
           </div></div>
-        ${pairState ? `<p class="pair-status"><span class="dot ${pairState[0]}" aria-hidden="true"></span>${pairState[1]}</p>` : ''}
       </section>`));
       $('#pair-controller', main).addEventListener('click', async (event) => {
         event.currentTarget.disabled = true;
@@ -857,12 +911,12 @@ views.controllers = {
       const awake = ['connected', 'dozing'].includes(c.status);
       const signal = c.signal != null && awake
         ? levelBar(c.signal, 4, `Signal ${c.signal} of 4`)
-        : '<span class="value muted">Asleep</span>';
+        : '<span class="value muted">–</span>';
       const node = el(`<section class="controller">
         <div class="line">
           <div class="tile">${ICONS.controller}<span class="name">${escapeHtml(c.name)}</span></div>
           <div class="row"><div class="what"><div class="main"><span class="dot ${dot}"></span>${escapeHtml(c.status_label)}</div>
-            <div class="sub">Heard ${escapeHtml(ago(c.last_heard_s))}${c.status === 'dozing' ? ' · The controller sleeps while idle' : ''}</div></div>
+            <div class="sub">${c.last_heard_s == null ? 'No contact yet' : 'Last heard ' + escapeHtml(ago(c.last_heard_s))}${c.status === 'dozing' ? ' · The controller sleeps while idle' : ''}</div></div>
             <div class="tools"><button type="button" class="mini rename-controller" title="Rename" aria-label="Rename ${escapeHtml(c.name)}">${ICONS.pencil}</button></div></div>
         </div>
         <div class="popup controller-body">
@@ -889,7 +943,7 @@ views.controllers = {
               <input type="checkbox" class="reconnect" ${c.auto_reconnect !== false ? 'checked' : ''} aria-label="Reconnect ${escapeHtml(c.name)} automatically"><span class="box"></span></label>
             <div class="setting"><span class="what"><span class="main">Forget this controller</span>
               <span class="sub">Removes it and its settings from the bridge. Pair it again to bring it back.</span></span>
-              <button type="button" class="inline-button quiet forget-controller" ${pairingRunning ? 'disabled' : ''}>Forget</button></div>
+              <button type="button" class="inline-button quiet danger forget-controller" ${pairingRunning ? 'disabled' : ''}>Forget</button></div>
           </div>
         </div></section>`);
       node.dataset.mac = c.mac;
@@ -2168,10 +2222,10 @@ views.spotify = {
 
     const modeBox = el(`<div class="popup"><div class="settings-list flush">
       <label class="setting check"><span class="what"><span class="main">Bridge-managed</span>
-        <span class="sub">Bridge OAuth with custom CR100 menus, playlist folders, Autoplay, and non-Sonos playback.</span></span>
+        <span class="sub">Sign in through the bridge for custom menus, playlist folders, Autoplay and non-Sonos speakers.</span></span>
         <input type="radio" name="sp-mode" value="bridge" ${selectedMode === 'bridge' ? 'checked' : ''}><span class="box"></span></label>
       <label class="setting check"><span class="what"><span class="main">Sonos-managed</span>
-        <span class="sub">Forwards Spotify directly from your Sonos household via SMAPI. Uses the account linked in your Sonos app with no Developer Client ID.</span></span>
+        <span class="sub">Use the account linked in the Sonos app. No Spotify developer ID needed for Sonos rooms.</span></span>
         <input type="radio" name="sp-mode" value="sonos" ${selectedMode === 'sonos' ? 'checked' : ''}><span class="box"></span></label>
     </div></div>`);
     main.append(el('<h2 class="group-title">Management mode</h2>'), modeBox);
@@ -2351,7 +2405,7 @@ views['music-services'] = {
     const haNote = data.backend === 'ha'
       ? ' In Home Assistant mode, Sonos speakers are detected automatically from Home Assistant; Sonos-only services play on Sonos rooms, while non-Sonos rooms need both bridge Spotify sign-ins for playback.'
       : '';
-    main.append(el(`<p class="lede">Forward music services already configured in your Sonos household directly to the CR100 controller.${haNote}</p>`));
+    main.append(el(`<p class="lede">Choose which services from your Sonos account appear in the CR100 Music menu.${haNote}</p>`));
 
     const sourceLabels = {
       configured: 'configured host',
@@ -2365,13 +2419,15 @@ views['music-services'] = {
       ? `${data.speaker_name ? `${data.speaker_name} (${data.speaker_ip})` : data.speaker_ip}`
       : 'No Sonos speaker detected';
     const speakerSub = data.error
-      ? data.error
+      ? 'Check the speaker IP and network connection, then refresh.'
       : (data.speaker_ip
           ? `Discovered via ${sourceLabels[data.speaker_source] || data.speaker_source}`
           : 'Enter a Sonos speaker IP below or make sure a Sonos speaker is reachable on the network.');
     const statusCard = el(`<div class="line"><div class="tile ${data.speaker_ip && !data.error ? '' : 'off'}">${ICONS.speaker}<span class="name">Sonos</span></div>
-      <div class="row"><div class="what"><div class="main"><span class="dot ${speakerDot}"></span>${escapeHtml(speakerTitle)}</div>
-        <div class="sub">${escapeHtml(speakerSub)}</div></div></div></div>`);
+      <div class="row"><div class="what"><div class="main"><span class="dot ${speakerDot}"></span>${escapeHtml(speakerTitle)}${data.error && data.speaker_ip ? ' · Connection failed' : ''}</div>
+        <div class="sub">${escapeHtml(speakerSub)}</div>
+        ${data.error ? `<details class="service-error"><summary>${CHEVRON}Connection error details</summary><p>${escapeHtml(data.error)}</p></details>` : ''}
+      </div></div></div>`);
     main.append(el('<h2 class="group-title">Sonos household source</h2>'), statusCard);
 
     const settingsBox = el(`<div class="popup">
@@ -2534,6 +2590,7 @@ views.source = {
       if (chosen !== data.source) result = await api('PUT', '/api/source', { source: chosen });
       if (!main.isConnected) return;
       setDirty(false);
+      refreshStatus();
       toast('Saved', result ? result.message : '');
       setTimeout(() => { if (main.isConnected && !dirty) show('source'); }, 1500);
     };
@@ -2573,7 +2630,7 @@ views.radio = {
     const s = data.settings;
     const place = s.location?.label || s.location?.name || '';
     main.innerHTML = `<div class="radio-page">
-      <p class="lede">TuneIn in the controller’s original Radio menu, with podcasts, favorites and album artwork.</p>
+      <p class="lede">Customize TuneIn stations, podcasts and favorites in the CR100 Radio menu.</p>
       <form id="radio-settings" class="radio-preferences">
         <section class="radio-section"><h2 class="group-title">Browsing</h2>
         <div class="popup"><div class="settings-list flush">
@@ -2836,8 +2893,8 @@ views.alarms = {
     const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const roomName = (key) => data.rooms.find((room) => room.key === key || room.udn === key)?.name || 'Unavailable room';
     main.innerHTML = `<div class="alarm-list" id="alarm-list"></div>
-      <p class="hint clock-tip">For Snooze and Stop on a CR100, edit the alarm on that controller and set
-        <span class="menu-path"><kbd>Advanced</kbd>${CHEVRON}<kbd>Show Clock on this controller</kbd>${CHEVRON}<kbd>Yes</kbd></span>, then save. Do this on each controller.</p>`;
+      <p class="hint clock-tip">For Snooze and Stop, edit the alarm on each CR100. Save it with this setting enabled.
+        <span class="menu-path"><kbd>Advanced</kbd>${CHEVRON}<kbd>Show Clock on this controller</kbd>${CHEVRON}<kbd>Yes</kbd></span></p>`;
     const list = $('#alarm-list', main);
     const refresh = () => main.isConnected && show('alarms');
     const addKey = () => document.querySelector('#softkeys button[data-slot="2"]');
@@ -2918,7 +2975,7 @@ views.alarms = {
     if (!data.alarms.length) {
       const empty = el(`<div class="popup alarm-empty">${ICONS.clock}<h2>No alarms yet</h2>
         <p>Wake up to a chime or a station from your Radio favorites.</p>
-        <button class="inline-button quiet" type="button">Add alarm</button></div>`);
+        <button class="inline-button" type="button">Add alarm</button></div>`);
       $('button', empty).addEventListener('click', event => editor(null, event.currentTarget));
       list.append(empty);
     }
@@ -2965,7 +3022,7 @@ views.alarms = {
       });
       list.append(card);
     }
-    if (main.isConnected) softkeys([{ label: 'Refresh', run: refresh }, null, { label: 'Add alarm', run: () => editor() }]);
+    if (main.isConnected) softkeys([{ label: 'Refresh', run: refresh }, null, data.alarms.length ? { label: 'Add alarm', run: () => editor() } : null]);
   },
 };
 
@@ -3118,8 +3175,8 @@ views.bridge = {
         const form = el(`<form class="popup"><h3>Bridge password</h3>
           <p>The bridge password is disabled. Anyone on your network can open this page without signing in.</p>
           <label class="field"><span>New password</span><input type="password" id="pw-new" autocomplete="new-password" minlength="8" required><span class="hint">At least 8 characters</span></label>
-          <label class="field"><span>Type it again</span><input type="password" id="pw-confirm" autocomplete="new-password" required></label>
-          <p class="error" id="pw-error" role="alert"></p><button type="submit" hidden></button></form>`);
+          <label class="field"><span>Confirm password</span><input type="password" id="pw-confirm" autocomplete="new-password" required></label>
+          <p class="error" id="pw-error" role="alert"></p><div class="picker-actions"><button type="submit" class="inline-button">Set password</button></div></form>`);
         passwordSection.append(form);
         const enable = async () => {
           const error = $('#pw-error', form);
@@ -3132,17 +3189,17 @@ views.bridge = {
           } catch (e) { error.textContent = e.message; }
         };
         form.addEventListener('submit', (event) => { event.preventDefault(); enable(); });
-        if (current === 'bridge' && main.isConnected) softkeys([null, null, { label: 'Set password', run: enable }]);
         return;
       }
-      const form = el(`<form class="popup"><h3>Bridge password</h3>
+      const form = el(`<form class="popup"><div class="password-head"><h3>Bridge password</h3>
+        <button type="button" class="inline-button quiet" id="sign-out">Sign out</button></div>
         <p>Changing your password signs out other browsers.</p>
         <label class="field"><span>Current password</span><input type="password" id="pw-current" autocomplete="current-password" required></label>
         <label class="field"><span>New password</span><input type="password" id="pw-new" autocomplete="new-password" minlength="8" required><span class="hint">At least 8 characters</span></label>
-        <label class="field"><span>Type it again</span><input type="password" id="pw-confirm" autocomplete="new-password" required></label>
+        <label class="field"><span>Confirm password</span><input type="password" id="pw-confirm" autocomplete="new-password" required></label>
         <p class="error" id="pw-error" role="alert"></p>
-        <div class="gap-above"><button type="button" class="inline-button quiet danger" id="pw-disable">Disable password</button></div>
-        <button type="submit" hidden></button></form>`);
+        <div class="picker-actions"><button type="button" class="inline-button quiet danger" id="pw-disable">Disable password</button>
+          <button type="submit" class="inline-button">Change password</button></div></form>`);
       passwordSection.append(form);
       const change = async () => {
         const error = $('#pw-error', form);
@@ -3173,10 +3230,10 @@ views.bridge = {
       };
       form.addEventListener('submit', (event) => { event.preventDefault(); change(); });
       $('#pw-disable', form).addEventListener('click', disable);
-      if (current === 'bridge' && main.isConnected) {
-        softkeys([{ label: 'Sign out', run: async () => { await api('POST', '/api/logout'); showGate(false); } }, null,
-          { label: 'Change password', run: change }]);
-      }
+      $('#sign-out', form).addEventListener('click', async () => {
+        try { await api('POST', '/api/logout'); showGate(false); }
+        catch (error) { toast('Could not sign out', error.message, true); }
+      });
     };
     const session = await api('GET', '/api/session').catch(() => ({ password_disabled: false }));
     if (!main.isConnected) return;
@@ -3256,6 +3313,7 @@ views.bridge = {
 // --- status badges --------------------------------------------------------------------------
 async function refreshStatus() {
   try {
+    if ($('#app').hidden) return;
     const o = await api('GET', '/api/overview');
     if ($('#app').hidden) return;
     const lit = { connected: 4, dozing: 3, searching: 1 }[o.controller] ?? 0;
@@ -3263,13 +3321,14 @@ async function refreshStatus() {
       searching: 'Controller reconnecting', away: 'Controller asleep or out of range',
       'radio-off': 'Bridge radio is not running', none: 'No controller paired' }[o.controller];
     const badge = $('#badge-controller');
-    const state = { connected: 'Online', dozing: 'Idle', searching: 'Searching', away: 'Away',
-      'radio-off': 'Radio off', none: 'Unpaired' }[o.controller] || 'Unknown';
-    badge.innerHTML = `${bars(lit, lit > 1 ? '#a6d84a' : '#f3c24a')}<span>CR100 · ${state}</span>`;
+    const state = { connected: 'online', dozing: 'idle', searching: 'searching', away: 'away',
+      'radio-off': 'radio off', none: 'unpaired' }[o.controller] || 'unknown';
+    badge.innerHTML = `${bars(lit, lit > 1 ? '#13835b' : '#b76807', '#919caa')}<span>CR100 ${state}</span>`;
     badge.setAttribute('aria-label', controllerText); badge.title = controllerText;
     const source = $('#badge-source');
     const healthy = o.source_connected && o.speaker_health?.healthy !== false;
-    source.innerHTML = `<span class="dot ${healthy ? 'good' : 'wait'}"></span>${escapeHtml(o.source)}${healthy ? '' : o.source_connected ? ' · Check rooms' : ' · Offline'}`;
+    source.innerHTML = `<span class="dot ${healthy ? 'good' : 'wait'}"></span><span>${escapeHtml(o.source)}${healthy ? '' : o.source_connected ? ' · Check rooms' : ' offline'}</span>`;
+    source.href = o.source_connected && !healthy ? '#speakers' : '#source';
     const sourceText = (o.source_connected && o.speaker_health?.message) || (o.source === 'Sonos' ? (o.source_connected ? 'Sonos speakers answering' : 'Sonos speakers not answering')
       : (o.source_connected ? 'Home Assistant connected' : 'Home Assistant not connected'));
     source.setAttribute('aria-label', sourceText); source.title = sourceText;
@@ -3318,8 +3377,8 @@ let statusTimer = null;
 function start() {
   menuOpen(false);
   $('#app').hidden = false;
-  show(location.hash.slice(1) || 'speakers');
-  refreshStatus();
+  // Discovery can populate the source cache. Read the overview after that first lookup.
+  show(location.hash.slice(1) || 'speakers').then(refreshStatus);
   clearInterval(statusTimer);
   statusTimer = setInterval(() => { if (!document.hidden) refreshStatus(); }, 15000);
 }

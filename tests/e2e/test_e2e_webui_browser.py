@@ -69,7 +69,7 @@ def test_hiding_the_only_library_speaker_clears_the_saved_library(tmp_path: Path
                 page.select_option('#library', 'sonos:' + kitchen.uuid)
                 assert save()['source'] == 'sonos'
                 assert stack.read_config()['music_menu']['library']['id'] == kitchen.uuid
-                page.locator('.avail-toggle').uncheck(force=True)
+                page.locator('.avail-toggle').uncheck()
                 assert page.input_value('#library') == ''
                 assert save()['library'] is None
                 config = stack.read_config()
@@ -84,7 +84,7 @@ def test_hiding_the_only_library_speaker_clears_the_saved_library(tmp_path: Path
 @pytest.mark.fullstack
 @pytest.mark.browser
 def test_webui_browser_full_user_journey(tmp_path: Path):
-    """Drive the entire Web UI SPA in real Chromium across setup, all 7 tabs, passwordless mode, tokens, and Swagger."""
+    """Drive the entire Web UI SPA in real Chromium across setup, all tabs, passwordless mode, tokens, and Swagger."""
     from playwright.sync_api import sync_playwright
 
     sonos = fake_sonos.FakeHousehold()
@@ -168,8 +168,6 @@ def test_webui_browser_full_user_journey(tmp_path: Path):
             browser = p.chromium.launch()
             context = browser.new_context(viewport={'width': 1280, 'height': 900})
             page = context.new_page()
-            page.route('https://fonts.googleapis.com/**', lambda r: r.fulfill(status=200, body='', content_type='text/css'))
-            page.route('https://fonts.gstatic.com/**', lambda r: r.fulfill(status=200, body=b''))
             page.on('console', lambda m: console_errors.append(m.text) if m.type == 'error' else None)
             page.on('pageerror', lambda err: page_errors.append(str(err)))
 
@@ -182,8 +180,39 @@ def test_webui_browser_full_user_journey(tmp_path: Path):
             page.press('#gate-confirm', 'Enter')
             page.locator('#app:not([hidden])').wait_for(timeout=10000)
 
-            # 2. Visit EVERY single SPA tab and verify clean rendering without JS errors.
-            for tab in ('speakers', 'controllers', 'spotify', 'radio', 'alarms', 'source', 'bridge'):
+            # Filtering narrows the list without changing the saved selection. Moving a
+            # room between filters must keep both the draft and the search term.
+            page.set_viewport_size({'width': 360, 'height': 780})
+            search = page.get_by_role('searchbox', name='Search rooms')
+            search.fill('offICE')
+            visible_rooms = page.locator('.room-list .line:visible .name')
+            assert visible_rooms.all_text_contents() == ['Office']
+            assert page.get_by_role('button', name='Save changes').is_disabled()
+            page.click('[data-filter="hidden"]')
+            office = page.get_by_role('checkbox', name='Office available to controllers')
+            office.click()  # The row leaves the Hidden filter immediately.
+            assert page.locator('.rooms .empty').is_visible()
+            assert search.input_value() == 'offICE'
+            page.click('[data-filter="shown"]')
+            assert visible_rooms.all_text_contents() == ['Office']
+            assert office.is_checked()
+            search.clear()
+            assert visible_rooms.all_text_contents() == ['Kitchen', 'Office']
+            page.get_by_role('button', name='Undo changes').click()
+            page.wait_for_selector('[data-filter="all"][aria-pressed="true"]')
+            assert not office.is_checked()
+
+            # Use the mobile menu and check that pairing is reachable before controller details.
+            page.click('#menu-toggle')
+            page.click('nav.menu a[data-view="controllers"]')
+            page.wait_for_selector('.controller')
+            assert not page.locator('nav.menu').is_visible()
+            assert page.locator('#pair-controller').bounding_box()['y'] < page.locator('.controller').first.bounding_box()['y']
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            page.set_viewport_size({'width': 1280, 'height': 900})
+
+            # 2. Visit every SPA tab and verify clean rendering without JS errors.
+            for tab in ('speakers', 'controllers', 'spotify', 'music-services', 'radio', 'alarms', 'source', 'bridge'):
                 page.click(f'nav.menu a[data-view="{tab}"]')
                 page.wait_for_timeout(350)
                 view_text = page.locator('#view').inner_text()
@@ -276,8 +305,6 @@ def test_webui_browser_full_user_journey(tmp_path: Path):
 
             anon_ctx = browser.new_context()
             anon_page = anon_ctx.new_page()
-            anon_page.route('https://fonts.googleapis.com/**', lambda r: r.fulfill(status=200, body='', content_type='text/css'))
-            anon_page.route('https://fonts.gstatic.com/**', lambda r: r.fulfill(status=200, body=b''))
             anon_page.goto(base_url, wait_until='domcontentloaded')
             anon_page.locator('#app:not([hidden])').wait_for(timeout=10000)
             assert anon_page.locator('#gate').is_hidden()

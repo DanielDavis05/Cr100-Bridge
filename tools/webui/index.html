@@ -6,32 +6,30 @@
 <title>CR100 Bridge</title>
 <meta name="description" content="Settings for the bridge that connects a Sonos CR100 controller to your speakers.">
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;500;600;700;800&amp;display=swap">
-<link rel="stylesheet" href="/static/app.css?v=sky4">
+<link rel="preload" href="/static/vendor/dm-sans/dm-sans-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/static/app.css?v=bridge5">
 </head>
 <body>
 <div class="screen" id="app" hidden>
   <button class="skip" type="button">Skip to content</button>
   <aside>
-    <div class="brand"><img src="/static/favicon.svg" width="34" height="34" alt=""><strong>CR100</strong> Bridge</div>
+    <div class="brand"><img src="/static/favicon.svg" width="32" height="32" alt=""><strong>CR100</strong> Bridge</div>
     <button type="button" id="menu-toggle" aria-controls="navigation" aria-expanded="false">Menu</button>
     <nav id="navigation" class="menu" aria-label="Settings">
       <span>Equipment</span>
       <a href="#speakers" data-view="speakers"><span class="icon" data-icon="speaker"></span>Speakers</a>
       <a href="#controllers" data-view="controllers"><span class="icon" data-icon="controller"></span>Controllers</a>
+      <a href="#source" data-view="source"><span class="icon" data-icon="house"></span>Speaker source</a>
       <span>Listening</span>
       <a href="#spotify" data-view="spotify"><span class="icon" data-icon="note"></span>Spotify</a>
-      <a href="#music-services" data-view="music-services"><span class="icon" data-icon="note"></span>Music Services</a>
+      <a href="#music-services" data-view="music-services"><span class="icon" data-icon="music"></span>Music Services</a>
       <a href="#radio" data-view="radio"><span class="icon" data-icon="radio"></span>Radio</a>
       <a href="#alarms" data-view="alarms"><span class="icon" data-icon="clock"></span>Alarms</a>
       <span>System</span>
-      <a href="#source" data-view="source"><span class="icon" data-icon="house"></span>Speaker source</a>
       <a href="#bridge" data-view="bridge"><span class="icon" data-icon="key"></span>Bridge</a>
     </nav>
     <button type="button" class="hardware" aria-haspopup="dialog" aria-label="Preview CR100 controller">
-      <img src="/static/controller.svg" alt=""><span>Preview CR100</span>
+      <img src="/static/controller.svg" alt=""><span>Preview CR100 <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 12l8-8M4 4h8v8"/></svg></span>
     </button>
   </aside>
   <div class="workspace">
@@ -53,25 +51,25 @@
 </div>
 
 <section class="gate" id="gate" hidden>
-  <form class="popup" id="gate-form">
-    <div class="brand"><img src="/static/favicon.svg" width="34" height="34" alt=""><strong>CR100</strong> Bridge</div>
-    <img class="gate-device" src="/static/controller.svg" alt="">
-    <h2 id="gate-title">Sign in</h2>
-    <p id="gate-text">Enter the bridge password.</p>
-    <label class="field">
-      <span>Password</span>
-      <input type="password" id="gate-password" autocomplete="current-password" required>
-    </label>
-    <label class="field" id="gate-confirm-row" hidden>
-      <span>Type it again</span>
-      <input type="password" id="gate-confirm" autocomplete="new-password">
-    </label>
-    <p class="error" id="gate-error" role="alert"></p>
-    <div class="picker-actions">
-      <button type="button" class="inline-button quiet" id="no-password" hidden>No password</button>
+  <div class="gate-layout">
+    <div class="gate-art"><img class="gate-device" src="/static/controller.svg" alt=""></div>
+    <form id="gate-form">
+      <div class="brand"><img src="/static/favicon.svg" width="32" height="32" alt=""><strong>CR100</strong> Bridge</div>
+      <h1 id="gate-title">Sign in</h1>
+      <p id="gate-text">Enter the bridge password.</p>
+      <label class="field">
+        <span>Password</span>
+        <input type="password" id="gate-password" aria-describedby="gate-text" autocomplete="current-password" required>
+      </label>
+      <label class="field" id="gate-confirm-row" hidden>
+        <span>Confirm password</span>
+        <input type="password" id="gate-confirm" autocomplete="new-password">
+      </label>
+      <p class="error" id="gate-error" role="alert"></p>
       <button type="submit" class="inline-button" id="gate-submit">Sign in</button>
-    </div>
-  </form>
+      <button type="button" id="no-password" hidden>Continue without a password</button>
+    </form>
+  </div>
 </section>
 
 <div class="toast" id="toast" role="status" aria-live="polite" hidden>
@@ -79,6 +77,6 @@
   <p id="toast-text"></p>
 </div>
 
-<script src="/static/app.js?v=sky4"></script>
+<script src="/static/app.js?v=bridge5"></script>
 </body>
 </html>
