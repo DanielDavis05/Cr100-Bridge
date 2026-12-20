@@ -17,6 +17,19 @@ ssh $PI 'sudo cr100-bridge logs'      # follow all bridge services live
 
 ## Controller shows "Searching for Sonos components"
 
+If this happens only on a quick wake, check the events for that controller in
+`/run/cr100-bridge/link.jsonl`. Deep standby resets the CR100's Wi-Fi association.
+The bridge looks for the controller cancelling both room and topology events,
+then checks for a power-save reply. After several unanswered beacons it sends
+early probe responses (`standby-probing`). A rapid association request logs
+`standby-rejoined`. A poll from a controller still on the network stops the
+probes and leaves normal buffering in place.
+
+After a longer sleep, `cr100-searching` followed by `link-heard` is expected.
+These events describe the bridge's radio state. They don't tell you which
+screen the controller displayed. If the CR100 skips an unsubscribe, the bridge
+can still take up to about seven seconds of silence to start probing.
+
 Work down this list. Each item rules out a layer.
 
 1. **Is the radio alive?** Check the Nexmon firmware (below). A crashed firmware
@@ -137,8 +150,11 @@ release fixed it.
 - Injected frames need a radiotap header of length 8. Length 0 is silently dropped.
 - Beacons must stay on the TSF grid, or a dozing CR100 misses them and declares
   the AP lost after 2 s.
-- A searching CR100 sends no probe requests. It only picks an AP from unicast
-  probe responses, so the bridge must probe it while it is unassociated.
+- The CR100 driver attempts discovery on wake, but the Pi may see only the
+  association request. The first channel scan lasts about 100 ms. The bridge
+  sends unicast probe responses during acquisition because beacons alone
+  cannot select an access point. A discovery request alone doesn't confirm
+  that the controller received a reply.
 - After `webui.py` reloads, its command line is just `python3`. Find it with
   `ss -ltnp | grep :8080`, not `pgrep`.
 - Monitor-mode captures on the Pi include locally echoed injected frames. Their

@@ -15,7 +15,7 @@ infra_check_to_client_locked; STATIC-FINDINGS "CR100 link drops"): every frame g
 to each CR100 as unicast; while it dozes, its frames wait and the beacon sets its
 own AID's TIM bit. Each PS-Poll releases one frame from that station's queue, with
 MoreData if more wait; a data or Null frame with PM clear releases its whole queue.
-Nothing is sent to a dozing CR100 unprompted. Ethernet multicast is replicated to
+Data is never sent to a dozing CR100 unprompted. Ethernet multicast is replicated to
 associated controllers; Ethernet unicast is routed by destination MAC.
 
 A controller removed from the pairing state (forgotten in the web UI) is dropped
@@ -77,11 +77,21 @@ PACE_FRAMES, PACE_WINDOW = 1, 0.0015
 # The required firmware gives acquisition probes native NoAck delivery and
 # hardware-stamps beacons. Keep acquisition limited to controllers that are
 # unassociated or no longer answering TIM, as the ZP80 does: answer their probe
-# requests, and send unsolicited probe responses this often only while it is unassociated
-# or searching. A searching CR100 sends no probe requests and picks its AP only from
-# unicast probe responses (mobile_handle_probe_resp, state 1; broadcast ones are ignored),
-# hopping channels: at 1 s it never found the bridge.
+# requests, but don't depend on seeing them. The CR100 driver attempts discovery
+# on wake, yet Pi captures often start at the association request. In scan state 1
+# it picks its AP from unicast probe responses, not beacons. Keep absent stations
+# at the existing rate. For a returning station allow two chances in the driver's
+# first 10-tick (~100 ms) scan before it moves on to another channel.
 SEARCH_PROBE_INTERVAL = 0.1
+WAKE_PROBE_INTERVAL = 0.04
+# Deep standby tears down the Wi-Fi driver without a reliable disassociation.
+# The controller first cancels room and topology events together. Treat that as
+# a short-lived hint only: updates and a subscription refresh can do this too.
+UNSUBSCRIBE_WINDOW = 1.0
+STANDBY_GRACE = 1.5  # allow final TCP ACKs and the firmware's pre-sleep waits
+STANDBY_CHECK_SILENCE = 0.2
+STANDBY_INDICATIONS = 4
+STANDBY_DOZE_INDICATIONS = 16  # even with a hint, allow a late PS-Poll (13 beacons seen)
 # Telling a searching CR100 from a dozing one: a dozing CR100 still wakes for beacons and
 # answers its TIM bit with a PS-Poll (mobile_handle_beacon). After this much silence the
 # beacons set the TIM bit for CHECK_WINDOW; no frame back in that time means it no longer
@@ -213,6 +223,29 @@ def valid_association_body(body, *, reassociation=False):
     return len(body) >= fixed and valid_information_elements(body[fixed:])
 
 
+def subscription_change(ip):
+    """Recognize complete CR100 request lines in a single IPv4/TCP segment.
+
+    This is an optional radio timing hint. Skip fragments and split request
+    lines, never retain payloads, and leave all HTTP handling to the players.
+    """
+    if len(ip) < 40 or ip[0] >> 4 != 4 or ip[9] != 6: return None
+    size, fragment = struct.unpack_from('!H2xH', ip, 2)
+    tcp = (ip[0] & 15) * 4
+    if fragment & 0x3fff or tcp < 20 or not tcp + 20 <= size <= len(ip): return None
+    if struct.unpack_from('!H', ip, tcp + 2)[0] != 1400: return None
+    header = (ip[tcp + 12] >> 4) * 4
+    if header < 20: return None
+    start = tcp + header
+    if ip.startswith(b'SUBSCRIBE /', start, size): return 'resume'
+    if ip.startswith(b'UNSUBSCRIBE /ZoneGroupTopology/Event HTTP/1.1\r\n', start, size): return 'topology'
+    if ip.startswith((b'UNSUBSCRIBE /MediaServer/ContentDirectory/Event HTTP/1.1\r\n',
+                      b'UNSUBSCRIBE /MediaRenderer/AVTransport/Event HTTP/1.1\r\n',
+                      b'UNSUBSCRIBE /MediaRenderer/RenderingControl/Event HTTP/1.1\r\n'), start, size):
+        return 'room'
+    return None
+
+
 @dataclass
 class Station:
     mac: bytes
@@ -225,6 +258,9 @@ class Station:
     searching: bool = False
     check_from: float | None = None
     tim_sent: int = 0
+    last_unsubscribe: tuple[str, float] | None = None
+    standby_at: float | None = None
+    wake_probing: bool = False
     rx_last_pn: int = -1
     next_probe: float = 0.0
     queue: collections.deque = field(default_factory=collections.deque)
@@ -235,6 +271,20 @@ class Station:
     key: bytes = b''                  # this controller's link key from pairing
     previous_key: bytes | None = None  # accepted until the current key is heard (a re-pair)
     tx_key: bytes = b''               # the key the controller was last heard using
+
+    def clear_standby(self):
+        self.last_unsubscribe = self.standby_at = None
+        self.wake_probing = False
+
+    def note_subscription(self, change, now):
+        if change == 'resume':
+            self.clear_standby()
+        elif change:
+            if self.last_unsubscribe is not None:
+                previous, at = self.last_unsubscribe
+                if previous != change and now - at <= UNSUBSCRIBE_WINDOW:
+                    self.standby_at = now
+            self.last_unsubscribe = (change, now)
 
 
 class Link:
@@ -369,6 +419,7 @@ class Link:
     def rekey(self, station, record):
         """A new pairing gave this station a new key; caller holds the lock."""
         fresh = self.new_station(record)
+        station.clear_standby()
         station.key, station.previous_key, station.tx_key = fresh.key, fresh.previous_key, fresh.key
         self.key_confirmations.discard(station.mac)
         self.station_log(station, event='controller-rekeyed', previous_key_accepted=fresh.previous_key is not None)
@@ -435,6 +486,7 @@ class Link:
                 if station.auto_reconnect != enabled:
                     station.auto_reconnect = enabled
                     if enabled: station.next_probe = 0.0
+                    else: station.clear_standby()
                     self.station_log(station, event='controller-auto-reconnect', enabled=enabled)
 
     # --- transmit -------------------------------------------------------------
@@ -563,6 +615,8 @@ class Link:
             result = self.send_mgmt(subtype, station.mac, body, from_ds=subtype in (1, 3), block=False)
             if result == BUSY or (result == FAILED and self.radio_down): return
             del station.management_replies[kind]
+            if subtype == 5 and result == SENT:
+                station.next_probe = now + WAKE_PROBE_INTERVAL
             self.count(station, 'tx_mgmt_sent' if result == SENT else 'tx_mgmt_dropped')
 
     def count(self, station, name):
@@ -692,7 +746,18 @@ class Link:
         else:
             return
         with self.lock:
-            if ftype == 2 and subtype in (0, 8) and not self.receive_data(station, raw): return
+            if is_probe:
+                # Scanning is not proof of association. In particular, don't stop
+                # acquisition or release buffered data if our first reply is lost.
+                self.count(station, 'probe_req')
+                self.queue_mgmt_reply(station, 5, now)
+                return
+            if ftype == 2 and subtype in (0, 8) and not self.receive_data(station, raw, now): return
+            if station.wake_probing and ftype == 0 and subtype in (0, 2):
+                self.station_log(station, event='standby-rejoined', silent=round(now - station.last_rx, 3))
+            if (ftype == 0 or station.wake_probing or
+                    (station.standby_at is not None and now - station.standby_at > STANDBY_GRACE)):
+                station.clear_standby()
             station.last_rx = now
             if station.silent or station.searching:
                 self.station_log(station, event='link-heard', was_searching=station.searching)
@@ -704,11 +769,8 @@ class Link:
                 # awake after them; a PS-Poll leaves that as it was (ZP80 handle_ps_poll).
                 station.dozing, station.last_pm_rx = pm, now
                 station.poll_pending_until = None
-            if is_probe:
-                self.count(station, 'probe_req')
-                self.queue_mgmt_reply(station, 5, now)
-                return
             if ftype == 0 and subtype in (0, 2):
+                station.management_replies.pop('probe', None)
                 self.queue_mgmt_reply(station, subtype + 1, now)
                 if not station.associated: self.station_log(station, event='associated', reassoc=subtype == 2)
                 # A real CR100 reboot can restart its transmit PN with the same
@@ -762,7 +824,7 @@ class Link:
             self.station_log(station, event='controller-key-confirmed')
         return result
 
-    def receive_data(self, station, raw):
+    def receive_data(self, station, raw, now):
         try:
             pn, key_id, plaintext = self.decrypt(station, raw)
         except (InvalidTag, ValueError, IndexError, struct.error):
@@ -792,8 +854,10 @@ class Link:
         if written != len(plaintext) - 8:
             raise OSError(errno.EIO, 'Incomplete Ethernet frame written to TAP')
         self.count(station, 'rx_data')
+        outer, dst, src, inner_type, payload = tunnel
+        if station.auto_reconnect and inner_type == 0x0800 and src == station.mac:
+            station.note_subscription(subscription_change(payload), now)
         if station.stats['rx_data'] <= 20:
-            outer, dst, src, inner_type, payload = tunnel
             self.station_log(station, **{'event': 'rx', 'pn': pn, 'outer': hex(outer), 'dst': dst.hex(':'), 'src': src.hex(':'),
                       'type': hex(inner_type), **frames.describe_inner(inner_type, payload)})
         return True
@@ -927,27 +991,37 @@ class Link:
 
     def check_hearing(self, station, now):
         """Decide whether a silent associated CR100 still hears the beacons; caller holds the
-        lock. Any frame from it clears the check and the searching state (on_frame)."""
+        lock. A poll, data or association clears the check. A scan does not."""
         if not station.associated or station.searching: return
         if self.clock_stale_since is not None:
             # No beacons are on air, so an unanswered TIM proves nothing. Taking a dozing
             # CR100 for a searching one sends it probe responses that knock it off.
             station.check_from = None
             station.tim_sent = 0
+            station.clear_standby()
             return
         if not station.queue and station.check_from is None: station.tim_sent = 0
         # Silence and queue age count only while beacons carried the TIM bit.
         since = self.hearing_from
+        standby = station.standby_at is not None and station.auto_reconnect
         if (station.queue and now - max(station.queue[0][0], since) > CHECK_WINDOW
                 and station.last_rx < station.queue[0][0] and station.tim_sent >= CHECK_INDICATIONS):
             reason = 'tim-unanswered'   # frames waited a whole window with TIM set
         elif station.check_from is None:
-            if now - max(station.last_rx, since) > CHECK_SILENCE: station.check_from = now
+            silence = STANDBY_CHECK_SILENCE if standby else CHECK_SILENCE
+            if now - max(station.last_rx, since) > silence: station.check_from = now
             return
         elif now - station.check_from > CHECK_WINDOW and station.tim_sent >= CHECK_INDICATIONS:
             reason = 'check-unanswered'
         else:
+            # Keep TIM set through the full check so a slow dozer can still
+            # answer. Only add acquisition frames while the hint is unconfirmed.
+            needed = STANDBY_DOZE_INDICATIONS if station.dozing else STANDBY_INDICATIONS
+            if standby and not station.wake_probing and station.tim_sent >= needed:
+                station.wake_probing = True
+                self.station_log(station, event='standby-probing', silent=round(now - station.last_rx, 3))
             return
+        station.clear_standby()
         station.searching, station.check_from = True, None
         self.station_log(station, event='cr100-searching', reason=reason, silent=round(now - station.last_rx, 1))
 
@@ -970,13 +1044,16 @@ class Link:
             if station.associated and station.queue and self.awake(station, now): self.flush(station)
             self.check_hearing(station, now)  # before expiry: queue age is its tim-unanswered evidence
             self.expire_queue(station, now)
-            if station.auto_reconnect and (not station.associated or station.searching) and now >= station.next_probe:
+            if (station.auto_reconnect and now >= station.next_probe and
+                    (not station.associated or station.searching or station.wake_probing)):
                 try:
                     body = frames.probe_response_body(self.air_tsf(), self.household)
                 except ClockUnavailable:
                     continue  # stale clock: withhold timestamped frames (CLOCK_STALE_GRACE)
                 result = self.send_mgmt(5, station.mac, body, block=False)
-                if result == SENT: station.next_probe = now + SEARCH_PROBE_INTERVAL
+                if result == SENT:
+                    station.next_probe = now + (WAKE_PROBE_INTERVAL if station.associated else SEARCH_PROBE_INTERVAL)
+                    self.count(station, 'tx_wake_probe' if station.associated else 'tx_search_probe')
 
     # --- pairing (link_pairing) ------------------------------------------------
     def age_tune_cost(self, now):
@@ -1129,6 +1206,7 @@ class Link:
     def station_status(self, station, now):
         return {'mac': frames.mac_text(station.mac), 'aid': station.aid, 'associated': station.associated,
                 'auto_reconnect': station.auto_reconnect,
+                'wake_probing': station.wake_probing,
                 'pending_poll': station.poll_pending_until is not None,
                 'pending_mgmt': len(station.management_replies),
                 'searching': station.searching, 'dozing': station.dozing, 'queued': len(station.queue),
