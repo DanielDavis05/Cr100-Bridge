@@ -25,6 +25,7 @@ import time
 import zlib
 
 from controller_state import normalize_mac
+from firmware_catalog import withdrawal_warning
 
 MAX_FIRMWARE_BYTES = 16 * 1024 * 1024
 STAGED_TTL = 7 * 24 * 3600
@@ -400,6 +401,7 @@ class UpdateManager:
                  clock=time.time, ttl=DEFAULT_TTL):
         base = Path(config_path).resolve().parent if config_path else Path.cwd()
         self.storage = Path(storage or base / 'controller-updates').resolve()
+        self.catalog_dir = base / 'firmware-catalog'
         self.state_path = Path(state_path or self.storage / 'state.json').resolve()
         self.path = self.state_path
         self.clock = clock
@@ -463,6 +465,11 @@ class UpdateManager:
             if record.get('status') in _ACTIVE and expiry <= now:
                 record.update(status='expired', force_prompt=False, updated_at=now,
                               last_error='The pending update expired. Stage or arm it again to retry.')
+            if record.get('status') == 'armed' and record.get('source') in ('latest', 'bridge-package'):
+                warning = withdrawal_warning(self.catalog_dir, record.get('sha256'))
+                if warning:
+                    record.update(status='failed', force_prompt=False, updated_at=now,
+                                  last_error=warning + ' Upload the .upd file directly to continue.')
             if record.get('status') == 'armed' and record.get('force_prompt'):
                 if not force_prompt_supported(record.get('current_version')):
                     record.update(force_prompt=False, prompt_acknowledged=True,
@@ -593,9 +600,13 @@ class UpdateManager:
             return result
 
     def stage_controller(self, mac, upload, *, filename=None, force_prompt=False,
-                         current_version=None, arm=True):
+                         current_version=None, arm=True, source='upload', expected_sha256=None):
         mac = normalize_mac(mac)
         data, metadata = validate_firmware(upload, allow_unverified=not arm)
+        if expected_sha256 is not None and metadata['sha256'] != expected_sha256:
+            raise UpdateError('Firmware changed after catalog verification.', 409)
+        if source != 'upload':
+            self._check_withdrawal(metadata['sha256'])
         if type(force_prompt) is not bool:
             raise UpdateError('Force prompt must be true or false.')
         if current_version:
@@ -607,7 +618,7 @@ class UpdateManager:
         name = Path(filename or getattr(upload, 'name', 'controller.upd')).name
         name = ''.join(c for c in name if ord(c) >= 32 and ord(c) != 127)[:160] or 'controller.upd'
         stored_name = metadata['sha256'] + '.upd'
-        record = dict(metadata, mac=mac, filename=name, stored_name=stored_name,
+        record = dict(metadata, mac=mac, filename=name, stored_name=stored_name, source=source,
             token=secrets.token_urlsafe(32), status='armed' if arm else 'staged',
             force_prompt=bool(force_prompt and arm), force_requested=bool(force_prompt),
             prompt_acknowledged=False,
@@ -640,6 +651,11 @@ class UpdateManager:
             # UI diagnostics sometimes supply display versions ("4.3.2").
             return {'4.3': '24.1-75101', '4.3.2': '25.2-50130'}.get(value)
 
+    def _check_withdrawal(self, digest):
+        warning = withdrawal_warning(self.catalog_dir, digest)
+        if warning:
+            raise UpdateError(warning + ' Upload the .upd file directly to continue.', 409)
+
     def arm_controller(self, mac, *, force_prompt=False, current_version=None, expected_sha256=None,
                        allow_unverified=False):
         mac = normalize_mac(mac)
@@ -649,6 +665,8 @@ class UpdateManager:
                 raise UpdateError('Upload controller firmware before starting an update.', 404)
             if record.get('status') == 'downloading':
                 raise UpdateError('This controller update has already started.', 409)
+            if record.get('source') in ('latest', 'bridge-package'):
+                self._check_withdrawal(record.get('sha256'))
             if expected_sha256 is not None and expected_sha256 != record.get('sha256'):
                 record.update(status='staged', force_prompt=False, prompt_acknowledged=True,
                               updated_at=self.clock(), last_error='The staged image changed. Review it before starting the update.')

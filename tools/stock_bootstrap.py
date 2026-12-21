@@ -24,6 +24,7 @@ import xml.etree.ElementTree as ET
 
 from bridge_config import write_json
 from controller_state import normalize_mac
+from firmware_catalog import withdrawal_warning
 from cr100_flash.access import AccessError, AccessManager, ShellTransportError, UiRecoveryError
 from cr100_flash.backup import BackupError, _live_state, capture_backup
 from cr100_flash.flash import FlashError, Journal, _log_text, _uptime_minutes
@@ -394,7 +395,7 @@ class BootstrapManager:
                 snapshot["recovery_required"] = True
             return snapshot
 
-    def stage(self, mac, package_path, filename, key_path=None) -> dict:
+    def stage(self, mac, package_path, filename, key_path=None, *, catalog_sha256=None) -> dict:
         """Copy an operator-selected UPD and public key; do not enforce a release allowlist."""
         mac = normalize_mac(mac)
         source = Path(package_path)
@@ -440,6 +441,8 @@ class BootstrapManager:
                         output.write(block)
                     output.flush()
                     os.fsync(output.fileno())
+                if catalog_sha256 is not None and digest.hexdigest() != catalog_sha256:
+                    raise BootstrapError("Firmware changed after catalog verification.", 409)
                 if copied != package_size:
                     raise BootstrapError("Firmware changed during upload; upload it again.", 409)
                 with key_source.open("rb") as input_key:
@@ -455,6 +458,7 @@ class BootstrapManager:
             self.records[mac] = {
                 "status": "staged", "message": "Firmware staged for stock bootstrap.",
                 "filename": label, "sha256": digest.hexdigest(),
+                "source": "catalog" if catalog_sha256 is not None else "upload",
                 "bytes": package_size, "key_sha256": sha256(key_bytes).hexdigest(),
                 "key_bytes": len(key_bytes), "can_cancel": True,
                 "flash_launch_sent": False, "art_fetched": False, "room_converged": False,
@@ -462,6 +466,12 @@ class BootstrapManager:
             }
             self._save()
             return dict(self.records[mac])
+
+    def _check_withdrawal(self, record):
+        if record.get("source") == "catalog":
+            warning = withdrawal_warning(self.config_path.parent / "firmware-catalog", record.get("sha256"))
+            if warning:
+                raise BootstrapError(warning + " Upload the .upd file directly to continue.", 409)
 
     def start(self, mac) -> dict:
         mac = normalize_mac(mac)
@@ -477,6 +487,7 @@ class BootstrapManager:
             if not record or record.get("status") not in ("staged", "failed", "cancelled"):
                 raise BootstrapError("Stage firmware before starting a stock bootstrap.", 409)
             directory = self.storage_dir / mac.replace(":", "")
+            self._check_withdrawal(record)
             package, key = directory / "candidate.upd", directory / "public.pub"
             if not package.is_file() or not key.is_file():
                 raise BootstrapError("Staged firmware or public key is missing.", 409)
@@ -524,6 +535,7 @@ class BootstrapManager:
                 raise BootstrapError("The controller is not ready for the final flash confirmation.", 409)
             if not isinstance(sha256_hex, str) or not hmac.compare_digest(sha256_hex, session.package_sha):
                 raise BootstrapError("Confirm the exact staged firmware SHA-256.", 409)
+            self._check_withdrawal(self.records[mac])
             session.flash.set()
             return dict(self.records[mac])
 

@@ -161,6 +161,41 @@ class FirmwareHttp(unittest.TestCase):
             self.assertIsNone(identities[CR1]['release'])
             self.assertEqual(identities[CR2]['release'], 'R117')
 
+    def test_withdrawn_firmware_requires_direct_upload_and_warns_before_offer(self):
+        import datetime as dt
+        from firmware_catalog import FirmwareCatalog
+        from test_firmware_catalog import make_keypair, make_manifest, sign_manifest
+
+        data = self.firmware()
+        key, public = make_keypair()
+        responses = {}
+        def publish(revision, withdrawn):
+            raw, sig = sign_manifest(key, make_manifest(data, revision=revision, withdrawn=withdrawn))
+            responses.update({'manifest.json': raw, 'manifest.json.sig': sig,
+                              'cr100-custom-4.3.2-r30.upd': data})
+        self.bridge._firmware_catalog = FirmwareCatalog(
+            self.root / 'firmware-catalog', public_key_pem=public,
+            fetcher=lambda url, *_: responses[url.rsplit('/', 1)[1]],
+            now=lambda: dt.datetime(2026, 12, 21, tzinfo=dt.timezone.utc), auto_refresh=False)
+        publish(10, False)
+        self.assertEqual(self.call('POST', self.path + '/latest', {})[0], 200)
+        self.assertTrue(self.call('POST', self.path + '/install', {})[1]['firmware']['armed'])
+        publish(11, True)
+        self.assertEqual(self.call('POST', self.path + '/latest', {})[0], 404)
+        self.assertIsNone(self.bridge.updates().selection(CR1))
+        self.assertEqual(self.call('POST', self.path + '/install', {})[0], 409)
+        file = self.bridge.bridge_firmware_path()
+        file.parent.mkdir()
+        file.write_bytes(data)
+        self.assertEqual(self.call('POST', self.path + '/bridge-package', {})[0], 409)
+        code, result = self.upload(data)
+        self.assertEqual(code, 200, result)
+        self.assertIn('R30 was withdrawn', result['firmware']['withdrawal_warning'])
+        self.assertIn('withdrawal_warning', self.call('GET', '/api/updates')[1]['controllers'][CR1])
+        self.assertTrue(self.call('POST', self.path + '/install', {})[1]['firmware']['armed'])
+        self.assertIsNotNone(self.bridge.updates().selection(CR1))
+        self.assertNotIn('withdrawal_warning', self.upload(self.firmware((24, 1, 75101)))[1]['firmware'])
+
     def test_bridge_package_uses_normal_review_and_requires_authenticated_paired_controller(self):
         path = self.path + '/bridge-package'
         self.assertEqual(self.call('POST', path, {})[0], 404)

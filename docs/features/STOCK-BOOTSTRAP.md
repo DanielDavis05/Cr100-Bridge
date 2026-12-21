@@ -1,10 +1,15 @@
 # Install custom firmware on a stock CR100
 
 Open **Controllers → Firmware → Install custom firmware** for a stock CR100
-running 4.3.2. The guided dialog offers the bundled R30 package when present.
-An advanced option accepts another `.upd` file and an optional public key. The
-bundled development key matches the CFW project builds. Installation does not
-require a release manifest or a host-side package allowlist. Controllers
+running 4.3.2. The guided dialog offers the latest stable release from the
+signed firmware catalog. Select **Download & use** to fetch and verify it, or
+**Use** if the bridge has already cached it.
+
+You can also upload a `.upd` file directly with an optional public key, even
+offline. The bridge warns you if the file matches a known withdrawn release.
+You can still prepare the controller and confirm the installation. The bundled
+development key matches the CFW project builds. Manual uploads do not require
+a release manifest or a host-side package allowlist. Controllers
 already reporting custom firmware should use Online Updates for later releases.
 If a controller still runs an earlier custom release such as R14, use Online
 Updates if the bridge has yet to verify it and displays **Stock assumed**.

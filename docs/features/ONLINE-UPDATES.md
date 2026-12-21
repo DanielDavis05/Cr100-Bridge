@@ -19,13 +19,25 @@ that a physical controller has been flashed with custom firmware.
 Open **Controllers** in the authenticated web UI. Each paired controller has one
 **Firmware** row showing what the controller runs and any update under way.
 
+For controllers running custom firmware, **Update to** downloads the latest
+stable release from the signed catalog. **Reinstall** appears when the same
+release is already installed. The bridge checks the package against the
+catalog before staging it. If the server is unreachable, the bridge can reuse
+an unexpired, verified catalog and a cached package.
+
+To install a withdrawn release, upload the `.upd` file directly. When its
+SHA-256 matches a known withdrawal, the bridge shows a warning and waits for
+**Offer anyway** or **Discard**. Existing signature checks still apply.
+Manual uploads work without catalog access. The bridge can only warn about
+withdrawals it has learned from a signed catalog.
+
 1. Select **Upload .upd** and choose the controller's `.upd` file, or select
    **Use firmware on bridge** when an administrator has placed an image at
    `firmware/controller.upd` beside the bridge configuration file. A new image at
    that path becomes available without a code update. Uploads are limited to
    16 MiB. The bridge verifies the package and reads its embedded internal
    version; the filename does not determine the target.
-2. A verified package is offered to that controller immediately. If the vendor
+2. A verified package without a withdrawal warning is offered to that controller immediately. If the vendor
    signature cannot be verified, or the package is custom firmware for a
    controller that still looks stock, the browser asks once before offering it.
    Declining discards the upload.

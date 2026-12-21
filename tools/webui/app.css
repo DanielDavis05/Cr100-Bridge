@@ -563,6 +563,11 @@ details[open] > summary .chevron { transform: rotate(90deg); }
 .firmware-progress .level i { width: 24px; }
 .firmware-status, .firmware-error { font-size: 14px; overflow-wrap: anywhere; margin: 0 0 8px; }
 .firmware-status:empty, .firmware-error:empty { display: none; }
+.withdrawal-warning {
+  margin: 8px 0 12px; padding: 10px 14px; border-left: 4px solid var(--amber); border-radius: 6px;
+  background: #fff3d8; color: #704000; font-size: 14px; font-weight: 600; overflow-wrap: anywhere;
+}
+.withdrawal-warning:empty { display: none; }
 .firmware-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .firmware-actions [hidden] { display: none; }
 .install-overlay { z-index: 9; background: rgba(15, 34, 64, 0.6); overscroll-behavior: contain; }

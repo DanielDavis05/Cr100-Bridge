@@ -1025,7 +1025,7 @@ views.controllers = {
       const firmware = firmwarePanels.get(c.mac);
       $('.forget-controller', node).closest('.setting').before(firmware.node);
       bootstrap.update(c.bootstrap, c.bootstrap_error, c.firmware_identity, c.default_cfw);
-      firmware.update(c.update, c.firmware, c.firmware_identity, c.update_prompt_ready);
+      firmware.update(c.update, c.firmware, c.firmware_identity, c.update_prompt_ready, c.default_cfw);
       return node;
     };
 
@@ -1050,19 +1050,21 @@ views.controllers = {
       const node = el(`<div class="firmware-entry">
         <div class="setting"><span class="what"><span class="main">Firmware</span><span class="sub firmware-summary"></span></span>
           <span class="firmware-tools">
+            <button type="button" class="inline-button firmware-latest" hidden>Update firmware</button>
             <button type="button" class="inline-button quiet firmware-bridge-package" hidden>Use firmware on bridge</button>
             <span class="file-pick"><label><input type="file" class="firmware-file" accept=".upd,application/octet-stream" aria-label="Upload a controller firmware .upd file"><span class="inline-button quiet">Upload .upd</span></label></span>
           </span></div>
         <div class="firmware-state" hidden>
           <div class="firmware-progress" hidden><span class="level" role="progressbar" aria-label="Firmware upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">${'<i></i>'.repeat(10)}</span></div>
           <p class="firmware-status" role="status" aria-live="polite"></p>
+          <p class="withdrawal-warning" role="alert"></p>
           <p class="firmware-error error" role="alert"></p>
           <div class="firmware-actions"><button type="button" class="inline-button firmware-offer" hidden>Offer to controller</button>
             <button type="button" class="inline-button firmware-prompt" hidden>Show update prompt</button>
             <button type="button" class="inline-button quiet firmware-cancel" hidden>Cancel update</button></div>
         </div></div>`);
       $('.firmware-tools', node).append(bootstrap.node);
-      const input = $('.firmware-file', node), bridgePackage = $('.firmware-bridge-package', node);
+      const input = $('.firmware-file', node), latestButton = $('.firmware-latest', node), bridgePackage = $('.firmware-bridge-package', node);
       const offerButton = $('.firmware-offer', node), cancel = $('.firmware-cancel', node);
       const showPrompt = $('.firmware-prompt', node);
       const progress = $('.firmware-progress', node), status = $('.firmware-status', node), error = $('.firmware-error', node);
@@ -1072,6 +1074,7 @@ views.controllers = {
         bar.querySelectorAll('i').forEach((segment, i) => segment.classList.toggle('on', i < Math.round(percent / 10)));
       };
       let firmware = {}, currentVersion = controller.firmware, currentIdentity = controller.firmware_identity;
+      let latestCatalog = controller.default_cfw || { available: false };
       let busy = false, notice = '', failure = '';
       let promptReady = controller.update_prompt_ready;
       const endpoint = `/api/controllers/${controller.mac}/firmware`;
@@ -1084,8 +1087,9 @@ views.controllers = {
         if (kind === 'unverified') return `Unsigned firmware ${f.version}`;
         return f.version || 'The firmware';
       };
-      const update = function (fresh, current, identity, canPrompt) {
+      const update = function (fresh, current, identity, canPrompt, freshCatalog) {
         if (arguments.length > 3) promptReady = canPrompt;
+        if (arguments.length > 4 && freshCatalog) latestCatalog = freshCatalog;
         if (fresh) firmware = fresh;
         if (arguments.length > 1) currentVersion = current || '';
         if (arguments.length > 2) currentIdentity = identity;
@@ -1125,10 +1129,20 @@ views.controllers = {
         if (!busy) status.textContent = notice || message;
         error.textContent = failure || (state === 'failed' ? firmware.last_error || '' : '');
 
+        const withdrawn = firmware.withdrawal_warning && ['staged', 'ready', 'armed'].includes(state);
+        $('.withdrawal-warning', node).textContent = withdrawn ? firmware.withdrawal_warning : '';
+        offerButton.textContent = withdrawn ? 'Offer anyway' : 'Offer to controller';
         input.disabled = busy || inProgress;
+        const canInstallLatest = Boolean(latestCatalog?.available) && currentIdentity?.classification === 'custom' && !active;
+        const latestRelease = latestCatalog?.cfw_release || 'latest';
+        const onLatest = Boolean(latestCatalog?.cfw_release) && currentIdentity?.release === latestCatalog.cfw_release;
+        latestButton.hidden = !canInstallLatest;
+        latestButton.disabled = busy || inProgress;
+        latestButton.classList.toggle('quiet', onLatest);
+        latestButton.textContent = onLatest ? `Reinstall ${latestRelease}` : `Update to ${latestRelease}`;
         bridgePackage.hidden = !controller.bridge_firmware_available;
         bridgePackage.disabled = busy || inProgress;
-        offerButton.hidden = !['staged', 'ready'].includes(state);
+        offerButton.hidden = firmware.requires_upload || !['staged', 'ready'].includes(state);
         offerButton.disabled = busy;
         showPrompt.hidden = state !== 'armed' || !promptReady;
         showPrompt.disabled = busy;
@@ -1146,6 +1160,7 @@ views.controllers = {
           currentVersion = result.current_version || '';
           currentIdentity = result.firmware_identity;
           promptReady = result.update_prompt_ready;
+          if (result.default_cfw) latestCatalog = result.default_cfw;
           return true;
         } catch (problem) {
           failure = problem.message;
@@ -1181,10 +1196,15 @@ views.controllers = {
           setProgress(percent);
           status.textContent = percent === 100 ? 'Checking the firmware signature and version…' : `Uploading firmware… ${percent}%`;
         }));
-        if (uploaded) await offer();
+        if (uploaded && !firmware.withdrawal_warning) await offer();
+      });
+      latestButton.addEventListener('click', async () => {
+        const label = latestCatalog?.cfw_release || 'latest firmware';
+        const verb = latestCatalog?.cached ? `Staging ${label}…` : `Downloading and verifying ${label}…`;
+        if (await perform(verb, () => api('POST', endpoint + '/latest', {})) && !firmware.withdrawal_warning) await offer();
       });
       bridgePackage.addEventListener('click', async () => {
-        if (await perform('Checking the firmware on the bridge…', () => api('POST', endpoint + '/bridge-package', {}))) await offer();
+        if (await perform('Checking the firmware on the bridge…', () => api('POST', endpoint + '/bridge-package', {})) && !firmware.withdrawal_warning) await offer();
       });
       offerButton.addEventListener('click', () => offer());
       showPrompt.addEventListener('click', async () => {
@@ -1218,7 +1238,7 @@ views.controllers = {
             <li>Package</li><li>Controller</li><li>Install</li></ol></div>
           <div class="install-content"><div class="install-copy"><h3 class="install-stage-title" tabindex="-1"></h3>
             <p class="install-instruction"></p>
-            <div class="install-default-package" hidden><span>Included with the bridge</span><strong class="install-default-name"></strong><span class="install-default-size"></span></div>
+            <div class="install-default-package" hidden><span>Latest stable release</span><strong class="install-default-name"></strong><span class="install-default-size"></span></div>
             <div class="install-file-section" hidden><div class="bootstrap-pick file-pick"><label><input type="file" class="bootstrap-package" accept=".upd,application/octet-stream"><span class="inline-button quiet">Choose .upd package</span></label><span class="bootstrap-package-name file-name">No package chosen</span></div>
               <details class="install-key-options"><summary>Use a different public key</summary><div class="bootstrap-pick file-pick"><label><input type="file" class="bootstrap-key" accept=".pub,application/octet-stream"><span class="inline-button quiet">Choose .pub key</span></label><span class="bootstrap-key-name file-name">Bundled development key</span></div></details>
               <div class="bootstrap-progress" hidden><span class="level" role="progressbar" aria-label="Custom firmware upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">${'<i></i>'.repeat(10)}</span></div></div>
@@ -1226,11 +1246,12 @@ views.controllers = {
             <div class="bootstrap-identity" hidden><dl class="meta-grid"><div><dt>Package</dt><dd class="bootstrap-filename"></dd></div><div class="bootstrap-version-row" hidden><dt>Firmware version</dt><dd class="bootstrap-version"></dd></div><div><dt>SHA-256</dt><dd class="bootstrap-sha hash"></dd></div><div class="bootstrap-key-row" hidden><dt>Public key SHA-256</dt><dd class="bootstrap-key-sha hash"></dd></div></dl></div>
             <div class="bootstrap-destination" hidden><p>Flash destination</p><dl class="meta-grid"><div><dt>Controller</dt><dd class="bootstrap-controller"></dd></div><div><dt>Firmware bank</dt><dd class="bootstrap-bank"></dd></div><div><dt>Generation</dt><dd class="bootstrap-generation"></dd></div></dl></div>
             <label class="check install-review" hidden><input type="checkbox" class="bootstrap-reviewed"><span class="box"></span><span>I checked this package and flash destination.</span></label>
+            <p class="withdrawal-warning" role="alert"></p>
             <p class="bootstrap-error error" role="alert"></p></div>
             <figure class="install-figure"><div class="install-device"><div class="install-screen"><img class="install-image" alt=""><span class="install-image-fallback" hidden>Controller screen example unavailable</span></div><div class="install-device-controls" aria-hidden="true"><i></i><i></i><i></i></div></div><figcaption class="install-caption"></figcaption></figure></div>
           <footer class="install-footer"><p class="bootstrap-status" role="status" aria-live="polite"></p>
             <div class="install-actions"><button type="button" class="inline-button quiet bootstrap-cancel" hidden>Cancel installation</button>
-              <button type="button" class="inline-button bootstrap-default" hidden>Use included firmware</button>
+              <button type="button" class="inline-button bootstrap-default" hidden>Use latest firmware</button>
               <button type="button" class="inline-button bootstrap-upload" hidden>Upload package</button>
               <button type="button" class="inline-button bootstrap-start" hidden>Prepare controller</button>
               <button type="button" class="inline-button bootstrap-screen" hidden>I am on Now Playing</button>
@@ -1263,7 +1284,7 @@ views.controllers = {
           art: 'rooms', caption: 'CR100 Rooms screen' };
         switch (state) {
           case 'none': case 'cancelled': return { step: 0, title: 'Choose a firmware package',
-            text: defaultCandidate.available ? 'Use the firmware included with the bridge to begin the guided installation.' :
+            text: defaultCandidate.available ? 'Use the latest release from the signed firmware catalog or choose your own .upd file.' :
               'Select a custom firmware .upd package for this controller. A different public key is optional.',
             art: 'rooms', caption: 'The installation room will appear after preparation' };
           case 'staged': return { step: 1, title: 'Prepare the controller',
@@ -1330,7 +1351,7 @@ views.controllers = {
         defaultCard.hidden = !canStage || !defaultCandidate.available || !needsPackage || showPicker;
         $('.install-default-name', overlay).textContent = defaultCandidate.cfw_release
           ? `${defaultCandidate.cfw_release} custom firmware`
-          : defaultCandidate.filename || 'Included firmware';
+          : defaultCandidate.filename || 'Latest RE100 firmware';
         $('.install-default-size', overlay).textContent = defaultCandidate.bytes ?
           `${(defaultCandidate.bytes / 1024 / 1024).toFixed(1)} MiB` : '';
         changePackage.hidden = !canStage || showPicker;
@@ -1338,12 +1359,14 @@ views.controllers = {
         $('.bootstrap-key-name', overlay).textContent = keyInput.files[0]?.name || 'Bundled development key';
         packageInput.disabled = keyInput.disabled = busy || !canStage;
         stageDefault.hidden = defaultCard.hidden;
-        stageDefault.textContent = `Use included ${defaultCandidate.cfw_release || 'firmware'}`;
+        stageDefault.textContent = defaultCandidate.cached
+          ? `Use ${defaultCandidate.cfw_release || 'latest firmware'}`
+          : `Download & use ${defaultCandidate.cfw_release || 'latest'}`;
         stageDefault.disabled = busy;
         upload.hidden = !showPicker;
         upload.disabled = busy || !selectedFile;
         start.hidden = customAlready || !['staged', 'failed'].includes(state) || !snapshot.sha256 || showPicker;
-        start.disabled = busy || !!snapshot.recovery_required;
+        start.disabled = busy || !!snapshot.recovery_required || !!snapshot.requires_upload;
         start.textContent = state === 'failed' ? 'Try preparation again' : 'Prepare controller';
         screen.hidden = state !== 'await_now_playing'; screen.disabled = busy || screenConfirmed;
         screen.textContent = screenConfirmed ? 'Now Playing confirmed' : 'I am on Now Playing';
@@ -1353,11 +1376,13 @@ views.controllers = {
         else if (reviewedDestination !== destinationId) { reviewed.checked = false; reviewedDestination = destinationId; }
         $('.install-review', overlay).hidden = state !== 'await_flash_confirmation' || !hasDestination || !snapshot.sha256;
         flash.hidden = state !== 'await_flash_confirmation';
-        flash.disabled = busy || flashConfirmed || !hasDestination || !snapshot.sha256 || !reviewed.checked;
+        flash.disabled = busy || flashConfirmed || !!snapshot.requires_upload || !hasDestination || !snapshot.sha256 || !reviewed.checked;
         flash.textContent = flashConfirmed ? 'Flash confirmed' : 'Confirm flash';
         cancel.hidden = !snapshot.can_cancel; cancel.disabled = busy;
         done.hidden = !customAlready; done.disabled = busy;
         $('.bootstrap-identity', overlay).hidden = !['staged', 'failed', 'await_flash_confirmation'].includes(state) || !snapshot.sha256 || showPicker;
+        $('.withdrawal-warning', overlay).textContent = !showPicker && ['staged', 'failed', 'await_flash_confirmation'].includes(state)
+          ? snapshot.withdrawal_warning || '' : '';
         $('.bootstrap-filename', overlay).textContent = snapshot.filename || 'Uploaded package';
         $('.bootstrap-version-row', overlay).hidden = !snapshot.version;
         $('.bootstrap-version', overlay).textContent = [snapshot.cfw_release, snapshot.version].filter(Boolean).join(' · ');
@@ -1423,7 +1448,9 @@ views.controllers = {
       reviewed.addEventListener('change', () => update());
       stageDefault.addEventListener('click', async () => {
         if (busy || !defaultCandidate.available || identity?.classification === 'custom') return;
-        if (await perform('Staging the included package…', () => api('POST', endpoint + '/stage-default', {}))) {
+        const label = defaultCandidate.cfw_release || 'the latest release';
+        const msg = defaultCandidate.cached ? `Staging ${label}…` : `Downloading and verifying ${label}…`;
+        if (await perform(msg, () => api('POST', endpoint + '/stage-default', {}))) {
           notice = `${snapshot.cfw_release || 'The firmware'} is ready. Prepare the controller when it is awake.`; update();
         }
       });
@@ -1610,7 +1637,7 @@ views.controllers = {
       if (passive && (reconnectPending || main.querySelector(':focus-visible') || renaming || importing || controllerDialogOpen || document.activeElement?.id === 'pairing-import' || document.activeElement?.id === 'radio-channel' || document.activeElement?.closest('.firmware-entry') || [...firmwarePanels.values()].some((panel) => panel.isBusy()) || [...bootstrapPanels.values()].some((panel) => panel.isBusy() || panel.isOpen()))) {
         for (const controller of data.controllers) {
           bootstrapPanels.get(controller.mac)?.update(controller.bootstrap, controller.bootstrap_error, controller.firmware_identity, controller.default_cfw);
-          firmwarePanels.get(controller.mac)?.update(controller.update, controller.firmware, controller.firmware_identity);
+          firmwarePanels.get(controller.mac)?.update(controller.update, controller.firmware, controller.firmware_identity, controller.update_prompt_ready, controller.default_cfw);
         }
         updateDevicesStatus(data);
         return;

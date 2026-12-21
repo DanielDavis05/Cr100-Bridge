@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Tests for the signed RE100 firmware release catalog client."""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import hashlib
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from firmware_catalog import CatalogError, CatalogUnavailable, FirmwareCatalog, withdrawal_warning  # noqa: E402
+
+
+def make_keypair():
+    priv = Ed25519PrivateKey.generate()
+    pub_pem = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode('utf-8')
+    return priv, pub_pem
+
+
+def sign_manifest(priv: Ed25519PrivateKey, manifest: dict) -> tuple[bytes, bytes]:
+    raw = (json.dumps(manifest, indent=2) + '\n').encode('utf-8')
+    sig = base64.b64encode(priv.sign(raw)) + b'\n'
+    return raw, sig
+
+
+def make_manifest(
+    upd_bytes: bytes,
+    *,
+    revision: int = 10,
+    stable: str = 'R30',
+    expires_at: str = '2027-06-01T00:00:00Z',
+    withdrawn: bool = False,
+) -> dict:
+    digest = hashlib.sha256(upd_bytes).hexdigest()
+    return {
+        'schema': 1,
+        'revision': revision,
+        'generated_at': '2026-12-21T00:00:00Z',
+        'expires_at': expires_at,
+        'channels': {'stable': stable},
+        'releases': [
+            {
+                'release': 'R30',
+                'version': '25.2-50130',
+                'model': 'CR100',
+                'base_firmware': '4.3.2',
+                'firmware_kind': 'custom',
+                'cfw_build_id': 'cfw3:199577914d58f4f0c25a69522d76af216f6eedb18647cc9f7bac03599c1ca44d',
+                'published': '2026-12-20',
+                'built_at': '2026-12-20T06:37:00Z',
+                'file': 'releases/R30/cr100-custom-4.3.2-r30.upd',
+                'bytes': len(upd_bytes),
+                'sha256': digest,
+                'summary': 'Latest stable build.',
+                'withdrawn': withdrawn,
+            },
+            {
+                'release': 'R29',
+                'version': '25.2-50130',
+                'model': 'CR100',
+                'base_firmware': '4.3.2',
+                'firmware_kind': 'custom',
+                'published': '2026-11-30',
+                'file': 'releases/R29/cr100-custom-4.3.2-r29.upd',
+                'bytes': 128,
+                'sha256': hashlib.sha256(b'old' * 42 + b'xx').hexdigest(),
+                'summary': 'Older archived build.',
+                'withdrawn': False,
+            },
+        ],
+    }
+
+
+class FirmwareCatalogTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cache_dir = Path(self.tmp.name) / 'catalog'
+        self.priv, self.pub_pem = make_keypair()
+        self.upd_bytes = b'CR100-SIGNED-FIRMWARE-PAYLOAD' * 64
+        self.now = dt.datetime(2026, 12, 21, 6, 0, tzinfo=dt.timezone.utc)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _catalog(self, responses: dict[str, bytes]):
+        def fetcher(url, timeout, max_bytes):
+            if url not in responses:
+                raise CatalogError(f'Unexpected URL: {url}', 502)
+            data = responses[url]
+            if isinstance(data, Exception):
+                raise data
+            return data
+
+        return FirmwareCatalog(
+            self.cache_dir,
+            base_url='https://update.example.test',
+            public_key_pem=self.pub_pem,
+            fetcher=fetcher,
+            now=lambda: self.now,
+            auto_refresh=False,
+        )
+
+    def _responses(self, **fields):
+        raw, sig = sign_manifest(self.priv, make_manifest(self.upd_bytes, **fields))
+        return {
+            'https://update.example.test/manifest.json': raw,
+            'https://update.example.test/manifest.json.sig': sig,
+            'https://update.example.test/releases/R30/cr100-custom-4.3.2-r30.upd': self.upd_bytes,
+        }
+
+    def test_withdrawal_supersedes_cached_package_and_survives_restart(self):
+        responses = self._responses()
+        cat = self._catalog(responses)
+        path, info = cat.ensure_latest_package()
+        responses.update(self._responses(revision=11, withdrawn=True))
+        with self.assertRaisesRegex(CatalogError, 'withdrawn'):
+            cat.ensure_latest_package()
+        self.assertTrue(path.exists())
+        self.assertIn('R30', withdrawal_warning(self.cache_dir, info['sha256']))
+        for client in (cat, self._catalog(responses)):
+            self.assertFalse(client.latest()['available'])
+            with self.assertRaisesRegex(CatalogError, 'withdrawn'):
+                client.ensure_latest_package(refresh=False)
+        responses.update(self._responses())
+        with self.assertRaisesRegex(CatalogError, 'stale'):
+            cat.ensure_latest_package()
+        responses.update(self._responses(revision=12))
+        self.assertTrue(cat.latest(refresh=True)['available'])
+        self.assertFalse(withdrawal_warning(self.cache_dir, info['sha256']))
+
+    def test_no_stable_channel_and_bad_signature_do_not_fall_back(self):
+        responses = self._responses()
+        cat = self._catalog(responses)
+        cat.ensure_latest_package()
+        responses.update(self._responses(revision=11))
+        responses['https://update.example.test/manifest.json.sig'] = b'bad'
+        with self.assertRaisesRegex(CatalogError, 'signature'):
+            cat.ensure_latest_package()
+        responses.update(self._responses(revision=11, stable=''))
+        self.assertFalse(cat.latest(refresh=True)['available'])
+        self.assertFalse(self._catalog({}).latest()['available'])
+
+    def test_expiry_checked_on_every_read_and_offline_fallback(self):
+        responses = self._responses()
+        cat = self._catalog(responses)
+        cat.ensure_latest_package()
+        self.now = dt.datetime(2027, 6, 1, tzinfo=dt.timezone.utc)
+        responses['https://update.example.test/manifest.json'] = CatalogUnavailable('offline')
+        for client in (cat, self._catalog(responses)):
+            for refresh in (False, True):
+                self.assertFalse(client.latest(refresh=refresh)['available'])
+                with self.assertRaisesRegex(CatalogError, 'expired'):
+                    client.ensure_latest_package(refresh=refresh)
+
+    def test_overlapping_refreshes_cannot_replace_a_newer_revision(self):
+        responses = self._responses()
+        cat = self._catalog(responses)
+        verified, resume = threading.Event(), threading.Event()
+        verify = cat.verify_manifest_bytes
+
+        def pause_old(*args):
+            result = verify(*args)
+            if result['revision'] == 10:
+                verified.set()
+                self.assertTrue(resume.wait(5))
+            return result
+
+        with patch.object(cat, 'verify_manifest_bytes', pause_old), ThreadPoolExecutor(1) as pool:
+            older = pool.submit(cat.refresh)
+            try:
+                self.assertTrue(verified.wait(5))
+                responses.update(self._responses(revision=11))
+                cat.refresh()
+            finally:
+                resume.set()
+            with self.assertRaisesRegex(CatalogError, 'stale'):
+                older.result(timeout=5)
+        self.assertEqual(cat.latest()['manifest_revision'], 11)
+        self.assertEqual(self._catalog({}).latest()['manifest_revision'], 11)
+        old = self._responses()
+        for name in ('manifest.json', 'manifest.json.sig'):
+            (self.cache_dir / name).write_bytes(old['https://update.example.test/' + name])
+        self.assertFalse(self._catalog({}).latest()['available'])
+
+    def test_withdrawal_during_download_is_rechecked_before_staging(self):
+        cat = self._catalog(self._responses())
+        other = self._catalog(self._responses(revision=11, withdrawn=True))
+        fetch = cat._fetcher
+
+        def fetch_and_withdraw(url, timeout, max_bytes):
+            if url.endswith('.upd'):
+                self.assertFalse(other.latest(refresh=True)['available'])
+            return fetch(url, timeout, max_bytes)
+
+        cat._fetcher = fetch_and_withdraw
+        with self.assertRaisesRegex(CatalogError, 'withdrawn'):
+            cat.ensure_latest_package()
+
+    def test_polling_reuses_digest_but_staging_and_changed_files_are_rechecked(self):
+        cat = self._catalog(self._responses())
+        path, _ = cat.ensure_latest_package()
+        with patch('firmware_catalog.hashlib.sha256', wraps=hashlib.sha256) as digest:
+            for _ in range(5):
+                self.assertTrue(cat.latest()['cached'])
+            digest.assert_not_called()
+            cat.ensure_latest_package(refresh=False)
+            digest.assert_called_once()
+            path.write_bytes(b'x' * len(self.upd_bytes))
+            self.assertFalse(cat.latest()['cached'])
+            self.assertEqual(digest.call_count, 2)
+        self.assertEqual(cat.ensure_latest_package(refresh=False)[0].read_bytes(), self.upd_bytes)
+
+    def test_fetches_verifies_caches_and_downloads_only_latest_stable(self):
+        manifest = make_manifest(self.upd_bytes, revision=10)
+        m_bytes, s_bytes = sign_manifest(self.priv, manifest)
+        cat = self._catalog({
+            'https://update.example.test/manifest.json': m_bytes,
+            'https://update.example.test/manifest.json.sig': s_bytes,
+            'https://update.example.test/releases/R30/cr100-custom-4.3.2-r30.upd': self.upd_bytes,
+        })
+
+        info = cat.latest(refresh=True)
+        self.assertTrue(info['available'])
+        self.assertEqual(info['cfw_release'], 'R30')
+        self.assertEqual(info['filename'], 'cr100-custom-4.3.2-r30.upd')
+        self.assertFalse(info['cached'])
+
+        pkg_path, pkg_info = cat.ensure_latest_package(refresh=False)
+        self.assertEqual(pkg_path.read_bytes(), self.upd_bytes)
+        self.assertTrue(pkg_info['cached'])
+        self.assertEqual(pkg_info['cfw_release'], 'R30')
+
+        # Subsequent offline catalog instance reuses verified disk cache
+        offline = self._catalog({
+            'https://update.example.test/manifest.json': CatalogUnavailable('offline'),
+        })
+        cached = offline.latest(refresh=True)
+        self.assertTrue(cached['available'])
+        self.assertTrue(cached['cached'])
+        self.assertEqual(cached['cfw_release'], 'R30')
+        self.assertIn('stale_error', cached)
+
+    def test_rejects_tampered_manifest_rollback_expiry_and_bad_package_hash(self):
+        manifest = make_manifest(self.upd_bytes, revision=10)
+        m_bytes, s_bytes = sign_manifest(self.priv, manifest)
+
+        # 1. Tampered manifest fails signature check
+        tampered = m_bytes.replace(b'R30', b'R99')
+        cat = self._catalog({
+            'https://update.example.test/manifest.json': tampered,
+            'https://update.example.test/manifest.json.sig': s_bytes,
+        })
+        with self.assertRaises(CatalogError):
+            cat.refresh()
+
+        # 2. Valid revision 10 accepted, then rollback to revision 9 rejected
+        cat_ok = self._catalog({
+            'https://update.example.test/manifest.json': m_bytes,
+            'https://update.example.test/manifest.json.sig': s_bytes,
+        })
+        cat_ok.refresh()
+
+        old_m, old_s = sign_manifest(self.priv, make_manifest(self.upd_bytes, revision=9))
+        cat_rollback = self._catalog({
+            'https://update.example.test/manifest.json': old_m,
+            'https://update.example.test/manifest.json.sig': old_s,
+        })
+        with self.assertRaises(CatalogError):
+            cat_rollback.refresh()
+
+        # 3. Expired manifest rejected
+        exp_m, exp_s = sign_manifest(
+            self.priv, make_manifest(self.upd_bytes, revision=11, expires_at='2026-12-20T00:00:00Z')
+        )
+        cat_exp = self._catalog({
+            'https://update.example.test/manifest.json': exp_m,
+            'https://update.example.test/manifest.json.sig': exp_s,
+        })
+        with self.assertRaises(CatalogError):
+            cat_exp.refresh()
+
+        # 4. Bad .upd SHA-256 rejected
+        cat_bad_upd = self._catalog({
+            'https://update.example.test/manifest.json': m_bytes,
+            'https://update.example.test/manifest.json.sig': s_bytes,
+            'https://update.example.test/releases/R30/cr100-custom-4.3.2-r30.upd': b'X' * len(self.upd_bytes),
+        })
+        with self.assertRaises(CatalogError):
+            cat_bad_upd.ensure_latest_package(refresh=False)
+
+
+if __name__ == '__main__':
+    unittest.main()

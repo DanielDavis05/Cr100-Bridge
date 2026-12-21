@@ -17,7 +17,7 @@ spotify_service.py spotify_ui_actions.py spotify_menu.py spotify_folders.py spot
 sonos_backend.py sonos_content.py sonos_upnp.py sonos_identity.py fake_sonos.py build_info.py
 radio_store.py radiotime.py radio_catalog.py native_radio.py radio_playback.py radio_management.py radio_runtime.py radio_transcode.py alarms.py alarm_runtime.py alarm_timezones.py patch_native_radio_ui.py patch_controller_settings_ui.py patch_repeat_ui.py
 online_updates.py update_transport.py legacy_tls_rc4.py update_service.py bridge_updater.py ui_events.py workspace.py radio_platform.py controller_preview.py
-stock_bootstrap.py stock_room_mode.py controller_remote.py
+stock_bootstrap.py stock_room_mode.py controller_remote.py firmware_catalog.py
 bridge_queue.py queue_policy.py media_sources.py spotify_media.py relay_stream.py bridge_player.py bridge_runtime.py zeroconf_browse.py
 cast_stream.py cast_airplay.py cast_playback.py
 distribution.py'''.split()

@@ -1,5 +1,6 @@
 """Authenticated stock-bootstrap API gates over local HTTP, with no live controller."""
 import base64
+import datetime as dt
 import hashlib
 import http.client
 import json
@@ -29,7 +30,7 @@ class FakeBootstrap:
         self.calls.append(('status', mac))
         return dict(self.snapshot)
 
-    def stage(self, mac, package_path, filename, key_path=None):
+    def stage(self, mac, package_path, filename, key_path=None, *, catalog_sha256=None):
         self.calls.append(('stage', mac))
         self.package = Path(package_path).read_bytes()
         self.public_key = Path(key_path).read_bytes() if key_path else None
@@ -192,12 +193,58 @@ class BootstrapHttp(unittest.TestCase):
         self.assertEqual(cancelled['bootstrap']['status'], 'cancelled')
         self.assertEqual(cancelled['firmware_identity']['classification'], 'stock')
 
-    def test_included_package_release_and_filename_match(self):
-        self.bridge.default_cfw_path = Path(webui.__file__).parent / 'stock_bootstrap_assets' / 'default-cfw.upd'
-        candidate = self.call('GET')[1]['default_cfw']
+    def test_bundled_default_cfw_removed_and_catalog_latest_used(self):
+        from firmware_catalog import FirmwareCatalog
+        from test_firmware_catalog import make_keypair, make_manifest, sign_manifest
+        from test_online_updates import build_test_cramfs, build_test_movie, build_test_package
+
+        self.assertFalse((Path(webui.__file__).parent / 'stock_bootstrap_assets' / 'default-cfw.upd').exists())
+        build_id = 'cfw3:199577914d58f4f0c25a69522d76af216f6eedb18647cc9f7bac03599c1ca44d'
+        data, _ = build_test_package(rootfs=build_test_cramfs(build_test_movie(build_id)))
+        priv, pub_pem = make_keypair()
+        m_bytes, s_bytes = sign_manifest(priv, make_manifest(data, revision=12))
+        responses = {
+            'https://update.example.test/manifest.json': m_bytes,
+            'https://update.example.test/manifest.json.sig': s_bytes,
+            'https://update.example.test/releases/R30/cr100-custom-4.3.2-r30.upd': data,
+        }
+        self.bridge.default_cfw_path = None
+        self.bridge._stock_bootstrap_management = None
+        self.bridge._firmware_catalog = FirmwareCatalog(
+            self.root / 'firmware-catalog',
+            base_url='https://update.example.test',
+            public_key_pem=pub_pem,
+            fetcher=lambda url, timeout, max_bytes: responses[url],
+            now=lambda: dt.datetime(2026, 12, 21, tzinfo=dt.timezone.utc),
+            auto_refresh=False,
+        )
+        code, checked = self.call('POST', '/api/firmware/check', {})
+        self.assertEqual(code, 200, checked)
+        candidate = checked['default_cfw']
+        self.assertTrue(candidate['available'])
         self.assertEqual(candidate['firmware_kind'], 'custom')
         self.assertEqual(candidate['cfw_release'], 'R30')
         self.assertEqual(candidate['filename'], 'cr100-custom-4.3.2-r30.upd')
+
+        code, staged = self.call('POST', self.path + '/stage-default', {})
+        self.assertEqual(code, 200, staged)
+        self.assertEqual(staged['bootstrap']['source'], 'catalog')
+        self.assertEqual(staged['bootstrap']['sha256'], hashlib.sha256(data).hexdigest())
+
+        raw, sig = sign_manifest(priv, make_manifest(data, revision=13, withdrawn=True))
+        responses['https://update.example.test/manifest.json'] = raw
+        responses['https://update.example.test/manifest.json.sig'] = sig
+        self.assertEqual(self.call('POST', self.path + '/stage-default', {})[0], 404)
+        self.assertTrue(self.call('GET')[1]['bootstrap']['requires_upload'])
+        code, stopped = self.call('POST', self.path + '/start', {})
+        self.assertEqual(code, 409, stopped)
+        self.assertIn('withdrawn', stopped['error'])
+        code, manual = self.upload(data)
+        self.assertEqual(code, 200, manual)
+        self.assertIn('R30', manual['bootstrap']['withdrawal_warning'])
+        self.assertFalse(manual['bootstrap']['requires_upload'])
+        self.assertEqual(manual['bootstrap']['source'], 'upload')
+        self.assertNotIn('withdrawal_warning', self.upload(b'unrelated firmware')[1]['bootstrap'])
 
     def test_default_candidate_stages_through_same_gates(self):
         self.assertEqual(self.call('GET')[1]['default_cfw'], {'available': False})

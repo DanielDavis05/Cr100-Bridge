@@ -50,6 +50,7 @@ import urllib.request
 from pathlib import Path
 
 import room_icons
+from firmware_catalog import FirmwareCatalog, withdrawal_warning
 from bridge_config import (ConfigError as ApiError, LIBRARY_KEYS, MAX_ROOM_NAME, MAX_SLOTS,
                            apply_airplay_settings, apply_rooms, reconcile_sonos_rooms, room_key,
                            room_key_ref, update_config_file, write_json)
@@ -335,7 +336,8 @@ class Bridge:
         self.bridge_update_lock = threading.Lock()
         self.bridge_update_job = {}
         self._stock_bootstrap_management = None
-        self.default_cfw_path = _HERE / 'stock_bootstrap_assets' / 'default-cfw.upd'
+        self.default_cfw_path = None
+        self._firmware_catalog = FirmwareCatalog(self.config_path.parent / 'firmware-catalog')
         self.stop = threading.Event()
         self.remote = ControllerRemote(self.state, self.stop, log)
         self.managed = managed
@@ -1172,15 +1174,35 @@ class Bridge:
             return {'mac': mac, 'classification': 'stock', 'release': None,
                     'version': None, 'build_id': None, 'observed_at': None, 'expires_at': None, 'fresh': False}
 
-    def default_cfw(self):
-        """Describe the locally bundled candidate."""
-        candidate = _candidate_file(self.default_cfw_path)
-        if candidate is None:
-            return {'available': False}
-        size, metadata = candidate
-        release = metadata.get('cfw_release')
-        filename = f'cr100-custom-4.3.2-{release.lower()}.upd' if release else self.default_cfw_path.name
-        return {'available': True, 'filename': filename, 'bytes': size, **metadata}
+    def _with_withdrawal_warning(self, status):
+        warning = withdrawal_warning(self._firmware_catalog.cache_dir, status.get('sha256'))
+        if not warning:
+            return status
+        direct_only = status.get('source') in ('latest', 'bridge-package', 'catalog')
+        if direct_only:
+            warning += ' Upload the .upd file directly to continue.'
+        return {**status, 'withdrawal_warning': warning, 'requires_upload': direct_only}
+
+    def default_cfw(self, *, refresh=False):
+        """Describe the latest stable RE100 firmware from the signed release catalog."""
+        if self.default_cfw_path is not None:
+            candidate = _candidate_file(self.default_cfw_path)
+            if candidate is None:
+                return {'available': False}
+            size, metadata = candidate
+            release = metadata.get('cfw_release')
+            filename = f'cr100-custom-4.3.2-{release.lower()}.upd' if release else self.default_cfw_path.name
+            return {'available': True, 'source': 'local', 'filename': filename, 'bytes': size, **metadata}
+        return self._firmware_catalog.latest(refresh=refresh)
+
+    def resolve_default_cfw_package(self):
+        """Return (local_path, metadata) for the latest stable custom firmware, downloading if needed."""
+        if self.default_cfw_path is not None:
+            package = self.default_cfw()
+            if not package.get('available'):
+                raise ApiError(404, 'No custom firmware package is available. Choose a .upd file instead.')
+            return self.default_cfw_path, package
+        return self._firmware_catalog.ensure_latest_package(refresh=True)
 
     def bridge_firmware_path(self):
         return self.config_path.parent / 'firmware' / 'controller.upd'
@@ -1195,9 +1217,13 @@ class Bridge:
                 if not upload.is_file():
                     raise ApiError(404, 'No firmware file is available on the bridge. Choose a .upd file.')
                 filename = upload.name
-            if command in ('upload', 'bridge-package'):
+            elif command == 'latest':
+                upload, package = self.resolve_default_cfw_package()
+                filename = package['filename']
+            if command in ('upload', 'bridge-package', 'latest'):
                 status = manager.stage_controller(controller['mac'], upload, filename=filename,
-                                                  current_version=current, arm=False)
+                                                  current_version=current, arm=False, source=command,
+                                                  expected_sha256=package.get('sha256') if command == 'latest' else None)
             elif command == 'install':
                 force = (payload or {}).get('force', False)
                 if not isinstance(force, bool):
@@ -1217,9 +1243,10 @@ class Bridge:
                 self.remote.show_update_prompt(controller['mac'])
             else:
                 status = manager.status(controller['mac'])
-            return {'controller': controller, 'current_version': current, 'firmware': status,
+            return {'controller': controller, 'current_version': current, 'firmware': self._with_withdrawal_warning(status),
                     'update_prompt_ready': self.remote.supports_update_prompt(controller['mac']),
-                    'firmware_identity': self.firmware_identity(controller['mac'])}
+                    'firmware_identity': self.firmware_identity(controller['mac']),
+                    'default_cfw': self.default_cfw()}
         except ValueError as error:
             raise ApiError(getattr(error, 'status', 400), str(error)) from error
 
@@ -1242,10 +1269,8 @@ class Bridge:
             if command == 'stage':
                 snapshot = manager.stage(target, upload, filename, key_path=key_path)
             elif command == 'stage-default':
-                package = self.default_cfw()
-                if not package['available']:
-                    raise ApiError(404, 'No bundled custom firmware is available. Choose a .upd file instead.')
-                snapshot = manager.stage(target, self.default_cfw_path, package['filename'])
+                pkg_path, package = self.resolve_default_cfw_package()
+                snapshot = manager.stage(target, pkg_path, package['filename'], catalog_sha256=package.get('sha256'))
             elif command == 'start':
                 if self.firmware_identity(target)['classification'] == 'custom':
                     raise ApiError(409, 'This controller was identified as running custom firmware. Use Online Updates for a later release.')
@@ -1266,7 +1291,7 @@ class Bridge:
                 candidate = _candidate_file(path, snapshot['sha256'])
                 if candidate:
                     snapshot = {**snapshot, **candidate[1]}
-            return {'controller': controller, 'bootstrap': snapshot,
+            return {'controller': controller, 'bootstrap': self._with_withdrawal_warning(snapshot),
                     'firmware_identity': self.firmware_identity(target),
                     'default_cfw': self.default_cfw()}
         except ValueError as error:
@@ -1275,7 +1300,9 @@ class Bridge:
     def update_status(self):
         try:
             manager = self.updates()
-            return {'controllers': manager.status(), 'bridge': manager.bridge_status()}
+            return {'controllers': {mac: self._with_withdrawal_warning(status)
+                                    for mac, status in manager.status().items()},
+                    'bridge': manager.bridge_status()}
         except ValueError as error:
             raise ApiError(getattr(error, 'status', 400), str(error)) from error
 
@@ -2357,7 +2384,9 @@ def make_handler(bridge, auth, log):
     route('POST', '/api/bridge/check-update')(lambda h, b, m: bridge.check_bridge_update())
     route('POST', '/api/bridge/install-update')(
         lambda h, b, m: bridge.install_bridge_update(b.get('target_commit'), b.get('branch'), b.get('repo')))
+    route('POST', '/api/firmware/check')(lambda h, b, m: {'default_cfw': bridge.default_cfw(refresh=True)})
     route('GET', r'/api/controllers/([0-9a-fA-F:]{17})/firmware')(lambda h, b, m: bridge.controller_firmware(m.group(1)))
+    route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/latest')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'latest'))
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/bridge-package')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'bridge-package'))
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/install')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'install', b))
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/cancel')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'cancel'))
