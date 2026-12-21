@@ -320,7 +320,7 @@ def pair_in_link(run_dir, seconds=None, clock=time.monotonic, wall=time.time, sl
             sleep(PAIR_POLL)
             current = status()
         hop = ' The bridge visits channel 1 between beacons while it waits.' if current.get('hopping') else ''
-        print('Waiting for a CR100 in add-to-household setup mode. Paired controllers stay connected.' + hop,
+        print('Waiting for a CR100 on the "Connect to a Sonos Component" screen. Paired controllers stay connected.' + hop,
               flush=True)
         while True:
             for mac in current.get('controllers') or []:

@@ -138,6 +138,33 @@ Check `uptime` and the speaker response times before suspecting load.
 - Check that the speaker is available under **Speakers** and that the CR100's
   **Rooms shown** selection includes the room.
 
+## Artwork from a local server
+
+If you can browse a forwarded Sonos service but its covers are missing, check
+where the service hosts its images. The Pi fetches artwork from URLs supplied
+by the service. It blocks requests to private addresses by default, including
+redirects, so a cover URL cannot send the Pi to an arbitrary device on your
+home network. This check only affects artwork.
+
+If a trusted server such as Plex hosts your covers on a private IP address,
+merge this example into `/var/lib/cr100-bridge/bridge-config.json`. Keep
+your other settings and replace the example URL with your server’s address.
+If `sonos_smapi` already exists, add `trusted_art_origins` inside it.
+
+```json
+{
+  "sonos_smapi": {
+    "trusted_art_origins": ["http://192.168.1.20:32400"]
+  }
+}
+```
+
+Use the exact scheme, numeric IP address and port, without a path or trailing
+slash. The bridge compares the resolved IP address even when the image URL
+uses a hostname. Only list servers you trust to receive these requests.
+Restart the bridge with `sudo systemctl restart cr100-bridge` and reopen
+the album on the controller.
+
 ## A controller firmware update fails
 
 See the CFW project's [shipping guide](../../../cr100-firmware/docs/guides/shipping-a-release.md#if-it-fails).
@@ -149,8 +176,9 @@ release fixed it.
 ## Pairing
 
 - Pairing happens on channel 1, then the controller moves to the bridge channel.
-  `sudo cr100-bridge pair` waits up to three minutes. Put the CR100 in its
-  add-to-household setup mode first.
+  On a factory-reset CR100, press **OK** until **Connect to a Sonos Component**
+  shows the **Mute** and **Vol+** buttons. Then run `sudo cr100-bridge pair`
+  on the Pi. It waits up to three minutes.
 - With a controller already paired, the running link does the pairing
   (`tools/link_pairing.py`), so other controllers stay connected. On channel 6 or
   11 it visits channel 1 for about 30 ms of each 102 ms beacon interval. The link

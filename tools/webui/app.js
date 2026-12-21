@@ -804,10 +804,10 @@ views.controllers = {
       const pairingRunning = Boolean(data.pairing?.running);
       const last = data.controllers.length === 1;
       const pairing = data.pairing || {};
-      const pairState = pairing.running ? ['wait', 'Waiting for a CR100. Put it in add-to-household setup mode within 3 minutes.']
+      const pairState = pairing.running ? ['wait', 'Waiting up to 3 minutes. Leave the CR100 on “Connect to a Sonos Component”.']
         : !pairing.available ? ['bad', 'Pairing requires the installed bridge services on the Pi.']
         : pairing.failed ? ['alert', 'Pairing failed. Check the Pi’s service logs, then try again.']
-        : !data.controllers.length ? ['idle', 'After you start pairing, put the CR100 in add-to-household mode within 3 minutes.']
+        : !data.controllers.length ? ['idle', 'On a factory-reset CR100, press OK until you see “Connect to a Sonos Component”. Then select Pair controller.']
         : data.channel !== 1
           ? ['idle', 'While pairing, the bridge also listens on channel 1, which may cause some slowness.']
           : null;
@@ -836,7 +836,7 @@ views.controllers = {
         event.currentTarget.disabled = true;
         try {
           await api('POST', '/api/controllers/pair', {});
-          toast('Pairing started', 'Put the CR100 in its add-to-household setup mode.');
+          toast('Pairing started', 'Leave the CR100 on “Connect to a Sonos Component”.');
         } catch (error) {
           toast('Pairing could not start', error.message, true);
         }

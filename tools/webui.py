@@ -856,7 +856,7 @@ class Bridge:
         if not self.managed: raise ApiError(400, 'Pairing requires the installed bridge services.')
         subprocess.run(['systemctl', '--no-block', 'start', 'cr100-pair.service'],
                        capture_output=True, text=True, timeout=5, check=True)
-        return {'message': 'Pairing started. Put the CR100 in its add-to-household setup mode.'}
+        return {'message': 'Pairing started. Leave the CR100 on “Connect to a Sonos Component”.'}
 
     def set_channel(self, payload):
         """Move the household to channel 1, 6 or 11 and restart the radio link.
