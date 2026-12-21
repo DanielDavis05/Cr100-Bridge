@@ -4,6 +4,8 @@
 
 Use a Sonos CR100 to control Sonos S1 or S2 speakers directly, or control Sonos and supported third-party speakers through Home Assistant. A Raspberry Pi gives the CR100 a SonosNet connection and presents your selected speakers as rooms on the controller. Paired with custom firmware, it can also control other smart home devices like lights and thermostats.
 
+The bridge also lets you stream from an iPhone, iPad, or Mac to older Sonos speakers without built-in AirPlay. In **Speakers**, turn on [AirPlay 2](docs/features/AIRPLAY.md) for a room shown on the CR100 and select **Save changes**.
+
 ```mermaid
 flowchart LR
     CR100["Sonos CR100"] ---|SonosNet on built-in Wi-Fi| Pi["Raspberry Pi"]
