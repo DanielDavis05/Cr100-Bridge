@@ -140,30 +140,17 @@ Check `uptime` and the speaker response times before suspecting load.
 
 ## Artwork from a local server
 
-If you can browse a forwarded Sonos service but its covers are missing, check
-where the service hosts its images. The Pi fetches artwork from URLs supplied
-by the service. It blocks requests to private addresses by default, including
-redirects, so a cover URL cannot send the Pi to an arbitrary device on your
-home network. This check only affects artwork.
+The bridge can fetch covers from Plex and other servers on private IPv4 and
+unique local IPv6 networks automatically. You can remove the old
+`sonos_smapi.trusted_art_origins` setting. It no longer limits requests.
+Only forward services you trust, since their artwork URLs and redirects
+can direct the Pi to other devices on your network.
 
-If a trusted server such as Plex hosts your covers on a private IP address,
-merge this example into `/var/lib/cr100-bridge/bridge-config.json`. Keep
-your other settings and replace the example URL with your server’s address.
-If `sonos_smapi` already exists, add `trusted_art_origins` inside it.
-
-```json
-{
-  "sonos_smapi": {
-    "trusted_art_origins": ["http://192.168.1.20:32400"]
-  }
-}
-```
-
-Use the exact scheme, numeric IP address and port, without a path or trailing
-slash. The bridge compares the resolved IP address even when the image URL
-uses a hostname. Only list servers you trust to receive these requests.
-Restart the bridge with `sudo systemctl restart cr100-bridge` and reopen
-the album on the controller.
+If you can browse a service but covers are missing, check that the Pi can
+resolve the server’s hostname and reach its HTTP or HTTPS port. Use the
+server’s LAN address. The bridge still rejects loopback and link-local
+addresses, including on redirects. The URL must return an image up to 4 MiB
+and 16 megapixels.
 
 ## A controller firmware update fails
 

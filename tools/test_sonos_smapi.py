@@ -206,24 +206,43 @@ class SonosSmapiServiceTests(unittest.TestCase):
         self.track.album_art_uri = 'https://example.org:bad/cover'
         self.assertNotIn('albumArtURI', self.service.entry(self.track))
 
-    def test_artwork_pins_addresses_and_checks_redirects(self):
+    def test_artwork_accepts_private_networks_without_configuration(self):
+        for host in ('10.1.2.3', '172.16.1.2', '192.168.1.20', '[fd00::1]', '[::ffff:192.168.1.20]'):
+            with self.subTest(host=host), patch('sonos_smapi.socket.socket') as sock:
+                conn = sonos_smapi._art_connection(sonos_smapi.urlsplit(f'http://{host}:32400/cover'))
+                conn.close()
+                sock.return_value.connect.assert_called_once()
+
+    def test_artwork_follows_redirect_to_local_server_and_converts_cover(self):
         from socket import AF_INET, SOCK_STREAM
+        from PIL import Image
+
         public = (AF_INET, SOCK_STREAM, 6, '', ('8.8.8.8', 80))
         private = (AF_INET, SOCK_STREAM, 6, '', ('192.168.1.20', 32400))
-        redirect = Mock(status=302)
-        redirect.getheader.return_value = 'http://local:32400/cover'
-        with patch('sonos_smapi.socket.getaddrinfo', side_effect=[[public], [private], [private]]), \
-                patch('sonos_smapi.socket.socket') as sock, \
-                patch('http.client.HTTPConnection.request'), \
-                patch('http.client.HTTPConnection.getresponse') as response:
-            response.return_value.__enter__.return_value = redirect
-            with self.assertRaises(ValueError):
-                sonos_smapi._read_art('http://public/cover', ())
-            sock.return_value.connect.assert_called_once_with(public[-1])
-            conn = sonos_smapi._art_connection(sonos_smapi.urlsplit('http://local:32400/cover'),
-                                               {'http://192.168.1.20:32400'})
-            conn.close()
-            sock.return_value.connect.assert_called_with(private[-1])
+        png = io.BytesIO()
+        Image.new('RGB', (400, 300)).save(png, 'PNG')
+        first, second = Mock(), Mock()
+        first.makefile.return_value = io.BytesIO(
+            b'HTTP/1.1 302 Found\r\nLocation: http://plex.local:32400/cover\r\n\r\n')
+        second.makefile.return_value = io.BytesIO(
+            b'HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\n' + png.getvalue())
+        with patch('sonos_smapi.socket.getaddrinfo', side_effect=[[public], [private]]), \
+                patch('sonos_smapi.socket.socket', side_effect=[first, second]):
+            art = self.service._fetch_art('http://public/cover')
+        first.connect.assert_called_once_with(public[-1])
+        second.connect.assert_called_once_with(private[-1])
+        with Image.open(io.BytesIO(art)) as cover:
+            self.assertEqual((cover.format, cover.size), ('JPEG', (200, 150)))
+
+    def test_artwork_rechecks_special_addresses_on_redirect(self):
+        for host in ('127.0.0.1', '169.254.1.1', '0.0.0.0', '224.0.0.1', '192.0.2.1',
+                     '[::1]', '[fe80::1]', '[::ffff:127.0.0.1]'):
+            with self.subTest(host=host), patch('sonos_smapi.socket.socket') as sock:
+                sock.return_value.makefile.return_value = io.BytesIO(
+                    f'HTTP/1.1 302 Found\r\nLocation: http://{host}/cover\r\n\r\n'.encode())
+                with self.assertRaisesRegex(ValueError, 'No permitted artwork address'):
+                    sonos_smapi._read_art('http://192.168.1.20:32400/cover')
+                sock.return_value.connect.assert_called_once_with(('192.168.1.20', 32400))
 
     def test_unavailable_metadata_is_neither_advertised_nor_resolved(self):
         from soco.music_services.browser.models import MusicServiceBrowseItem

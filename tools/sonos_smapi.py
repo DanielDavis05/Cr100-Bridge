@@ -45,6 +45,10 @@ TOKEN_LIMIT = 4000
 ART_LIMIT = 128
 ART_BYTES = 4 * 1024 * 1024
 ART_PIXELS = 16_000_000
+# is_private also covers special-use ranges outside LAN unicast space.
+ART_LOCAL_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
+    '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7',
+))
 MAX_URI = 4096
 MAX_METADATA = 65536
 MAX_XML_NODES = 128
@@ -463,7 +467,7 @@ def _validate_image_url(url):
     return url.strip()
 
 
-def _art_connection(parsed, trusted):
+def _art_connection(parsed):
     """Connect to a checked address once, keeping the original Host and TLS identity."""
     port = parsed.port or (443 if parsed.scheme == 'https' else 80)
     addresses = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
@@ -473,7 +477,7 @@ def _art_connection(parsed, trusted):
         ip = getattr(ip, 'ipv4_mapped', None) or ip
         if ip.is_multicast or ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_reserved:
             continue
-        if not ip.is_global and (not ip.is_private or f'{parsed.scheme}://{ip}:{port}' not in trusted):
+        if not ip.is_global and not any(ip in network for network in ART_LOCAL_NETWORKS):
             continue
         conn = http.client.HTTPConnection(parsed.hostname, port, timeout=5)
         try:
@@ -489,13 +493,13 @@ def _art_connection(parsed, trusted):
     raise last_error
 
 
-def _read_art(source, trusted):
+def _read_art(source):
     for _ in range(5):
         checked = _validate_image_url(source)
         if not checked:
             raise ValueError('Invalid artwork address')
         parsed = urlsplit(checked)
-        conn = _art_connection(parsed, trusted)
+        conn = _art_connection(parsed)
         try:
             path = parsed.path or '/'
             conn.request('GET', path + ('?' + parsed.query if parsed.query else ''),
@@ -541,7 +545,6 @@ class SonosSmapiService(SmapiService):
         self._browser_lock = threading.RLock()
         self.lock = threading.RLock()
         self.tokens = collections.OrderedDict()  # sm_<16hex> -> MusicServiceBrowseItem
-        self.trusted_art_origins = frozenset()
         self.images = collections.OrderedDict()
         self.image_sources = collections.OrderedDict()
         self.catalog_version = 1
@@ -817,7 +820,7 @@ class SonosSmapiService(SmapiService):
     # --- Artwork proxy ------------------------------------------------------------
     def _fetch_art(self, source):
         from PIL import Image
-        data = _read_art(source, self.trusted_art_origins)
+        data = _read_art(source)
         if len(data) > ART_BYTES:
             raise ValueError('Image too large')
         try:
@@ -1194,8 +1197,6 @@ def build_forwarded_services(
                     playback_builder=playback_builder,
                 )
             created.append(service)
-            # Explicit literal origins only, e.g. http://192.168.1.20:32400 for local Plex.
-            service.trusted_art_origins = frozenset(smapi_settings.get('trusted_art_origins') or ())
             context.log({
                 'event': 'sonos-smapi-registered',
                 'service': display_name,
