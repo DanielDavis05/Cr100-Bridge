@@ -309,8 +309,11 @@ def test_webui_browser_full_user_journey(tmp_path: Path):
                 page.set_viewport_size({'width': width, 'height': height})
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
                 card = page.locator('.controller').first
-                assert card.evaluate("el => getComputedStyle(el).backgroundColor") == 'rgb(255, 255, 255)'
-                assert card.locator('.controller-body').evaluate("el => getComputedStyle(el).backgroundImage") == 'none'
+                assert card.evaluate("el => getComputedStyle(el).backgroundColor") == 'rgba(255, 255, 255, 0.56)'
+                assert card.evaluate("el => getComputedStyle(el).backdropFilter") == 'blur(9px)'
+                body = card.locator('.controller-body')
+                assert body.evaluate("el => getComputedStyle(el).backgroundImage") == 'none'
+                assert body.evaluate("el => getComputedStyle(el).backgroundColor") == 'rgba(0, 0, 0, 0)'
                 bounds = card.bounding_box()
                 settings = card.locator('.settings-list').bounding_box()
                 assert 0 <= bounds['y'] + bounds['height'] - settings['y'] - settings['height'] < 24

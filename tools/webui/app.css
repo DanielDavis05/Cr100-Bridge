@@ -115,6 +115,14 @@ aside .brand { padding-inline: 11px; }
   padding: 20px 22px; margin-bottom: 16px; background: var(--paper); border-radius: 10px;
   border: 1px solid var(--edge); color: var(--ink); min-width: 0;
 }
+/* Frost only the outer card. Dialogs, notices and form controls keep solid fills. */
+.view-stage :is(.controller, .panel, .rooms, .choice, .popup:not(:where(dialog, .notice, .controller-body, [role="radiogroup"]))),
+.view-stage > .line {
+  --muted: #43586e;
+  --edge: #183b6033;
+  background: rgb(255 255 255 / 56%); border: 1px solid #ffffff80;
+  -webkit-backdrop-filter: blur(9px); backdrop-filter: blur(9px);
+}
 .popup :is(h2,h3) { margin-bottom: 12px; }
 .popup p { margin: 0 0 12px; }
 .popup p:last-child { margin-bottom: 0; }
@@ -168,7 +176,6 @@ select { text-overflow: ellipsis; }
 .choice input { margin: 3px 0; width: 18px; height: 18px; flex: none; }
 .choice:has(:checked) { border-color: var(--blue); background: #eff5ff; box-shadow: 0 0 0 1px var(--blue); }
 [role="radiogroup"] { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 0; border: 0; box-shadow: none; background: none; }
-.choice:not(:has(:checked)) { background: var(--paper); }
 .choice .main, .state-line { font-weight: 700; }
 .choice .sub, .row .sub { display: block; font-size: 13px; color: var(--muted); margin-top: 3px; }
 .state-line { display: flex; align-items: center; gap: 9px; }
@@ -180,7 +187,7 @@ select { text-overflow: ellipsis; }
 .speaker-empty > svg { width: 44px; height: 44px; margin-bottom: 18px; color: var(--blue); }
 .speaker-empty p { max-width: 48ch; color: var(--muted); margin-bottom: 20px; }
 .speaker-empty a { text-decoration: none; }
-.rooms { margin: 26px 0; padding: 16px 20px 4px; background: var(--paper); border-radius: 10px; }
+.rooms { margin: 26px 0; padding: 16px 20px 4px; border-radius: 10px; }
 .rooms .line:last-child { border-bottom: none; }
 .room-toolbar, .room-toolbar [role=group] { display: flex; align-items: center; }
 .room-toolbar { justify-content: space-between; gap: 12px; margin-bottom: 14px; }
@@ -480,12 +487,12 @@ p.hint { margin: 8px 0 0; }
 .controller .line { margin-bottom: 0; }
 .controller .row .sub { font-variant-numeric: tabular-nums; }
 .controller .rename-input { font-size: 16px; }
-.controller-body { margin: 0; padding: 0 20px 12px; border: 0; }
+.controller-body { margin: 0; padding: 0 20px 12px; border: 0; background: transparent; }
 .vital .label, .meta-grid dt { font-size: 13px; font-weight: 500; color: var(--muted); }
 .vitals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 16px; }
 .vital {
   display: flex; flex-direction: column; gap: 4px; min-width: 0;
-  padding: 14px 16px; border-radius: 7px; background: var(--shell);
+  padding: 14px 16px; border-radius: 7px; background: #ffffffad;
 }
 .vital .value { font-size: 22px; font-weight: 580; line-height: 1.1; color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .vital .value.muted { color: var(--muted); }
