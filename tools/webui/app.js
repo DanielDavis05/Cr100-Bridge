@@ -3323,7 +3323,7 @@ async function refreshStatus() {
     const badge = $('#badge-controller');
     const state = { connected: 'online', dozing: 'idle', searching: 'searching', away: 'away',
       'radio-off': 'radio off', none: 'unpaired' }[o.controller] || 'unknown';
-    badge.innerHTML = `${bars(lit, lit > 1 ? '#13835b' : '#b76807', '#919caa')}<span>CR100 ${state}</span>`;
+    badge.innerHTML = `${bars(lit, lit > 1 ? '#076246' : '#874700', '#476380')}<span>CR100 ${state}</span>`;
     badge.setAttribute('aria-label', controllerText); badge.title = controllerText;
     const source = $('#badge-source');
     const healthy = o.source_connected && o.speaker_health?.healthy !== false;

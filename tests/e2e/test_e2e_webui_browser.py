@@ -208,8 +208,18 @@ def test_webui_browser_full_user_journey(tmp_path: Path):
             page.wait_for_selector('.controller')
             assert not page.locator('nav.menu').is_visible()
             assert page.locator('#pair-controller').bounding_box()['y'] < page.locator('.controller').first.bounding_box()['y']
-            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-            page.set_viewport_size({'width': 1280, 'height': 900})
+            # The page wallpaper used to repeat inside each controller, stretching
+            # the card to a full viewport and leaving a large gap below its settings.
+            for width, height in [(360, 780), (1280, 900)]:
+                page.set_viewport_size({'width': width, 'height': height})
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+                card = page.locator('.controller').first
+                assert card.evaluate("el => getComputedStyle(el).backgroundColor") == 'rgb(255, 255, 255)'
+                assert card.locator('.controller-body').evaluate("el => getComputedStyle(el).backgroundImage") == 'none'
+                bounds = card.bounding_box()
+                settings = card.locator('.settings-list').bounding_box()
+                assert 0 <= bounds['y'] + bounds['height'] - settings['y'] - settings['height'] < 24
+                assert page.locator('#softkeys').bounding_box()['y'] >= bounds['y'] + bounds['height']
 
             # 2. Visit every SPA tab and verify clean rendering without JS errors.
             for tab in ('speakers', 'controllers', 'spotify', 'music-services', 'radio', 'alarms', 'source', 'bridge'):

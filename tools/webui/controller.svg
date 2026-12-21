@@ -34,7 +34,6 @@
   <path d="M81 137Q147 74 275 85M119 179Q178 113 275 110" opacity=".35" stroke-width="2"/>
   <path d="M90 65h176" opacity=".55"/>
   <path d="M251 54v-2m4 2v-5m4 5v-8m4 8V43" stroke-width="2.5"/>
-  <path d="M135 111v5m9-17v28m10-37v44m10-29v15m10-22v31m10-46v60m10-39v19m10-25v32m10-26v17m10-11v6" stroke-width="5"/>
   <path d="M81 159h194M145 160v19m65-19v19" opacity=".6"/>
  </g>
  <text x="91" y="56" font-family="sans-serif" font-size="12" fill="#fff">CR100 Bridge</text>
