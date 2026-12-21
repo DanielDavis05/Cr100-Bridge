@@ -74,6 +74,18 @@ aside .brand { padding-inline: 11px; }
 .hardware img { display: block; width: min(82%, 150px); margin: auto; filter: drop-shadow(0 4px 3px #15274020); }
 .hardware span { display: flex; align-items: center; justify-content: center; gap: 6px; margin-top: 14px; }
 #menu-toggle { display: none; }
+/* Only the desktop rail sits over the wallpaper. The mobile menu covers page content. */
+@media (min-width: 841px) {
+  aside {
+    background: rgb(255 255 255 / 20%); border-color: #ffffff7a;
+    -webkit-backdrop-filter: blur(1.5px); backdrop-filter: blur(1.5px);
+  }
+  .menu > span { color: #304962; }
+  .menu a, .hardware { color: #183452; }
+  .menu a:hover, .hardware:hover { background: #ffffff56; }
+  .menu a[aria-current] { background: #ffffffe0; color: #114da2; }
+  aside :focus-visible { outline-color: #104faf; }
+}
 .workspace { display: flex; flex-direction: column; min-height: 100dvh; min-width: 0; width: 100%; max-width: 1220px; margin-inline: auto; padding: 0 var(--pad); }
 .workspace > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 38px; }
 .status { display: flex; align-items: center; }
