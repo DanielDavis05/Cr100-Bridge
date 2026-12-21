@@ -41,7 +41,7 @@ The first command with `install.sh` checks the Pi and its network setup. The sec
 1. Set a password for the web interface.
 2. Open **Speaker source** and choose **Sonos** or **Home Assistant**. For Home Assistant, enter its URL and long-lived access token.
 3. Open **Speakers**, turn on **Show on CR100** for the rooms you want, and select **Save changes**.
-4. On a factory-reset CR100, press **OK** through the welcome screens until **Connect to a Sonos Component** shows arrows pointing to **Mute** and **Vol+**. Leave the controller on this screen.
+4. On a factory-reset CR100, press **OK** through the welcome screens until you see **Connect to a Sonos Component**. Leave the controller on this screen.
 
    ![CR100 emulator showing Connect to a Sonos Component with arrows pointing to Mute and Vol+](assets/cr100-pairing.png)
 
@@ -67,7 +67,7 @@ If you can browse Plex or another local service but covers are missing, see [Art
 
 ### Spotify
 
-Spotify has its own settings and works independently of the forwarding switch. To use the account linked in the Sonos app, open **Spotify**, choose **Sonos-managed**, enable **Show Spotify on the controller**, and select **Save changes**.
+Spotify has its own settings and can work independently of the forwarding switch. To use the account linked in the Sonos app, open **Spotify**, choose **Sonos-managed**, enable **Show Spotify on the controller**, and select **Save changes**.
 
 <details>
 <summary>Show the Sonos-managed Spotify settings</summary>
