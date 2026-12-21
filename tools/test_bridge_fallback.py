@@ -4,6 +4,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
 import zoneplayers
 from test_backends import MemoryBackend, MemoryRoom
@@ -26,14 +27,50 @@ class ReachableBackend(MemoryBackend):
 
 
 class BridgeFallback(unittest.TestCase):
-    def open_house(self, config=None):
-        backend = ReachableBackend('memory')
+    def open_house(self, config=None, name='memory'):
+        backend = ReachableBackend(name)
         house = zoneplayers.Household(zp, HOUSEHOLD, ['Den', 'Hall'], ['127.0.0.1'] * 2,
-            log=lambda _: None, port=0, backends=[backend], refs=[('memory', 'den'), ('memory', 'hall')],
+            log=lambda _: None, port=0, backends=[backend], refs=[(name, 'den'), (name, 'hall')],
             controller_config=config, controller_resolver=lambda ip: {'192.0.2.1': '00:00:00:00:00:01',
                 '192.0.2.2': '00:00:00:00:00:02'}.get(ip), listen_ip='127.0.0.1')
         self.addCleanup(house.close)
         return house, backend, house.about_players[zoneplayers.BRIDGE_KEY]
+
+    def test_ha_outage_grace_is_per_room_and_does_not_restart_players(self):
+        config = {'controllers': {'00:00:00:00:00:01': {'visible_components': ['ha:den', 'cr100-bridge']}}}
+        house, backend, bridge = self.open_house(config, 'ha')
+        first = '192.0.2.1'
+        before = house.topology(first)
+        boots = [p.config.boot_sequence for p in house.players]
+        delay = zoneplayers.HA_FALLBACK_DELAY
+        with patch.object(zoneplayers.time, 'monotonic') as clock:
+            clock.return_value = 0
+            backend.rooms['den'].online = False
+            house.refresh_identities()
+            clock.return_value = delay - 1
+            backend.rooms['hall'].online = False
+            house.refresh_identities()
+            self.assertEqual(house.topology(first), before)
+            clock.return_value = delay
+            house.refresh_identities()
+            self.assertEqual(groups(house.topology(first)), [['CR100 Bridge'], ['Den']])
+            self.assertNotIn(['CR100 Bridge'], groups(house.topology()))
+            clock.return_value = 2 * delay
+            house.refresh_identities()
+            self.assertIn(['CR100 Bridge'], groups(house.topology()))
+            backend.rooms['den'].online = True
+            house.refresh_identities()
+            self.assertNotIn(['CR100 Bridge'], groups(house.topology()))
+            self.assertEqual(groups(house.topology(first)), [['Den']])
+            self.assertEqual([p.config.boot_sequence for p in house.players], boots)
+            self.assertFalse(house.ha_missing_since)
+
+    def test_partial_outage_does_not_reboot_hidden_bridge(self):
+        house, backend, bridge = self.open_house()
+        old = house.topology()
+        backend.rooms['den'].online = False
+        self.assertFalse(house.refresh_identities())
+        self.assertEqual(house.topology(), old)
 
     def test_outage_and_recovery_update_one_stable_bridge_endpoint_and_generation(self):
         house, backend, bridge = self.open_house()

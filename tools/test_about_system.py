@@ -137,11 +137,17 @@ class AboutSystem(unittest.TestCase):
         hidden = next(member for member in members if member.get('UUID') == sub.config.udn)
         self.assertEqual(hidden.get('Invisible'), '1')
 
-    def test_backend_metadata_change_refreshes_about_and_boot_sequence(self):
+    def test_backend_metadata_change_refreshes_about_without_rebooting_the_zone(self):
         old_boot, old_udn = self.den.config.boot_sequence, self.den.config.udn
+        old_topology, generation = self.house.topology(), self.house.discovery_generation
+        alive = self.den.ssdp_packet('upnp:rootdevice', alive=True)
         self.backend.identities['den'].update(model='Sonos PLAY:5', software='57.23-74170', display='11.16.1')
         self.backend.changed('den')
-        self.assertTrue(wait_for(lambda: self.den.config.boot_sequence > old_boot))
+        self.assertTrue(wait_for(lambda: self.den.state.identity['model'] == 'Sonos PLAY:5'))
+        self.assertEqual(self.den.config.boot_sequence, old_boot)
+        self.assertEqual(self.den.ssdp_packet('upnp:rootdevice', alive=True), alive)
+        self.assertEqual(self.house.topology(), old_topology)
+        self.assertEqual(self.house.discovery_generation, generation)
         self.assertEqual(self.den.config.udn, old_udn)
         self.assertEqual(self.description(self.den).findtext('d:displayName', namespaces=NS), 'Sonos PLAY:5')
         self.assertEqual(self.info(self.den)['SoftwareVersion'], '57.23-74170')
@@ -149,6 +155,12 @@ class AboutSystem(unittest.TestCase):
                       if member.get('UUID') == old_udn)
         self.assertEqual(member.get('BootSeq'), str(self.den.config.boot_sequence))
         self.assertEqual(member.get('SoftwareVersion'), zp.PROFILE['sw'])
+
+    def test_diagnostic_bridge_answers_topology_with_the_same_rooms(self):
+        for player in (self.bridge, self.house.about_players[SUB]):
+            status, body = soap(player, '/ZoneGroupTopology/Control', 'ZoneGroupTopology', 'GetZoneGroupState')
+            self.assertEqual(status, 200)
+            self.assertEqual(field(body, 'ZoneGroupState'), self.house.topology())
 
     def test_removed_bond_closes_endpoint_and_disappears_from_topology(self):
         sub = self.house.about_players[SUB]

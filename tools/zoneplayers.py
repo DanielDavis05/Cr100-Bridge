@@ -65,6 +65,9 @@ DUPLICATE_WINDOW = 0.5   # the CR100 sends each M-SEARCH to multicast and broadc
 PUBLISH_DELAY = 0.2      # s; backends (Home Assistant) often report one change as several updates
 MAX_SLOTS = 38           # player addresses .11-.48, below the DHCP range (.50-.99)
 IDENTITY_INTERVAL = 1.0
+# HA can reconnect with an empty registry before its media players return.
+# Allow a restart to finish before advertising the diagnostic room.
+HA_FALLBACK_DELAY = 120.0
 UPSTREAM_INTERVAL = 30.0
 BRIDGE_KEY = 'cr100-bridge'
 MIN_CONTROLLER_VERSION = CONTROLLER_FLOOR  # admits every CR100 firmware
@@ -899,6 +902,7 @@ class Household:
                                      mac=component_mac(BRIDGE_KEY), room='CR100 Bridge',
                                      boot_sequence=boot_sequence)
         self.reachable_components = frozenset()
+        self.ha_missing_since = {}
         self.about_players = {}
         self.started, self.discovery_generation = False, 0
         self.ssdp_thread = None
@@ -1025,8 +1029,8 @@ class Household:
             player = self.by_udn.get(args.get('CoordinatorID'))
             if player is None:
                 return None
-        coordinator = self.by_udn.get(self.coordinator.get(player.config.udn, player.config.udn), player)
-        return coordinator.state.backend
+        coordinator = self.by_udn.get(self.coordinator.get(player.config.udn))
+        return coordinator.state.backend if coordinator is not None else None
 
     def playback_claims(self, room, service, action, args):
         """Whether a policy will handle an action the room itself does not offer now."""
@@ -1071,8 +1075,38 @@ class Household:
         Explicit component selections still apply, including hiding everything.
         Availability is cached by refresh_identities; this performs no network I/O.
         """
-        return not any(player.component_key in self.reachable_components
-                       and self.component_allowed(player, source_ip) for player in self.players)
+        mac = self.controller_resolver(source_ip) if source_ip is not None else None
+        return self.needs_diagnostic_zone(self.reachable_components, mac)
+
+    def needs_diagnostic_zone(self, reachable, mac):
+        selection = visible_components(self.controller_config, mac)
+        return not reachable if selection is None else reachable.isdisjoint(selection)
+
+    def refresh_reachability(self, reachable, now):
+        """Update discovery only. Backend availability still gates commands immediately.
+
+        Keep previously reachable HA rooms through brief disconnects. A controller
+        with no configured rooms or no successful connection gets diagnostics at
+        startup. Recovery is immediate, even for a controller with a scoped view.
+        Caller holds the household lock.
+        """
+        previous = self.reachable_components
+        for key in reachable:
+            self.ha_missing_since.pop(key, None)
+        for key in previous - reachable:
+            if not key.startswith('ha:'): continue
+            since = self.ha_missing_since.setdefault(key, now)
+            if now - since < HA_FALLBACK_DELAY:
+                reachable.add(key)
+            else:
+                del self.ha_missing_since[key]
+        if reachable == previous: return False
+        self.reachable_components = frozenset(reachable)
+        # Only a change of the bridge's advertised role needs a new description.
+        profiles = self.controller_config.get('controllers') or {}
+        return any(component_visible(self.controller_config, mac, BRIDGE_COMPONENT)
+                   and self.needs_diagnostic_zone(previous, mac) != self.needs_diagnostic_zone(reachable, mac)
+                   for mac in (None, *profiles))
 
     def devices(self, source_ip=None):
         with self.lock:
@@ -1129,8 +1163,8 @@ class Household:
                     if key and key not in selected:
                         bonded[key] = dict(device)
                         parents.setdefault(key, set()).add(player.component_key)
-        reachable = frozenset(player.component_key for player in self.players
-                              if player.state.backend is None or player.state.backend.available)
+        reachable = {player.component_key for player in self.players
+                     if player.state.backend is None or player.state.backend.available}
         if refresh_ip and not self.fixed_bridge_ip:
             for backend in self.backends.values():
                 host = urlsplit(getattr(getattr(backend, 'ha', None), 'url', '')).hostname
@@ -1139,16 +1173,14 @@ class Household:
         removed, changed = [], False
         with self.lock:
             if self.closed: return False
-            availability_changed = reachable != self.reachable_components
-            self.reachable_components = reachable
+            role_changed = self.refresh_reachability(reachable, time.monotonic())
             for player, identity in primary:
                 snapshot = dict(identity) if identity else self.virtual_identity()
+                # A CR100 treats a changed BootSeq in a queued topology event
+                # as loss of its associated player (hh.anacapad 0x44c5a4).
+                # About data can change without restarting the virtual player.
                 if player.state.identity != snapshot:
-                    initialized = player.state.identity is not None
                     player.state.identity = snapshot
-                    if initialized:
-                        player.config.boot_sequence = player.config.boot_sequence % 0xffffffff + 1
-                    changed = True
             wanted = dict(bonded)
             wanted[BRIDGE_KEY] = self.virtual_identity(bridge=True)
             for key in set(self.about_players) - set(wanted):
@@ -1173,13 +1205,14 @@ class Household:
                     changed = True
                 elif player.state.identity != identity:
                     player.state.identity = dict(identity)
-                    player.config.room = about_text(identity.get('name') or identity.get('model') or 'Sonos component')
-                    player.config.boot_sequence = player.config.boot_sequence % 0xffffffff + 1
-                    changed = True
+                    name = about_text(identity.get('name') or identity.get('model') or 'Sonos component')
+                    if player.config.room != name:
+                        player.config.room = name
+                        changed = True
                 if player.component_parents != set(parents.get(key, ())):
                     player.component_parents = set(parents.get(key, ()))
                     changed = True
-                if key == BRIDGE_KEY and availability_changed:
+                if key == BRIDGE_KEY and role_changed:
                     # A CR100 caches descriptions. A fresh boot sequence tells it
                     # to re-read the visible-zone/hidden-bridge persona on recovery.
                     player.config.boot_sequence = player.config.boot_sequence % 0xffffffff + 1

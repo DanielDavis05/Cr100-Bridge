@@ -123,18 +123,20 @@ class HABackend(unittest.TestCase):
     def services(self):
         return [(service, entity) for service, entity, _ in self.fake.calls]
 
-    def test_disconnected_home_assistant_exposes_bridge_until_connection_recovers(self):
+    def test_home_assistant_restart_does_not_advertise_a_new_room(self):
         house = zoneplayers.Household(zp, HOUSEHOLD, ['Kitchen', 'Patio'], ['127.0.0.1'] * 2,
             lambda _: None, port=0, backends=self.house.backends.values(),
             refs=[('ha', 'media_player.kitchen'), ('ha', 'media_player.patio')])
         try:
             self.assertNotIn(['CR100 Bridge'], groups(house.topology()))
+            before = house.topology()
             self.ha.connected.clear()
             house.refresh_identities()
-            self.assertIn(['CR100 Bridge'], groups(house.topology()))
+            self.assertFalse(house.players[0].state.backend.available)
+            self.assertEqual(house.topology(), before)
             self.ha.connected.set()
             house.refresh_identities()
-            self.assertNotIn(['CR100 Bridge'], groups(house.topology()))
+            self.assertEqual(house.topology(), before)
         finally:
             self.ha.connected.set()
             house.close()

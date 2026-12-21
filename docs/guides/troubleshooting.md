@@ -30,6 +30,21 @@ These events describe the bridge's radio state. They don't tell you which
 screen the controller displayed. If the CR100 skips an unsubscribe, the bridge
 can still take up to about seven seconds of silence to start probing.
 
+If the radio stays associated, check the controller's application log for
+`associated ZP missing from ZGT event`. The CR100 can discard the current
+room when a topology event reports a different boot sequence for its player,
+even if the room UUID is unchanged. Refreshing About information should leave
+that sequence alone. A virtual player restart or a compatibility update can
+still change it.
+
+```sh
+curl --interface 192.168.69.1 -m 5 "http://$CR:3400/status/opt/log/anacapa.trace" | grep -E 'ZGT|re-association' | tail -20
+sudo journalctl -u cr100-bridge --since '2 hours ago' -o short-iso | grep -E 'ha-(dis)?connected|ZoneGroupTopology|standby-|link-heard' | tail -40
+```
+
+Run both commands on the Pi with `CR` set to the controller's IP. Its clock
+may differ from the Pi's, so compare the order of events.
+
 Work down this list. Each item rules out a layer.
 
 1. **Is the radio alive?** Check the Nexmon firmware (below). A crashed firmware
@@ -58,6 +73,12 @@ Work down this list. Each item rules out a layer.
    speaker is reachable. See "Speaker shown as unavailable" below, and check
    **Speakers** for rooms available to the bridge and **Rooms shown** on the
    **Controllers** page for that CR100's room list.
+
+   After a Home Assistant room has worked, the bridge waits two minutes
+   through a loss of availability before counting that room as missing for
+   diagnostic display. Controls still report the outage immediately. A room
+   that returns counts as reachable right away. An empty setup or a controller
+   with no reachable rooms at startup can show the diagnostic entry immediately.
 
 Avoid rebooting the controller over and over to "fix" this. A reboot can clear
 it, but it also erases the state you need to measure. Capture `link.jsonl`,
