@@ -1,8 +1,8 @@
 # Install custom firmware on a stock CR100
 
 Open **Controllers → Firmware → Install custom firmware** for a stock CR100
-running 4.3.2. The guided dialog offers the bundled R15 package when present;
-an advanced option accepts another `.upd` file and an optional public key. The
+running 4.3.2. The guided dialog offers the bundled R30 package when present.
+An advanced option accepts another `.upd` file and an optional public key. The
 bundled development key matches the CFW project builds. Installation does not
 require a release manifest or a host-side package allowlist. Controllers
 already reporting custom firmware should use Online Updates for later releases.
@@ -45,5 +45,5 @@ Remote commands and update prompts still depend on recent controller traffic.
 The stock 4.3.2 physical controller test showed that the normal rooms disappeared
 when the temporary room was isolated, then returned after its byebye and the
 selection restore, all without rebooting. R14 was subsequently installed,
-rolled back to stock, and installed again through this flow. R15 still needs a
-physical install acceptance run.
+rolled back to stock, and installed again through this flow. A physical first
+install of R30 through this flow has yet to be verified.

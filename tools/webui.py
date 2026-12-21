@@ -336,7 +336,6 @@ class Bridge:
         self.bridge_update_job = {}
         self._stock_bootstrap_management = None
         self.default_cfw_path = _HERE / 'stock_bootstrap_assets' / 'default-cfw.upd'
-        self.default_cfw_name = 'cr100-custom-4.3.2-r15.upd'
         self.stop = threading.Event()
         self.remote = ControllerRemote(self.state, self.stop, log)
         self.managed = managed
@@ -1179,7 +1178,9 @@ class Bridge:
         if candidate is None:
             return {'available': False}
         size, metadata = candidate
-        return {'available': True, 'filename': self.default_cfw_name, 'bytes': size, **metadata}
+        release = metadata.get('cfw_release')
+        filename = f'cr100-custom-4.3.2-{release.lower()}.upd' if release else self.default_cfw_path.name
+        return {'available': True, 'filename': filename, 'bytes': size, **metadata}
 
     def bridge_firmware_path(self):
         return self.config_path.parent / 'firmware' / 'controller.upd'

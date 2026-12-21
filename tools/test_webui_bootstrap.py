@@ -192,13 +192,21 @@ class BootstrapHttp(unittest.TestCase):
         self.assertEqual(cancelled['bootstrap']['status'], 'cancelled')
         self.assertEqual(cancelled['firmware_identity']['classification'], 'stock')
 
+    def test_included_package_release_and_filename_match(self):
+        self.bridge.default_cfw_path = Path(webui.__file__).parent / 'stock_bootstrap_assets' / 'default-cfw.upd'
+        candidate = self.call('GET')[1]['default_cfw']
+        self.assertEqual(candidate['firmware_kind'], 'custom')
+        self.assertEqual(candidate['cfw_release'], 'R30')
+        self.assertEqual(candidate['filename'], 'cr100-custom-4.3.2-r30.upd')
+
     def test_default_candidate_stages_through_same_gates(self):
         self.assertEqual(self.call('GET')[1]['default_cfw'], {'available': False})
-        data = b'locally bundled R15 package'
+        data = b'locally bundled package without release metadata'
         self.bridge.default_cfw_path.write_bytes(data)
         code, result = self.call('GET')
         self.assertEqual(code, 200, result)
         self.assertEqual(result['default_cfw']['bytes'], len(data))
+        self.assertEqual(result['default_cfw']['filename'], 'default-cfw.upd')
         code, staged = self.call('POST', self.path + '/stage-default', {})
         self.assertEqual(code, 200, staged)
         self.assertEqual(self.fake.package, data)
@@ -215,6 +223,7 @@ class BootstrapHttp(unittest.TestCase):
         self.assertEqual(code, 200, staged)
         code, reopened = self.call('GET')
         self.assertEqual(code, 200, reopened)
+        self.assertEqual(reopened['default_cfw']['filename'], 'cr100-custom-4.3.2-r16.upd')
         for candidate in (staged['bootstrap'], reopened['bootstrap'], reopened['default_cfw']):
             self.assertEqual(candidate['version'], '25.2-50130')
             self.assertEqual(candidate['cfw_release'], 'R16')
