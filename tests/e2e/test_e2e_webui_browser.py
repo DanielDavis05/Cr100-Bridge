@@ -83,6 +83,101 @@ def test_hiding_the_only_library_speaker_clears_the_saved_library(tmp_path: Path
 
 @pytest.mark.fullstack
 @pytest.mark.browser
+@pytest.mark.parametrize('password_enabled', [False, True])
+def test_open_installer_reloads_new_ui_after_restart(tmp_path, monkeypatch, password_enabled):
+    from playwright.sync_api import sync_playwright
+
+    with BridgeStack(work_dir=tmp_path, config={'backend': 'sonos', 'rooms': []}) as stack:
+        data = webui.DataFile(stack.webui_data_path)
+        bridge = webui.Bridge(stack.config_path, stack.state_path, stack.run_dir, stack.players_pid_file, data)
+        auth = webui.Auth(data)
+        if password_enabled:
+            auth.set_password('BridgePass123!')
+        else:
+            auth.disable_password()
+        bridge.bridge_update_job = {'status': 'restarting', 'percent': 100}
+        monkeypatch.setattr(webui, 'ui_version', lambda: 'oldbuild')
+        server = webui.Server(('127.0.0.1', 0), webui.make_handler(bridge, auth, print))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch()
+                context = browser.new_context()
+                page = context.new_page()
+                url = f'http://127.0.0.1:{server.server_port}/'
+                if not password_enabled:
+                    other = context.new_page()
+                    other.goto(url + '#controllers')
+                    other.wait_for_selector('#pair-controller')
+                    page.bring_to_front()
+                page.goto(url + '#bridge')
+                if password_enabled:
+                    page.fill('#gate-password', 'BridgePass123!')
+                    page.click('#gate-submit')
+                page.wait_for_selector('.bridge-software[data-updating]')
+                assert page.locator('script[src$="app.js?v=oldbuild"]').count() == 1
+
+                # Replace the running handler, including its in-memory sessions.
+                bridge.bridge_update_job = {}
+                monkeypatch.setattr(webui, 'ui_version', lambda: 'newbuild')
+                server.RequestHandlerClass = webui.make_handler(bridge, webui.Auth(data), print)
+                page.wait_for_selector('html[data-ui-version="newbuild"]', timeout=10000)
+                page.wait_for_selector('#gate' if password_enabled else '.bridge-software')
+                assert page.url.endswith('/#bridge')
+                for name in ('app.js', 'app.css', 'controller.svg', 'favicon.svg'):
+                    assert page.locator(f'[src$="{name}?v=newbuild"], [href$="{name}?v=newbuild"]').count()
+                assert page.locator('#ui-update').is_hidden()
+                if not password_enabled:
+                    # Another tab can finish its work before taking the update.
+                    other.bring_to_front()
+                    other.wait_for_selector('#ui-update', timeout=10000)
+                    assert other.locator('html').get_attribute('data-ui-version') == 'oldbuild'
+                    other.click('#ui-update button')
+                    other.wait_for_selector('html[data-ui-version="newbuild"]')
+                    assert other.url.endswith('/#controllers')
+                browser.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            bridge.close()
+
+
+@pytest.mark.fullstack
+@pytest.mark.browser
+def test_preview_hands_off_to_ruffle_during_wasm_download(tmp_path):
+    from playwright.sync_api import sync_playwright
+    from test_controller_preview import build_movie
+
+    with BridgeStack(work_dir=tmp_path, config={'backend': 'sonos', 'rooms': []}) as stack, sync_playwright() as pw:
+        url = stack.start_webui()
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.route('**/api/spotify/preview/*', lambda route: route.fulfill(json={
+            'available': True, 'movie': '/test.swf', 'fonts': [], 'service_name': 'Spotify', 'smapi_url': '/api/test',
+        }))
+        page.route('**/test.swf', lambda route: route.fulfill(
+            body=build_movie(), content_type='application/x-shockwave-flash'))
+        # Hold the runtime download open so even a fast machine displays the splash.
+        pending = []
+        page.route('**/*.wasm', lambda route: pending.append(route))
+        page.goto(url + '/#controllers')
+        page.fill('#gate-password', 'BridgePass123!')
+        page.fill('#gate-confirm', 'BridgePass123!')
+        page.click('#gate-submit')
+        with page.expect_request('**/*.wasm'):
+            page.click('.hardware')
+        splash = page.locator('.virtual .cr100-player #splash-screen')
+        splash.wait_for()
+        assert page.locator('.virtual .preview-status').is_hidden()
+        pending[0].continue_()
+        page.get_by_role('button', name='Restart', exact=True).wait_for()
+        assert page.locator('.virtual .cr100-player').is_visible()
+        assert splash.is_hidden()
+        browser.close()
+
+
+@pytest.mark.fullstack
+@pytest.mark.browser
 def test_webui_browser_full_user_journey(tmp_path: Path):
     """Drive the entire Web UI SPA in real Chromium across setup, all tabs, passwordless mode, tokens, and Swagger."""
     from playwright.sync_api import sync_playwright

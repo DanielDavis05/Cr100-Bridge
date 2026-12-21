@@ -22,6 +22,10 @@ unsaved edits. The drawing's caption says why the real interface is not shown.
 4. After **Save this menu**, go back to the Music menu and open Spotify again. The players reload
    after a save, so the first try can show "restarting" for a few seconds.
 
+The bridge shows progress while it prepares the preview or downloads firmware.
+Ruffle shows its own loading screen as it starts. You may only see it briefly
+when the browser has already cached the player.
+
 Restart preview reloads the interface. Only browsing works: there is no room, playback, queue or
 keyboard, and Search opens its categories rather than the controller's keyboard.
 

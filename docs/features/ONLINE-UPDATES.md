@@ -272,6 +272,12 @@ immediately and asks before installing an available build. You can decline
 the prompt and use **Install update** later. The web UI works without a paired
 controller.
 
+After installation, the Software page reloads when the new build responds.
+Each build uses its own web asset URLs, so you can leave the browser cache
+alone. Other open tabs offer **Reload** when they detect the update and
+still have access. If the bridge requires a password, sign in again after
+the restart.
+
 When switching from Dev to Release, **Go back now** offers the current
 Release build even if it is older. **Switch after merge** keeps offering Dev
 updates until a check finds that Release contains both the Dev tip from when

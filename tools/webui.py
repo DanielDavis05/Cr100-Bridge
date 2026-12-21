@@ -2214,7 +2214,22 @@ def default_profile_fetch(client_id, token_file):
 
 
 # --- HTTP -------------------------------------------------------------------------
+def ui_version():
+    """Use the installed build, or fingerprint the UI for unpacked/local edits."""
+    from build_info import read
+    build = read()
+    if build['commit'] and not build['dirty']:
+        return build['commit'][:16]
+    digest = hashlib.sha256()
+    for name in ('index.html', 'app.js', 'app.css', 'controller.svg', 'favicon.svg',
+                 'vendor/dm-sans/dm-sans-latin-wght.woff2', 'vendor/ruffle/ruffle.js'):
+        digest.update((STATIC_DIR / name).read_bytes())
+    return digest.hexdigest()[:16]
+
+
 def make_handler(bridge, auth, log):
+    # Pin the version to this process, including during an atomic release switch.
+    version = ui_version()
     routes = {}
 
     def route(method, pattern, public=False, binary=False, controller_token=False, csrf='header'):
@@ -2609,6 +2624,7 @@ def make_handler(bridge, auth, log):
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(data)))
             self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Bridge-UI', version)
             if bearer_challenge:
                 self.send_header('WWW-Authenticate', 'Bearer realm="CR100 controller API"')
             if self.new_cookie is not None:
@@ -2637,6 +2653,8 @@ def make_handler(bridge, auth, log):
             if STATIC_DIR.resolve() not in target.parents or not target.is_file() or target.suffix not in STATIC_TYPES:
                 return self.reply(404, {'error': 'Not found.'})
             data = target.read_bytes()
+            if target in (STATIC_DIR / 'index.html', STATIC_DIR / 'app.css'):
+                data = data.replace(b'__BRIDGE_UI__', version.encode('ascii'))
             self.send_response(200)
             self.send_header('Content-Type', STATIC_TYPES[target.suffix])
             self.send_header('Content-Length', str(len(data)))

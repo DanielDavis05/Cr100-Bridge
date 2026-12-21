@@ -3,6 +3,8 @@
 // view puts its actions on the CR100-style soft-key bar at the bottom.
 
 const $ = (selector, root = document) => root.querySelector(selector);
+const uiVersion = document.documentElement.dataset.uiVersion;
+const asset = path => `${path}?v=${uiVersion}`;
 
 const glyph = (shape) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${shape}</svg>`;
 const ICONS = {
@@ -158,6 +160,19 @@ class ApiError extends Error {
   }
 }
 
+// An open tab survives a bridge restart. Follow the installer automatically,
+// but let people working in other tabs decide when to reload.
+$('#ui-update button').addEventListener('click', () => location.reload());
+function checkUiVersion(response) {
+  const version = response.headers.get('X-Bridge-UI');
+  if (!version || version === uiVersion) return;
+  if (!dirty && (response.status === 401 || $('.bridge-software[data-updating]'))) {
+    location.reload();
+  } else {
+    $('#ui-update').hidden = false;
+  }
+}
+
 async function api(method, path, body) {
   const options = { method, headers: { 'X-Bridge': '1' }, credentials: 'same-origin' };
   if (body !== undefined) {
@@ -171,6 +186,7 @@ async function api(method, path, body) {
     throw new ApiError('Cannot reach the bridge. Check that the Pi is on and on your network.');
   }
   const data = await response.json().catch(() => ({}));
+  checkUiVersion(response);
   if (response.status === 401 && !path.startsWith('/api/login') && !path.startsWith('/api/session')) {
     showGate(false);
     throw new ApiError('Sign in again to continue.', 401);
@@ -434,7 +450,7 @@ views.speakers = {
     const guesses = data.icon_guesses.map(([pattern, icon]) => [new RegExp(pattern), icon]);
     const guessIcon = (name) => (guesses.find(([pattern]) => pattern.test(name.toLowerCase())) || [null, data.default_icon])[1];
     const labels = Object.fromEntries(data.icons.map((i) => [i.name, i.label]));
-    const iconSrc = (name) => `/static/room-icons/${encodeURIComponent(name)}.png`;
+    const iconSrc = (name) => asset(`/static/room-icons/${encodeURIComponent(name)}.png`);
     // The CR100 sorts rooms by name itself (MainUI compareZPObjsByTitle), so the list does too.
     const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
     let baseline = saved();
@@ -1367,7 +1383,7 @@ views.controllers = {
         });
         $('.install-figure', overlay).hidden = !view.art;
         $('.install-content', overlay).classList.toggle('without-image', !view.art);
-        const nextImage = view.art ? `/static/install/${view.art}.png` : '';
+        const nextImage = view.art ? asset(`/static/install/${view.art}.png`) : '';
         if (nextImage && shownImage !== nextImage) {
           shownImage = nextImage; image.hidden = false; imageFallback.hidden = true;
           image.alt = view.art === 'rooms' ? 'CR100 Rooms screen with Install firmware room' :
@@ -1658,10 +1674,10 @@ function loadRuffle() {
   if (!rufflePlayer) rufflePlayer = new Promise((resolve, reject) => {
     window.RufflePlayer = window.RufflePlayer || {};
     window.RufflePlayer.config = { publicPath: RUFFLE_PATH, polyfills: false, autoplay: 'on', unmuteOverlay: 'hidden',
-      splashScreen: false, contextMenu: 'off', letterbox: 'off', logLevel: 'error', allowScriptAccess: false,
+      splashScreen: true, contextMenu: 'off', letterbox: 'off', logLevel: 'error', allowScriptAccess: false,
       openUrlMode: 'deny', showSwfDownload: false, warnOnUnsupportedContent: false };
     const script = document.createElement('script');
-    script.src = RUFFLE_PATH + 'ruffle.js';
+    script.src = asset(RUFFLE_PATH + 'ruffle.js');
     script.addEventListener('load', () => resolve(window.RufflePlayer.newest()));
     script.addEventListener('error', () => { rufflePlayer = null; reject(new ApiError('The preview player did not load.')); });
     document.head.append(script);
@@ -1697,6 +1713,7 @@ function controllerPreview(drawing, virtual = false) {
     node.append(download, restart);
   }
   function loading(message) {
+    status.hidden = false;
     status.textContent = message;
     caption.textContent = '';
     download.hidden = true;
@@ -1726,7 +1743,7 @@ function controllerPreview(drawing, virtual = false) {
   async function start() {
     stop();
     const version = run;
-    loading('Starting controller…');
+    loading('Loading preview player…');
     try {
       const ruffle = await loadRuffle();
       if (run !== version || !node.isConnected) return;
@@ -1738,6 +1755,8 @@ function controllerPreview(drawing, virtual = false) {
       wheel.hidden = !virtual;
       live.hidden = false;
       live.replaceChildren(player);
+      // Ruffle shows its own download progress while it loads WebAssembly.
+      status.hidden = true;
       const instance = player.ruffle ? player.ruffle(1) : player;
       await instance.load({ url: info.movie, fontSources: info.fonts,
         parameters: { smapiUrl: info.smapi_url, serviceName: info.service_name } });
@@ -3073,6 +3092,7 @@ views.bridge = {
     const renderUpdate = () => {
       const status = bridge?.update?.status;
       const phase = phases[status];
+      software.toggleAttribute('data-updating', !!phase);
       channelSelect.disabled = stayOnDev.disabled = updateButton.disabled = busy || !!phase || !bridge?.updates_enabled;
       channelSelect.value = bridge?.channel || 'release';
       $('[data-bridge-pending]', software).hidden = !bridge?.return_to_release;

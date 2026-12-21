@@ -3,7 +3,7 @@
   font-style: normal;
   font-weight: 100 1000;
   font-display: swap;
-  src: url('/static/vendor/dm-sans/dm-sans-latin-wght.woff2') format('woff2');
+  src: url('/static/vendor/dm-sans/dm-sans-latin-wght.woff2?v=__BRIDGE_UI__') format('woff2');
 }
 :root {
   --ink: #19212b;
@@ -84,6 +84,10 @@ aside .brand { padding-inline: 11px; }
 .status .dot.good { background: #076246; }
 .status .dot.wait { background: #874700; }
 .dot { display: inline-block; width: 8px; height: 8px; flex: none; border-radius: 50%; }
+#ui-update {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-top: 16px; padding: 10px 16px; border-radius: 10px; background: var(--paper);
+}
 #view { flex: 1; padding: 26px 0 32px; outline: 0; }
 .lede { color: var(--on-sky); margin-bottom: 24px; }
 .view-stage > .lede:first-child, .view-stage > .radio-page > .lede { margin-top: -16px; }
