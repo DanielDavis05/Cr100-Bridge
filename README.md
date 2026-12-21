@@ -90,3 +90,7 @@ This will be released separately.
 - [Deploying, updating, and rolling back](docs/guides/deploying.md) for the bridge software on the Pi.
 - [Radio](docs/features/RADIO.md), [third-party speaker playback](docs/features/NON-SONOS-PLAYBACK.md), and [Home Assistant device controls](docs/features/SMART-DEVICES.md) for optional features.
 - [Feature documentation](docs/features/) and [research notes](docs/research/) for implementation details and testing records.
+
+## Contributing
+
+Contributions are welcome! Start from `dev` and select `dev` as the base branch for your pull request.

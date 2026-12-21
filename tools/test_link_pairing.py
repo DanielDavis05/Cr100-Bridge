@@ -354,24 +354,37 @@ class EmptyHousehold(LinkHarness):
         link.run_main(0.6)
         self.assertIn((0, 8), self.frames_by_type())             # beacons, now that one is paired
 
-    def test_pairing_stays_on_the_setup_channel_when_nothing_is_home(self):
+    @patch.object(sl, 'time', wraps=time)
+    def test_pairing_stays_on_the_setup_channel_when_nothing_is_home(self, clock):
+        # Saving the controller or waiting for the test runner must not consume
+        # the 20 ms setup-channel visit before the paced replies can be sent.
+        now = time.monotonic()
+        clock.monotonic = lambda: now
         link = self.link(freq=2437, controllers=[])
         self.request()
-        link.service_pairing(time.monotonic(), None)             # no beacon grid needed
+        link.service_pairing(now, None)                          # no beacon grid needed
+        link.pairing.clock = clock.monotonic
         self.assertEqual(self.tunes, [1])
         self.assertEqual(netstart_messages(self.radio.sent)[0][0], netstart.ALIVE)
-        settle(link)
-        self.assertEqual(self.tunes, [1])                        # it stays there
+        now += link_pairing.MIN_AWAY + 0.005
+        link.service_pairing(now, None)
+        self.assertEqual(self.tunes, [1])                        # still empty, renew the visit
+        deadline = now + link_pairing.MIN_AWAY
         link.on_frame(query_frame())
-        settle(link)
+        for _ in range(link_pairing.RESPONSE_COPIES):
+            now += 0.002                                        # clear the 1.5 ms transmit pacer
+            link.service_pairing(now, None)
         responses = [fields for kind, fields in netstart_messages(self.radio.sent) if kind == netstart.RESPONSE]
         self.assertEqual(len(responses), link_pairing.RESPONSE_COPIES)
         self.assertEqual(struct.unpack('!I', responses[0][5])[0], 2437)   # the household's own channel
         saved = json.loads(self.state_path.read_text())
         self.assertEqual([(c['mac'], c['aid']) for c in saved['controllers']], [(NEW, 1)])
         # With a controller to serve, the short lease ends and the radio goes home.
-        time.sleep(link_pairing.MIN_AWAY + 0.005)
-        link.service_pairing(time.monotonic(), None)
+        now = deadline - 0.001
+        link.service_pairing(now, None)
+        self.assertEqual(self.tunes, [1])
+        now = deadline
+        link.service_pairing(now, None)
         self.assertEqual(self.tunes, [1, 6])
 
 
