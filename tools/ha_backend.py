@@ -57,6 +57,7 @@ class HABackend(Backend):
         ha.listeners.append(self._ha_listener)
         self.bridge = None
         self.content.queue_provider = self.bridge_queue
+        self.content.on_queue_change = self.changed
 
     def attach_bridge_playback(self, service):
         """Give non-Sonos rooms a bridge-owned queue (bridge_player.BridgePlayback)."""
@@ -128,6 +129,7 @@ class HABackend(Backend):
 
     def close(self):
         if self.spotify_up_next: self.spotify_up_next.close()
+        self.content.close()
         self.settings.close()
         self.line_in.close()
         if self._ha_listener in self.ha.listeners: self.ha.listeners.remove(self._ha_listener)
@@ -366,7 +368,7 @@ class HARoom(NativeSettingsRoom):
             return coordinator, 'spotify', up_next.token(self)
         bridge = self.bridge
         if bridge is not None: return coordinator, 'bridge', bridge.queue.version, bridge.queue.numbers()
-        return coordinator, self.attributes.get('queue_size')
+        return coordinator, self.attributes.get('queue_size'), getattr(self.content, 'revisions', {}).get(self.key, 0)
 
     def capabilities(self):
         return self.operation_capabilities() & {'seek', 'next', 'previous'}

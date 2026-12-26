@@ -246,6 +246,39 @@ class Content(unittest.TestCase):
              '<DesiredFirstTrackNumberEnqueued>0</DesiredFirstTrackNumberEnqueued><EnqueueAsNext>0</EnqueueAsNext>')
         self.assertEqual(self.play_calls()[-1], {'media_content_id': TRACK, 'media_content_type': 'music', 'enqueue': 'add'})
 
+    def test_queue_remove_checks_the_displayed_row_and_revision(self):
+        tracks = self.fake.queues['media_player.kitchen']
+
+        def remove(update):
+            return soap(self.kitchen, AVT, 'AVTransport', 'RemoveTrackFromQueue',
+                        f'<InstanceID>0</InstanceID><ObjectID>Q:0/2</ObjectID><UpdateID>{update}</UpdateID>')[0]
+
+        self.assertEqual(remove(0), 500)  # no view for this controller
+        for zero in (True, False):
+            browse(self.kitchen, 'Q:0')
+            revision = self.kitchen.state.backend.queue_version()
+            tracks[1], tracks[5] = tracks[5], tracks[1]
+            self.assertEqual(remove(0 if zero else revision), 500)
+            self.assertEqual(len(tracks), 9)
+        browse(self.kitchen, 'Q:0')
+        self.assertEqual(remove(revision), 500)
+        self.assertFalse(any(call[0] == 'remove_from_queue' for call in self.fake.calls))
+
+    def test_queue_reorder_without_count_event(self):
+        tracks = self.fake.queues['media_player.kitchen']
+        with patch.object(ha_content, 'QUEUE_TTL', 0.25):
+            browse(self.kitchen, 'Q:0')
+            self.assertEqual(self.events.subscribe(self.kitchen, '/MediaServer/ContentDirectory/Event'), 200)
+            def version():
+                return field(self.events.get(), 'ContainerUpdateIDs').split(',')[1]
+            before = version()
+            tracks[1], tracks[5] = tracks[5], tracks[1]
+            self.assertTrue(wait_for(lambda: self.kitchen.state.backend.queue_version() != int(before)))
+            after = version()
+            if after == before: after = version()  # unrelated Line-In discovery
+            self.assertNotEqual(after, before)
+            self.assertEqual(title(browse(self.kitchen, 'Q:0')[2][1]), 'Track 6')
+
     def test_queue_is_browsable_and_edits_reach_the_cr100(self):
         self.assertEqual(self.events.subscribe(self.kitchen, '/MediaServer/ContentDirectory/Event'), 200)
         first = field(self.events.get(), 'ContainerUpdateIDs')

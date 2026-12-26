@@ -77,7 +77,7 @@ class ContentSource:
 
     def __init__(self, art=None, log=print):
         self.art, self.log = art, log
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.nodes = collections.OrderedDict()   # object ID -> Node (LRU)
         self.by_uri = {}                         # item URI -> object ID
         self.cache = {}                          # cache key -> (monotonic time, [Node])
@@ -129,6 +129,11 @@ class ContentSource:
     def page(self, key, object_id, start, count):
         nodes = self.children(key, object_id)
         return nodes[start:start + min(count or PAGE_LIMIT, PAGE_LIMIT)], len(nodes)
+
+    def queue_page(self, key, start, count, *, fresh=False):
+        if fresh: self.queue_changed(key)
+        nodes, total = self.page(key, 'Q:0', start, count)
+        return nodes, total, None
 
     def browse(self, key, udn, object_id, flag, start=0, count=0):
         """(DIDL-Lite, NumberReturned, TotalMatches) for a CR100 Browse."""

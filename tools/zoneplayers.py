@@ -137,6 +137,8 @@ def build_classes(zp):
             self.household = household
             self.backend = backend   # a backends.Room, or None for a simulated room
             self.http_source = threading.local()
+            self.queue_views = {}  # controller address -> rows actually served, never header metadata
+            self.remove_lock = threading.Lock()
             self.identity = identity
             self.informational, self.is_bridge = informational, bridge
 
@@ -325,9 +327,15 @@ def build_classes(zp):
                 changeable = bool(rooms) and all(room.supports('volume') for room in rooms)
                 values.update(GroupVolume=str(volume), GroupMute=str(mute),
                               GroupVolumeChangeable='1' if changeable else '0')
-            elif self.backend and service == 'ContentDirectory':
-                values['ContainerUpdateIDs'] = 'Q:0,%d,AI:,%d' % (
-                    self.backend.queue_version(), self.household.line_in_version)
+            elif service == 'ContentDirectory':
+                if self.backend:
+                    values['ContainerUpdateIDs'] = 'Q:0,%d,AI:,%d' % (
+                        self.backend.queue_version(), self.household.line_in_version)
+                containers, fields = self.library_state()
+                values.update(fields)
+                if containers:
+                    ids = [values.get('ContainerUpdateIDs')] + ['%s,%s' % pair for pair in containers.items()]
+                    values['ContainerUpdateIDs'] = ','.join(filter(None, ids))
             elif self.backend and service == 'Queue':
                 values['LastChange'] = ('<Event xmlns="urn:schemas-sonos-com:metadata-1-0/Queue/"><QueueID val="0">'
                                         '<UpdateID val="%d"/></QueueID></Event>' % self.backend.queue_version())
@@ -407,7 +415,54 @@ def build_classes(zp):
                     raise self.speaker_fault(service, action, error) from error
             return None
 
-        def browse(self, args):
+        def library_state(self):
+            ref = self.household.library or (self.backend.ref if self.backend else self.household.default_ref)
+            backend = self.household.backends.get(ref[0]) if ref else None
+            reader = getattr(getattr(backend, 'content', None), 'library_state', None)
+            return reader(ref[1]) if reader else ({}, {})
+
+        @staticmethod
+        def row_identity(node):
+            return (getattr(node, 'res', ''), node.uri, node.title, node.artist, node.album)
+
+        def remember_queue(self, nodes, total, revision, update):
+            address = getattr(self.http_source, 'address', None)
+            with self.lock:
+                if address not in self.queue_views and len(self.queue_views) >= 32:
+                    self.queue_views.pop(next(iter(self.queue_views)))
+                rows = self.queue_views.setdefault(address, {})
+                for node in nodes:
+                    rows[node.object_id] = update, revision, total, self.row_identity(node)
+                while len(rows) > 2048: rows.pop(next(iter(rows)))
+
+        def remove_queue_row(self, address, args):
+            room = self.backend
+            room.require('queue_remove')
+            key = args.get('ObjectID', '')
+            with self.remove_lock:
+                with self.lock: seen = self.queue_views.get(address, {}).get(key)
+                update = room.queue_version()
+                if seen and seen[0] == update and args.get('UpdateID', '0') in ('0', str(update)):
+                    number = int(key.split('/')[-1])
+                    try:
+                        nodes, total, revision = room.content.queue_page(room.key, number - 1, 1, fresh=True)
+                    except ContentError as error:
+                        raise BackendError(str(error)) from error
+                    if (nodes and nodes[0].object_id == key and
+                            seen == (room.queue_version(), revision, total, self.row_identity(nodes[0]))):
+                        try:
+                            if revision is None: room.remove_track(number)
+                            else: room.remove_track(number, revision)
+                        finally:
+                            # A rejected conditional write also means the displayed queue may be stale.
+                            room.queue_edited()
+                            room.backend.changed(room.key)
+                        return {}
+                room.queue_edited()
+                room.backend.changed(room.key)
+                raise BackendError('Queue changed. Refresh the queue before removing a track.')
+
+        def browse(self, args, retry=True):
             """ContentDirectory Browse from the backend's content; a simulated room shows the
             household's content but has no queue of its own. The Music menu comes from the
             configured library speaker when there is one (a non-Sonos room has no Sonos
@@ -432,8 +487,15 @@ def build_classes(zp):
                 spotify = up_next.browse(self.backend, getattr(self.http_source, 'address', None),
                                         self.config.udn, object_id, flag, start, count) \
                     if up_next and object_id.startswith('Q:') else None
+                queue = self.backend and object_id.startswith('Q:')
+                before = self.backend.queue_version() if queue else self.library_state()
+                nodes = None
                 if spotify is not None:
                     result, returned, total = spotify
+                elif object_id == 'Q:0' and flag == 'BrowseDirectChildren':
+                    nodes, total, revision = content.queue_page(ref[1], start, count)
+                    result = content.didl(content.decorate_queue(ref[1], nodes, start), self.config.udn)
+                    returned = len(nodes)
                 elif object_id == 'Q:0' and flag == 'BrowseMetadata':
                     node = content.metadata(ref[1], object_id)
                     result = content.didl([node], self.config.udn, queue_source=self.queue_source(include_spotify=False))
@@ -442,7 +504,19 @@ def build_classes(zp):
                     result, returned, total = content.browse(ref[1], self.config.udn, object_id, flag, start, count)
             except ContentError as error:
                 raise zp.UPnPError(error.code, str(error))
-            update = self.backend.queue_version() if self.backend and object_id.startswith('Q:') else 1
+            after = self.backend.queue_version() if queue else self.library_state()
+            if before != after:
+                if retry: return self.browse(args, retry=False)
+                raise zp.UPnPError(720, 'Content changed during Browse')
+            if queue:
+                update = after
+                if nodes is not None: self.remember_queue(nodes, total, revision, update)
+            else:
+                containers, fields = after
+                root = next((k for k in ('SQ:', 'FV:2', 'A:', 'S:') if object_id.startswith(k)), object_id)
+                field = {'SQ:': 'SavedQueuesUpdateID', 'FV:2': 'FavoritesUpdateID', 'S:': 'ShareListUpdateID'}
+                update = containers.get(object_id, containers.get(root, fields.get(
+                    field.get(root), fields.get('SystemUpdateID', 1))))
             return {'Result': result, 'NumberReturned': str(returned), 'TotalMatches': str(total),
                     'UpdateID': str(update)}
 
@@ -632,7 +706,10 @@ def build_classes(zp):
                 elif self.backend and service == 'GroupRenderingControl':
                     self.household.group_action(udn, action, args, address)
                 elif self.backend:
-                    extra = self.backend.action(service, action, args)
+                    if service == 'AVTransport' and action == 'RemoveTrackFromQueue':
+                        extra = self.remove_queue_row(address, args)
+                    else:
+                        extra = self.backend.action(service, action, args)
                     if service == 'AVTransport' and action in QUEUE_ACTIONS:
                         changed = list(changed) + ['ContentDirectory', 'Queue']
             except BackendError as error:
@@ -827,7 +904,7 @@ def build_classes(zp):
             address = subscription.get('source') or urlsplit(subscription.get('callback', '')).hostname
             with self.request_context(address): return self.state.propertyset(subscription['service'])
 
-        def notify(self, sid, body_override=None):
+        def notify(self, sid, body_override=None, *, retry=None):
             with self.state.lock:
                 sub = self.state.subscriptions.get(sid)
                 if not sub: return
@@ -835,6 +912,7 @@ def build_classes(zp):
                 if not self.household.udn_allowed(self.config.udn, source):
                     self.state.subscriptions.pop(sid, None)
                     return
+            if retry is not None: return super().notify(sid, retry=retry)
             return super().notify(sid, body_override)
 
         def publish(self, service):
@@ -915,6 +993,7 @@ class Household:
             if ref and ref[0] not in self.backends: raise ValueError('Rooms of backend %r need it connected' % ref[0])
         self.default_ref = next((ref for ref in refs if ref), None)   # browses for simulated rooms
         self.library = library
+        self.last_library_state = ({}, {})
         slots = list(range(len(rooms))) if slots is None else slots
         icons = icons or [None] * len(rooms)
         _, VirtualPlayer = build_classes(zp)
@@ -1267,6 +1346,11 @@ class Household:
                 # changes still invalidate every room's Line-In menu.
                 self.dirty.update(p.config.udn for p in self.players
                                   if p.state.backend and p.state.backend.ref[0] == ref[0])
+            if ref == (self.library or self.default_ref):
+                reader = getattr(self.backends[ref[0]].content, 'library_state', None)
+                if reader and (state := reader(ref[1])) != self.last_library_state:
+                    self.last_library_state = state
+                    self.dirty.update(p.config.udn for p in self.players if self.library or not p.state.backend)
             if not self.dirty: return
             if self.flush_timer is None:
                 self.flush_timer = threading.Timer(PUBLISH_DELAY, self.flush)

@@ -13,6 +13,8 @@ from __future__ import annotations
 import dataclasses
 import html
 import re
+import threading
+import time
 from urllib.parse import quote, unquote
 
 from content import (BROADCAST_CLASS, CACHE_TTL, PAGE_LIMIT, PLAIN_SCHEMES, RADIO_PREFIX, TRACK_CLASS, ContentError,
@@ -75,6 +77,12 @@ class Content(ContentSource):
     def __init__(self, ha, art=None, log=print, binding=None):
         super().__init__(art, log)
         self.ha = ha
+        self.queue_locks = {}
+        self.signatures = {}
+        self.revisions = {}
+        self.watches = {}
+        self.closed = False
+        self.on_queue_change = None
         self.binding = binding or (lambda entity: RoomBinding())
         self.queue_art = SonosQueueArt(ha, log) if art else None
 
@@ -92,7 +100,40 @@ class Content(ContentSource):
             self.log({'event': 'browse-failed', 'entity': entity, 'id': ha_id, 'error': str(error)})
             raise ContentError(720, 'Cannot process the request: %s' % error) from error
 
-    def queue(self, entity):
+    def close(self):
+        with self.lock:
+            self.closed = True
+            for _, timer in self.watches.values(): timer.cancel()
+            self.watches.clear()
+
+    def watch_queue(self, entity, until):
+        # HA exposes the count but no queue revision. Only poll recently viewed queues.
+        with self.lock:
+            if self.closed or not self.on_queue_change: return
+            if entity in self.watches:
+                self.watches[entity] = until, self.watches[entity][1]
+                return
+            timer = threading.Timer(QUEUE_TTL, self.refresh_queue, (entity,))
+            timer.daemon = True
+            self.watches[entity] = until, timer
+            timer.start()
+
+    def refresh_queue(self, entity):
+        try:
+            self.queue(entity, refresh=True)
+        except Exception as error:
+            self.log({'event': 'queue-refresh-failed', 'entity': entity, 'error': str(error)})
+        finally:
+            with self.lock:
+                until, _ = self.watches.pop(entity, (0, None))
+                if until > time.monotonic(): self.watch_queue(entity, until)
+
+    def queue_page(self, key, start, count, *, fresh=False):
+        nodes = self.queue(key, refresh=fresh)
+        if self.binding(key).is_sonos and not fresh: self.watch_queue(key, time.monotonic() + 60)
+        return nodes[start:start + min(count or PAGE_LIMIT, PAGE_LIMIT)], len(nodes), None
+
+    def queue(self, entity, refresh=False):
         """The room's queue as Q:0/<n> items (1-based, as the CR100 numbers tracks)."""
         provider = getattr(self, 'queue_provider', None)
         entries = provider(entity) if callable(provider) else None
@@ -102,8 +143,15 @@ class Content(ContentSource):
                     for number, entry in enumerate(entries, 1)]
         if not self.binding(entity).is_sonos:
             raise ContentError(720, 'Native queue browsing is unavailable for this Home Assistant player')
-        nodes = self.cached((entity, 'Q:0'), QUEUE_TTL)
-        if nodes is not None: return nodes
+        with self.lock:
+            if self.closed and refresh: return []
+            lock = self.queue_locks.setdefault(entity, threading.Lock())
+        with lock:
+            nodes = self.cached((entity, 'Q:0'), QUEUE_TTL)
+            if nodes is None or refresh: nodes = self.read_queue(entity)
+        return nodes
+
+    def read_queue(self, entity):
         try:
             response = self.ha.call_service('sonos', 'get_queue', entity, response=True, timeout=BROWSE_TIMEOUT) or {}
         except Exception as error:
@@ -116,7 +164,13 @@ class Content(ContentSource):
                       thumbnail=next((track[k] for k in ('thumbnail', 'media_image_url', 'album_art_uri')
                                       if isinstance(track.get(k), str) and track[k]), ''))
                  for number, track in enumerate(tracks, 1)]
-        self.store((entity, 'Q:0'), nodes)
+        signature = tuple((n.uri, n.title, n.artist, n.album) for n in nodes)
+        with self.lock:
+            changed = self.signatures.get(entity, signature) != signature
+            self.signatures[entity] = signature
+            if changed: self.revisions[entity] = self.revisions.get(entity, 0) + 1
+            self.store((entity, 'Q:0'), nodes)
+        if changed and self.on_queue_change and not self.closed: self.on_queue_change(entity)
         return nodes
 
     def decorate_queue(self, entity, nodes, start):

@@ -637,12 +637,7 @@ class Room:
                 self.play_track(int(args['Target']))
                 return {}
             if action == 'RemoveTrackFromQueue':
-                self.require('queue_remove')
-                number = args.get('ObjectID', '').rpartition('/')[2]
-                if not number.isdigit(): raise BackendError('Not a queue track: %s' % args.get('ObjectID'))
-                self.remove_track(int(number))
-                self.queue_edited()
-                return {}
+                raise BackendError('Queue removal requires a controller Browse snapshot')
             if action == 'Play': self.require('play'); self.play()
             elif action == 'Pause': self.require('pause'); self.pause()
             elif action == 'Stop': self.require('stop'); self.stop()

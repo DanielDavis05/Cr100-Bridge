@@ -610,12 +610,21 @@ class ZP80Peer:
         if parsed.scheme != 'http' or parsed.username or parsed.password or parsed.fragment: return False
         return str(address) == source or bool(self.config.callback_network and address in ipaddress.IPv4Network(self.config.callback_network))
 
-    def notify(self, sid, body_override=None):
+    def notify(self, sid, body_override=None, *, retry=None):
         with self.state.lock:
             subscription = self.state.subscriptions.get(sid)
             if not subscription or subscription['expires'] < time.monotonic():
                 self.state.subscriptions.pop(sid, None); return
         with subscription['notify_lock']:
+            if self.stop_event.is_set(): return
+            with self.state.lock:
+                if self.state.subscriptions.get(sid) is not subscription: return
+            if body_override is None:
+                if retry is not None and subscription.get('retry_token') is not retry: return
+                subscription.pop('retry_token', None)
+                pending = subscription.pop('retry_timer', None)
+                if pending: pending.cancel()
+                if retry is None: subscription.pop('retries', None)
             body = self.notification_body(subscription) if body_override is None else body_override
             destination = urlsplit(subscription['callback'])
             headers = {'Content-Type': 'text/xml; charset="utf-8"', 'NT': 'upnp:event',
@@ -625,19 +634,31 @@ class ZP80Peer:
                 with self.notification_condition:
                     if self.stop_event.is_set():return
                     self.notification_connection = connection
+            transient = True
             try:
                 connection.request('NOTIFY', destination.path or '/', body, headers)
                 if self.config.browser_workers and self.stop_event.is_set():return
                 response = connection.getresponse(); response.read(4096)
+                transient = response.status >= 500 or response.status in (408, 429)
                 subscription['sequence'] = (subscription['sequence'] + 1) % 4294967296
                 print(json.dumps({'time': time.time(), 'notify': subscription['service'], 'status': response.status}), flush=True)
-            except OSError as exc:
+            except (OSError, http.client.HTTPException) as exc:
                 print(json.dumps({'time': time.time(), 'notify': subscription['service'], 'error': str(exc)}), flush=True)
             finally:
                 connection.close()
                 if self.config.browser_workers:
                     with self.notification_condition:
                         if self.notification_connection is connection:self.notification_connection = None
+
+            if body_override is None:
+                attempt = subscription.pop('retries', 0)
+                if transient and attempt < 3 and not self.stop_event.is_set():
+                    # Rebuild current state for just this SID. A newer publish supersedes the retry.
+                    token = object()
+                    timer = threading.Timer(0.5 * 2 ** attempt, self.notify, (sid,), {'retry': token})
+                    timer.daemon = True
+                    subscription.update(retry_timer=timer, retry_token=token, retries=attempt + 1)
+                    timer.start()
 
     def notification_body(self, subscription):
         """Build a subscription's event under its ordinary notification lock."""

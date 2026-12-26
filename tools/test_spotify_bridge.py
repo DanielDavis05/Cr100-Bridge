@@ -104,6 +104,7 @@ class SpotifyBridge(unittest.TestCase):
             '<InstanceID>0</InstanceID><Unit>TRACK_NR</Unit><Target>3</Target>')
         self.assertEqual(status, 200)
         self.assertIn(('play_queue', 'media_player.kitchen', {'queue_position': 2}), self.fake.calls)
+        browse(self.kitchen, 'Q:0')
         status, _ = soap(self.kitchen, AVT, 'AVTransport', 'RemoveTrackFromQueue',
             '<InstanceID>0</InstanceID><ObjectID>Q:0/3</ObjectID><UpdateID>0</UpdateID>')
         self.assertEqual(status, 200)

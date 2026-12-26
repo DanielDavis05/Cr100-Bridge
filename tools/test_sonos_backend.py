@@ -130,6 +130,68 @@ class SonosHousehold(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.patio.volume == 30))
         self.assertEqual(calls(self.kitchen, 'SetVolume'), [])
 
+    def test_late_queue_page_does_not_poison_cache(self):
+        import sonos_content
+        original = sonos_content.soap
+        self.kitchen.queue = [('http://music.invalid/old.mp3', '')]
+        self.backend.on_content(KITCHEN, {'ContainerUpdateIDs': 'Q:0,30'})
+
+        def delayed(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if 'old.mp3' in result.get('Result', ''):
+                self.kitchen.queue = [('http://music.invalid/new.mp3', '')]
+                self.backend.on_content(KITCHEN, {'ContainerUpdateIDs': 'Q:0,31'})
+            return result
+
+        with patch.object(sonos_content, 'soap', delayed):
+            for _ in range(2):
+                status, body = browse(self.vkitchen, 'Q:0')
+                self.assertEqual(status, 200)
+                self.assertIn('new.mp3', field(body, 'Result'))
+                self.assertNotIn('old.mp3', field(body, 'Result'))
+
+    def test_library_events_reach_other_rooms_and_evict_cached_pages(self):
+        self.house.library = ('sonos', KITCHEN)
+        def playlist(name):
+            self.fake.library['SQ:'] = [entry('SQ:1', name, 'SQ:', 'object.container.playlistContainer',
+                                              container=True)]
+        playlist('Before')
+        self.assertIn('Before', field(browse(self.vpatio, 'SQ:')[1], 'Result'))
+        playlist('After')
+        self.backend.on_content(KITCHEN, {'ContainerUpdateIDs': 'SQ:,9,FV:2,6,A:,7',
+                                          'SavedQueuesUpdateID': '9', 'SystemUpdateID': '12'})
+        for player in (self.vpatio, self.spare):
+            values = player.state.event_values('ContentDirectory')
+            self.assertIn('SQ:,9', values['ContainerUpdateIDs'])
+            self.assertEqual((values['SavedQueuesUpdateID'], values['SystemUpdateID']), ('9', '12'))
+            body = browse(player, 'SQ:')[1]
+            self.assertIn('After', field(body, 'Result'))
+            self.assertEqual(field(body, 'UpdateID'), '9')
+        self.backend.on_content(KITCHEN, {'SavedQueuesUpdateID': '10'})
+        self.assertEqual(field(browse(self.vpatio, 'SQ:')[1], 'UpdateID'), '10')
+
+    def test_remove_checks_native_revision_at_write_time(self):
+        self.kitchen.queue = [('http://music.invalid/a.mp3', ''), ('http://music.invalid/b.mp3', '')]
+        self.kitchen.queue_update = 47
+        self.assertEqual(browse(self.vkitchen, 'Q:0')[0], 200)
+        room = self.vkitchen.state.backend
+        original = room.remove_track
+        def race(number, revision):
+            self.kitchen.queue.reverse()
+            self.kitchen.queue_update += 1
+            return original(number, revision)
+        with patch.object(room, 'remove_track', race):
+            status, _ = soap(self.vkitchen, AVT, 'AVTransport', 'RemoveTrackFromQueue',
+                             '<InstanceID>0</InstanceID><ObjectID>Q:0/1</ObjectID><UpdateID>0</UpdateID>')
+        self.assertEqual(status, 500)
+        self.assertEqual(len(self.kitchen.queue), 2)
+        self.assertEqual(calls(self.kitchen, 'RemoveTrackRangeFromQueue')[-1]['UpdateID'], '47')
+        self.assertEqual(browse(self.vkitchen, 'Q:0')[0], 200)
+        status, _ = soap(self.vkitchen, AVT, 'AVTransport', 'RemoveTrackFromQueue',
+                         '<InstanceID>0</InstanceID><ObjectID>Q:0/1</ObjectID><UpdateID>0</UpdateID>')
+        self.assertEqual(status, 200)
+        self.assertEqual(self.kitchen.queue, [('http://music.invalid/a.mp3', '')])
+
     def test_equal_size_regroup_publishes_new_queue_update_id(self):
         from test_ha_backend import Events
         events = Events()

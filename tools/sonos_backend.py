@@ -449,6 +449,8 @@ class SonosBackend(Backend):
         speaker = self.speaker(uuid)
         if speaker:
             with self.lock: speaker.failures, speaker.failed_since = 0, None
+        if speaker and self.content.library_changed(uuid, updates, values):
+            self.changed(uuid)
         if speaker and 'Q:0' in updates:
             with self.lock: speaker.queue_update = updates['Q:0']
             self.content.queue_changed(uuid)
@@ -826,8 +828,13 @@ class SonosRoom(NativeSettingsRoom):
         self.transport_call('Seek', [('Unit', 'TRACK_NR'), ('Target', number)])
         self.transport_call('Play', [('Speed', 1)])
 
-    def remove_track(self, number):
-        self.transport_call('RemoveTrackFromQueue', [('ObjectID', 'Q:0/%d' % number), ('UpdateID', 0)])
+    def remove_track(self, number, revision=None):
+        speaker = self.coordinator
+        if not revision or not speaker or speaker.uuid != revision[0] or revision[1] is None:
+            raise BackendError('Cannot verify the Sonos queue revision')
+        # Range removal checks the speaker's own Browse revision atomically.
+        self.call(speaker, 'AVTransport', 'RemoveTrackRangeFromQueue',
+                  [('UpdateID', revision[1]), ('StartingIndex', number), ('NumberOfTracks', 1)])
 
     def clear_queue(self):
         self.transport_call('RemoveAllTracksFromQueue', ignore=(804,))   # 804: already empty

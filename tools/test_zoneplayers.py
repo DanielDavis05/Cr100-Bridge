@@ -62,6 +62,39 @@ class Household(unittest.TestCase):
             state = ET.fromstring(body).find('.//ZoneGroupState').text
             self.assertEqual(groups(state), [['Kitchen'], ['Living Room']])
 
+    def test_transient_notify_failure_retries_once_and_keeps_sequence(self):
+        events = queue.Queue()
+        class Callback(http.server.BaseHTTPRequestHandler):
+            def do_NOTIFY(self):
+                body = self.rfile.read(int(self.headers['Content-Length']))
+                seq = int(self.headers['SEQ'])
+                self.send_response(503 if seq == 1 else 200)
+                self.end_headers()
+                events.put((seq, body))
+            def log_message(self, *a): pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Callback)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        c = http.client.HTTPConnection('127.0.0.1', self.living.config.port, timeout=5)
+        c.request('SUBSCRIBE', '/ZoneGroupTopology/Event', headers={
+            'CALLBACK': f'<http://127.0.0.1:{server.server_port}/>', 'NT': 'upnp:event', 'TIMEOUT': 'Second-300'})
+        self.assertEqual(c.getresponse().status, 200)
+        c.close()
+        self.assertEqual(events.get(timeout=3)[0], 0)
+        self.kitchen.config.room = 'Renamed'
+        self.kitchen.publish('ZoneGroupTopology')
+        for expected in (1, 2):
+            seq, body = events.get(timeout=3)
+            self.assertEqual(seq, expected)
+            self.assertIn(b'Renamed', body)
+        self.kitchen.config.room = 'Office'
+        self.kitchen.publish('ZoneGroupTopology')
+        seq, body = events.get(timeout=3)
+        self.assertEqual(seq, 3)
+        self.assertIn(b'Office', body)
+
     def test_grouping_notifies_subscribers_on_other_players(self):
         events = queue.Queue()
 

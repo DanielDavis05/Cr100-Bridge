@@ -39,6 +39,36 @@ class SonosContent(ContentSource):
     def __init__(self, backend, art=None, log=print):
         super().__init__(art, log)
         self.backend = backend
+        self.generations = {}
+        self.library_versions = {}
+
+    def library_changed(self, key, updates, values):
+        fields = ('SavedQueuesUpdateID', 'FavoritesUpdateID', 'ShareListUpdateID', 'SystemUpdateID')
+        with self.lock:
+            containers, properties = self.library_versions.get(key, ({}, {}))
+            current = {**containers, **{k: v for k, v in updates.items()
+                                        if k.startswith(('SQ:', 'FV:', 'A:', 'S:'))}}
+            props = {**properties, **{k: str(values[k]) for k in fields if str(values.get(k)).isdigit()}}
+            # A later property-only event must supersede an older container revision.
+            for root, field in (('SQ:', 'SavedQueuesUpdateID'), ('FV:2', 'FavoritesUpdateID'),
+                                ('S:', 'ShareListUpdateID'), ('A:', 'SystemUpdateID')):
+                if props.get(field) != properties.get(field):
+                    for key_id in list(current):
+                        if key_id.startswith(root) and key_id not in updates: del current[key_id]
+            if current == containers and props == properties: return False
+            self.library_versions[key] = current, props
+            self.invalidate(key, False)
+            return True
+
+    def library_state(self, key):
+        with self.lock: return self.library_versions.get(key, ({}, {}))
+
+    def invalidate(self, key, queue):
+        with self.lock:
+            group = key, queue
+            self.generations[group] = self.generations.get(group, 0) + 1
+            for k in list(self.cache):
+                if k[0] == key and k[1].startswith('Q:') == queue: del self.cache[k]
 
     def player(self, key, object_id):
         uuid = self.backend.coordinator_of(key) if object_id.startswith('Q:') else key
@@ -46,11 +76,13 @@ class SonosContent(ContentSource):
         if speaker is None: raise ContentError(720, 'Cannot process the request: no Sonos player is reachable')
         return speaker
 
-    def request(self, speaker, object_id, flag, start=0, count=1):
+    def request(self, speaker, object_id, flag, start=0, count=1, *, revision=False, fresh=False):
         """(entries, TotalMatches) from one Browse, cached briefly."""
         cache_key = (speaker.uuid, object_id, flag, start, count)
-        found = self.cached(cache_key, QUEUE_TTL if object_id.startswith('Q:') else BROWSE_TTL)
-        if found is not None: return found
+        group = speaker.uuid, object_id.startswith('Q:')
+        with self.lock: generation = self.generations.get(group, 0)
+        found = None if fresh else self.cached(cache_key, QUEUE_TTL if object_id.startswith('Q:') else BROWSE_TTL)
+        if found is not None: return found if revision else found[:2]
         try:
             result = soap(speaker.base, 'ContentDirectory', 'Browse', [
                 ('ObjectID', object_id), ('BrowseFlag', flag), ('Filter', '*'), ('StartingIndex', start),
@@ -59,14 +91,20 @@ class SonosContent(ContentSource):
             if error.code == 701: raise ContentError(701, 'No such object: %s' % object_id) from error
             self.log({'event': 'browse-failed', 'speaker': speaker.name, 'id': object_id, 'error': str(error)})
             raise ContentError(720, 'Cannot process the request: %s' % error) from error
-        found = (parse_didl(result.get('Result')), int(result.get('TotalMatches') or 0))
-        self.store(cache_key, found)
-        return found
+        found = (parse_didl(result.get('Result')), int(result.get('TotalMatches') or 0),
+                 result.get('UpdateID'))
+        with self.lock:
+            if generation == self.generations.get(group, 0): self.store(cache_key, found)
+        return found if revision else found[:2]
+
+    def queue_page(self, key, start, count, *, fresh=False):
+        speaker = self.player(key, 'Q:0')
+        entries, total, revision = self.request(speaker, 'Q:0', 'BrowseDirectChildren', start,
+                                                min(count or PAGE_LIMIT, PAGE_LIMIT), revision=True, fresh=fresh)
+        return [self.node_from(entry, speaker) for entry in entries], total, (speaker.uuid, revision)
 
     def queue_changed(self, key):
-        with self.lock:
-            for cache_key in [k for k in self.cache if isinstance(k, tuple) and str(k[1]).startswith('Q:')]:
-                del self.cache[cache_key]
+        self.invalidate(self.backend.coordinator_of(key), True)
 
     def node_from(self, entry, speaker):
         object_id, res = entry['id'], entry['res']
