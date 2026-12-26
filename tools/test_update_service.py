@@ -946,7 +946,12 @@ class UpdateServiceIntegration(unittest.TestCase):
         item = ET.fromstring(recovery)
         self.assertEqual(item.get('Version'), '25.2-50130')
         self.assertIn('/updates/controller/%s/' % token, item.get('ManifestURL'))
-        self.assertNotIn('controller-recovery', item.get('ManifestURL'))
+        recovery_path = urlsplit(item.get('ManifestURL')).path
+        self.assertNotEqual(item.get('ManifestURL'), ET.fromstring(active).get('ManifestURL'))
+        self.assertNotEqual(self.update_http(IP_B, recovery_path)[0], 200)
+        status, body, _ = self.update_http(IP_A, recovery_path)
+        self.assertEqual(status, 200)
+        self.assertEqual([i.get('model') for i in ET.fromstring(body).find('update_list')], ['1'])
         wait_hints(recovery)
         # The newly booted controller receives the recovery hint in its first
         # notification; it need not issue another manual CheckForUpdate.
@@ -955,11 +960,72 @@ class UpdateServiceIntegration(unittest.TestCase):
         self.assertEqual(hint(boot_events['/b']), '')
         self.manager.cancel_controller(A)
         self.service.tick()
-        self.assertEqual(self.service.available_update(IP_A), '')
-        wait_hints('')
+        cleared = self.service.available_update(IP_A)
+        self.assertNotEqual(cleared, recovery)
+        self.assertNotEqual(self.update_http(IP_A, recovery_path)[0], 200)
+        wait_hints(cleared)
+        self.assert_clear_manifest(cleared)
         self.assertEqual(self.service.generation(IP_A), generation)
         self.assertEqual({p.config.udn: p.config.boot_sequence for p in self.house.devices()}, before)
         self.assertEqual(self.backend.calls, [])
+
+    def assert_clear_manifest(self, notice):
+        item = ET.fromstring(notice)
+        self.assertEqual(item.get('Version'), '25.2-50130')
+        path = urlsplit(item.get('ManifestURL')).path
+        self.assertNotEqual(self.update_http(IP_B, path)[0], 200)
+        self.assertEqual(self.update_http(UNKNOWN, path)[0], 403)
+        status, body, _ = self.update_http(IP_A, path)
+        self.assertEqual(status, 200)
+        manifest = ET.fromstring(body)
+        self.assertEqual(manifest.get('system_version'), '25.2-50130')
+        images = list(manifest.find('update_list'))
+        self.assertEqual([image.get('model') for image in images], ['1'])
+        self.assertEqual(images[0].get('version'), self.service.version)
+        self.assertEqual(self.begin(self.room, images[0].text)[0], 500)
+        self.service.tick()
+        self.assertEqual(self.service.available_update(IP_A), notice)
+        return path
+
+    def test_withdrawal_and_expiry_refresh_cached_offer_without_changing_manual_check(self):
+        self.stage(current='25.2-50130')
+        armed = self.service.available_update(IP_A)
+        active_path = urlsplit(ET.fromstring(armed).get('ManifestURL')).path
+        self.assertNotEqual(self.update_http(IP_A, active_path.replace('manifest.', 'recovery.'))[0], 200)
+        self.manager.cancel_controller(A)
+        self.service.tick()
+        notice = self.service.available_update(IP_A)
+        clear_path = self.assert_clear_manifest(notice)
+        self.assertNotEqual(clear_path, active_path)
+        manual = self.check(current='25.2-50130')
+        manual_path = urlsplit(manual.get('ManifestURL')).path
+        self.assertNotEqual(manual_path, clear_path)
+        self.assertEqual(self.update_http(IP_A, clear_path)[0], 200)
+        self.assertEqual(self.update_http(IP_A, manual_path)[0], 200)
+        self.manager.arm_controller(A, current_version='25.2-50130')
+        self.assertEqual(self.update_http(IP_A, clear_path)[0], 410)
+        self.service.tick()
+        expiry = self.manager.status(A)['expires_at']
+        with patch.object(self.manager, 'clock', return_value=expiry + 1):
+            self.service.tick()
+            after = self.service.available_update(IP_A)
+            self.assertNotEqual(self.assert_clear_manifest(after), clear_path)
+            self.assertEqual(self.update_http(IP_A, clear_path)[0], 410)
+            # Simulate losing the in-memory notice cache on bridge restart.
+            self.service.clear_tokens.clear()
+            self.assert_clear_manifest(self.service.available_update(IP_A))
+        self.assertEqual(self.backend.calls, [])
+
+    def test_replacing_offer_with_review_only_file_clears_label_after_version_observed(self):
+        self.stage(current='25.2-50130')
+        self.assertTrue(self.service.available_update(IP_A))
+        self.manager.stage_controller(A, self.package, arm=False)
+        self.service.tick()
+        self.assertEqual(self.service.available_update(IP_A), '')
+        self.service.observe(IP_A, 'Sonos/25.2-50130 (CR100)')
+        self.service.tick()
+        self.assert_clear_manifest(self.service.available_update(IP_A))
+        self.assertIsNone(self.manager.selection(A))
 
     def test_controller_player_begin_rejects_wrong_source_url_flags_options_and_hidden_udn(self):
         images = self.controller_player_offer()

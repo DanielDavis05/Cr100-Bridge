@@ -34,7 +34,7 @@ PERSONA_CONTROLLER = '24.1-00000'
 # Some stock builds append a letter to the version (Sonos/16.5-48010a (CR100)).
 _CONTROLLER_AGENT = re.compile(r'Sonos/(\d+\.\d+-\d+)[A-Za-z]?\s+\(CR100\)')
 _TOKEN = r'[A-Za-z0-9_-]{24,128}'
-_MANIFEST = re.compile(r'/updates/(controller|bridge)/(' + _TOKEN + r')/manifest\.upm\Z')
+_MANIFEST = re.compile(r'/updates/(controller|bridge)/(' + _TOKEN + r')/(manifest|recovery|clear)\.upm\Z')
 _PACKAGE = re.compile(r'/updates/controller/(' + _TOKEN + r')/([^/]+)/([^/]+)\Z')
 # Pre-4.3 controllers (e.g. 3.6 / 16.5-48010a) pass UpdateItem.UpdateURL
 # (.../begin) directly to /bin/upgrade, which appends default-1-2.upd.
@@ -52,6 +52,9 @@ class UpdateService:
         self.origin = origin.rstrip('/')
         self.lock = threading.RLock()
         self.offers, self.versions, self.generations, self.floors, self.availability = {}, {}, {}, {}, {}
+        # Separate from manual checks and their expiring download tokens.
+        # None marks a controller that has seen a live offer since the last clear.
+        self.clear_tokens = {}
         self.base_version = house.zp.PROFILE['sw']
         self.coordinator = BridgeUpdateCoordinator(self.bridge_completed,
             state_path=manager.storage / 'bridge.json', compatibility_valid=self.compatibility_valid,
@@ -137,7 +140,7 @@ class UpdateService:
         with self.lock:
             controllers = states.keys() | self.versions.keys() | self.floors.keys() | self.availability.keys()
         floors = {mac: self._advertised(mac) for mac in controllers}
-        availability = {mac: self._available_for_mac(mac) for mac in controllers}
+        availability = {mac: self._available_for_mac(mac, states.get(mac, {})) for mac in controllers}
         changed = []
         update_changed = []
         with self.lock:
@@ -215,18 +218,39 @@ class UpdateService:
         visible = {p.config.udn for address in addresses for p in self.house.devices(address)}
         return player is None or player in visible
 
-    def _available_for_mac(self, mac):
-        """Advertise an armed controller offer or an active recovery lease."""
+    def _available_for_mac(self, mac, state=None):
+        """Advertise a live offer, player recovery, or a cache-clearing manifest."""
         try:
             addresses = [address for address, paired in self.house.controller_addresses().items()
                          if paired == mac and self._mac(address) == mac]
             if not addresses:
                 return ''
             record = self.manager.compatibility_selection(mac)
-            if not record:
-                return ''
-            offer = dict(record, controller_version=self._current_controller(mac) or record.get('current_version'))
-            return self.update_item(offer)
+            if record:
+                with self.lock:
+                    self.clear_tokens[mac] = None
+                offer = dict(record, controller_version=self._current_controller(mac) or record.get('current_version'))
+                return self.update_item(offer)
+
+            # Empty topology events leave the CR100's last manifest cached.
+            # Send a stable, controller-specific URL until the next offer.
+            # Terminal receipts also cover a restart while an offer expired.
+            if state is None:
+                state = self.manager.status(mac)
+            with self.lock:
+                if mac not in self.clear_tokens and state.get('status') not in (
+                        'completed', 'cancelled', 'expired', 'failed'):
+                    return ''
+                current = self.versions.get(mac) or state.get('current_version')
+                # Older controllers fall back to UpdateItem.Version. Wait for
+                # their User-Agent rather than advertising a player version.
+                if not current:
+                    return ''
+                token = self.clear_tokens.get(mac)
+                if not token:
+                    token = self.clear_tokens[mac] = secrets.token_urlsafe(24)
+            return self.update_item(dict(kind='none', token=token, controller_version=current),
+                                    manifest_name='clear')
         except (OSError, ValueError):
             return ''
 
@@ -308,7 +332,7 @@ class UpdateService:
                 raise UpdateError('This no-update check expired or its selection changed.', 410)
         return offer
 
-    def update_item(self, offer):
+    def update_item(self, offer, *, manifest_name='manifest'):
         kind = 'controller' if offer['kind'] in ('none', 'controller-recovery') else offer['kind']
         token = offer['token']
         version = self.version if kind == 'controller' else offer['target_version']
@@ -318,10 +342,14 @@ class UpdateService:
         if offer['kind'] != 'controller':
             version = offer.get('controller_version') or version
         version_tuple(version)
+        # A completed controller still needs its original token for player
+        # recovery, but reusing the old manifest URL skips the fetch entirely.
+        if offer['kind'] == 'controller-recovery':
+            manifest_name = 'recovery'
         root = '%s/updates/%s/%s' % (self.origin, kind, token)
         return ('<UpdateItem xmlns="urn:schemas-rinconnetworks-com:update-1-0" Type="Software" '
-                'Version="%s" UpdateURL="%s/begin" DownloadSize="0" ManifestURL="%s/manifest.upm"/>'
-                % (html.escape(version), root, root))
+                'Version="%s" UpdateURL="%s/begin" DownloadSize="0" ManifestURL="%s/%s.upm"/>'
+                % (html.escape(version), root, root, manifest_name))
 
     def manifest(self, mac, offer):
         # Model 2 is an explicit, armed controller package selection only.
@@ -488,7 +516,19 @@ class UpdateService:
                 return 503, b'No online registration service', 'text/plain', {}
             match = _MANIFEST.fullmatch(path)
             if match:
-                offer = self._offer(mac, match[1], match[2], compatibility=True)
+                kind, token, name = match.groups()
+                if name != 'manifest' and kind != 'controller':
+                    raise UpdateError('Unknown update manifest.', 404)
+                if name == 'clear':
+                    with self.lock:
+                        valid = self.clear_tokens.get(mac) == token
+                    if not valid or self.manager.compatibility_selection(mac):
+                        raise UpdateError('This update notice is no longer current.', 410)
+                    offer = dict(kind='none', token=token)
+                else:
+                    offer = self._offer(mac, kind, token, compatibility=True)
+                    if name == 'recovery' and offer['kind'] != 'controller-recovery':
+                        raise UpdateError('No active recovery.', 410)
                 if offer['kind'] == 'controller-recovery':
                     self.coordinator.retry_compatibility(mac)
                 return 200, self.manifest(mac, offer), 'text/xml; charset=utf-8', {}

@@ -177,8 +177,17 @@ deadline; cancellation, rearming or replacement invalidates it at every phase.
 Controller-scoped ZoneGroupTopology notifications provide that recovery item in
 `AvailableSoftwareUpdate`, including the first notification after boot. The
 native recovery waits for this event before fetching its saved manifest. The
-same event advertises armed offers. A staged file awaiting review leaves this
-field empty. A notice alone does not open a popup.
+same event advertises armed offers. Recovery uses a distinct manifest URL
+under the original token so the controller fetches the player-only manifest.
+The original URL also remains valid for pending recovery.
+
+An empty event leaves the CR100's previous update cached. When an offer is
+cancelled, expires, fails or is replaced by a file awaiting review, the bridge
+advertises a fresh no-update manifest to that controller. The URL stays stable
+across repeated notifications and reconnects until the next offer or bridge
+restart. It uses the controller's known version, omits model 2 and authorizes
+no download or player session. Manual checks have independent URLs. Staging
+a file alone never advertises an install. A notice alone does not open a popup.
 
 Installed v2 controllers can also select virtual players while planning a
 controller update. Their exact active controller token authorizes no-op player
