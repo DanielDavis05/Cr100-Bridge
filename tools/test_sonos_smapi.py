@@ -468,6 +468,39 @@ class RegistryAndSpotifyModeTests(unittest.TestCase):
         event.set.assert_not_called()
         self.assertEqual(event.wait.call_count, 5)
 
+    @patch.dict(os.environ)
+    def test_empty_account_list_retries_same_speaker_until_populated(self):
+        config = {'sonos_smapi': {'enabled': True, 'host': 'speaker'}}
+        event = Mock()
+        event.wait.return_value = False
+        ctx = ServiceContext(Path('/tmp/cfg.json'), '127.0.0.1', quiet, lambda: (), reload_event=event)
+        with patch('sonos_smapi.threading.Thread') as thread:
+            self.assertEqual(build_forwarded_services(config, ctx, discover=lambda host: []), [])
+            thread.return_value.start.assert_called_once()
+            task = thread.call_args.kwargs
+        with patch('sonos_smapi.discover_sonos_services',
+                   side_effect=[TimeoutError(), [], self._discovered()]) as probe:
+            task['target'](*task['args'])
+            self.assertEqual([c.args for c in probe.call_args_list], [('speaker',)] * 3)
+            event.set.assert_called_once()
+            self.assertEqual(os.environ[sonos_smapi._RECOVERED_HOST], 'speaker')
+        event.reset_mock()
+        with patch('sonos_smapi.discover_sonos_services', return_value=[]) as probe:
+            task['target'](*task['args'])
+            self.assertEqual(probe.call_count, 5)
+            event.set.assert_not_called()
+            event.wait.return_value = True
+            task['target'](*task['args'])
+            self.assertEqual(probe.call_count, 5)
+
+    def test_controller_id_collisions_and_exhaustion(self):
+        allocate = sonos_smapi.controller_service_ids
+        reserved = sonos_smapi.RESERVED_SERVICE_IDS | {241}
+        ids = allocate([335, 80, 95, 96], 160, reserved)
+        self.assertEqual(ids, {80: 242, 95: 255, 96: 1, 335: 243})
+        self.assertEqual(ids, allocate(reversed(ids), 160, reserved))
+        self.assertEqual(allocate([12], 260, range(1, 256)), {})
+
     def test_service_identity_survives_other_account_changes(self):
         config = {'sonos_smapi': {'enabled': True, 'host': 'speaker', 'base_port': 0}}
         ctx = ServiceContext(Path('/tmp/cfg.json'), '127.0.0.1', quiet, lambda: ())
@@ -563,7 +596,7 @@ class RegistryAndSpotifyModeTests(unittest.TestCase):
         try:
             self.assertEqual([s.name for s in services], ['Plex', 'Sonos Radio'])
             self.assertEqual([s.upstream_service_id for s in services], [212, 303])
-            self.assertEqual([s.service_id for s in services], [260 + 212, 260 + 303])
+            self.assertEqual([s.service_id for s in services], [117, 208])
         finally:
             for s in services:
                 s.close()

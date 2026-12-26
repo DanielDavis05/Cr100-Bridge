@@ -37,7 +37,7 @@ from smapi_service import SmapiFault, SmapiService, text
 
 SPOTIFY_UPSTREAM_ID = 12
 DEFAULT_BASE_PORT = 8410
-DEFAULT_BASE_SERVICE_ID = 260
+DEFAULT_BASE_SERVICE_ID = 160
 RESERVED_SERVICE_IDS = frozenset((240, 244, 254))
 POLL_INTERVAL = 300
 PAGE_LIMIT = 50
@@ -324,6 +324,25 @@ def retry_discovery(config, backends, log, reload_event):
             # would start at the same three unreachable speakers every time.
             os.environ[_RECOVERED_HOST] = found[0]
             log({'event': 'sonos-smapi-discovery-recovered'})
+            reload_event.set()
+            return
+
+
+def retry_empty_accounts(host, log, reload_event):
+    """A speaker can answer during boot before its household accounts arrive."""
+    # Stay on the selected household. An empty but successful response is
+    # also valid for a household without services, so never reload on empty.
+    for delay in (15, 30, 60, 120, 300):
+        if reload_event.wait(delay):
+            return
+        try:
+            accounts = discover_sonos_services(host)
+        except Exception as error:
+            log({'event': 'sonos-smapi-account-retry-failed', 'error': type(error).__name__})
+            continue
+        if accounts:
+            os.environ[_RECOVERED_HOST] = host
+            log({'event': 'sonos-smapi-accounts-recovered'})
             reload_event.set()
             return
 
@@ -1083,6 +1102,22 @@ def spotify_mode(config):
     return mode
 
 
+def controller_service_ids(upstream_ids, base, reserved):
+    """Fit (id * 256 + 7) in the CR100's 16-bit service type."""
+    # Allocate before filtering disabled or expired accounts. Resolve collisions
+    # in numeric order so discovery order and enable switches cannot move IDs.
+    taken = set(reserved)
+    result = {}
+    for sid in sorted(set(upstream_ids)):
+        for offset in range(255):
+            candidate = 1 + (base + sid - 1 + offset) % 255
+            if candidate not in taken:
+                result[sid] = candidate
+                taken.add(candidate)
+                break
+    return result
+
+
 def build_forwarded_services(
     config,
     context,
@@ -1116,6 +1151,11 @@ def build_forwarded_services(
                              args=(config, context.backends, context.log, context.reload_event)).start()
         return []
     speaker_ip, source, discovered = household
+    if not discovered and context.reload_event is not None:
+        context.log({'event': 'sonos-smapi-empty-accounts', 'source': source})
+        threading.Thread(target=retry_empty_accounts, name='smapi-accounts',
+                         args=(speaker_ip, context.log, context.reload_event), daemon=True).start()
+        return []
 
     disabled = {int(sid) for sid in (smapi_settings.get('disabled_services') or []) if str(sid).isdecimal()}
     selected = []
@@ -1139,6 +1179,8 @@ def build_forwarded_services(
     base_id = int(smapi_settings.get('base_service_id', DEFAULT_BASE_SERVICE_ID))
     base_port = int(smapi_settings.get('base_port', DEFAULT_BASE_PORT))
 
+    ids = controller_service_ids((int(e['id']) for e in discovered), base_id, allocated_ids)
+
     def slot(base, sid, reserved):
         # Index into the complete space of available slots, independent of
         # which other household accounts are installed, enabled or expired.
@@ -1152,8 +1194,8 @@ def build_forwarded_services(
     try:
         for entry, display_name in selected:
             sid = int(entry['id'])
-            virtual_id = slot(base_id, sid, allocated_ids)
-            if not 1 <= virtual_id <= 65535:
+            virtual_id = ids.get(sid)
+            if virtual_id is None:
                 context.log({'event': 'sonos-smapi-invalid-id', 'upstream_id': sid})
                 continue
             port = slot(base_port, sid, allocated_ports) if base_port else 0

@@ -138,6 +138,19 @@ Check `uptime` and the speaker response times before suspecting load.
 - Check that the speaker is available under **Speakers** and that the CR100's
   **Rooms shown** selection includes the room.
 
+## Forwarded Sonos services are missing from Music
+
+Check that forwarding is enabled and the Sonos app shows an active account.
+Look for `sonos-smapi-registered` in the bridge log. The CR100 uses a 16-bit
+service type, calculated as the advertised ID times 256 plus 7. Earlier dev
+builds assigned IDs above 255. Update the bridge if the logged `virtual_id`
+exceeds 255 and let the controller discover the updated service list. The
+upstream ID can still exceed 255. Playback uses the original Sonos account.
+
+If a speaker returns an empty account list at startup, the bridge checks that
+same speaker up to five more times and reloads when accounts appear. Look for
+`sonos-smapi-empty-accounts` and `sonos-smapi-accounts-recovered`.
+
 ## Artwork from a local server
 
 The bridge can fetch covers from Plex and other servers on private IPv4 and
