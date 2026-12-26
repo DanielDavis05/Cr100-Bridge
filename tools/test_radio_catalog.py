@@ -1,4 +1,6 @@
 import copy
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
@@ -143,6 +145,52 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(item.metadata['show_id'], 'p17')
         self.assertEqual(item.metadata['station_image'], 'canonical.jpg')
         self.assertEqual(item.metadata['current_song'], 'Song')
+
+    def test_changed_profile_clears_previous_track_art_across_repeat_registration(self):
+        def handler(path, query):
+            if path.endswith('Describe.ashx'):
+                return [dict(element='station', guide_id='s1', name='Jazz', current_song='New song',
+                             current_artist='New artist', current_album_art=None, current_track='New show')]
+            return [station(1, playing='Old artist - Old song', playing_image='old.jpg',
+                            current_song='Old song', current_artist='Old artist',
+                            current_album='Old album', current_track='Old show')]
+        catalog, _ = self.make(handler)
+        catalog.children('music')
+        for _ in range(2):
+            item = catalog.metadata('station:s1')
+            self.assertEqual((item.artist, item.album, item.image),
+                             ('New artist', '', 'https://images.test/s1.jpg'))
+            self.assertEqual(item.metadata['program'], 'New show')
+            self.assertEqual(item.metadata['song_image'], '')
+            self.assertNotIn('playing_image', item.metadata)
+            self.assertNotIn('playing', item.metadata)
+
+    def test_refresh_isolates_inflight_directory_view_and_registered_metadata(self):
+        entered, release = threading.Event(), threading.Event()
+        def handler(path, query):
+            if path.endswith('Describe.ashx'): return []
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(release.wait(4))
+                return [station(1, 'Old Jazz'), station(2, 'Removed station')]
+            return [station(1, 'New Jazz')]
+        catalog, calls = self.make(handler)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            stale = pool.submit(catalog.children, 'music')
+            try:
+                self.assertTrue(entered.wait(1))
+                catalog.store.refresh()
+                current = pool.submit(catalog.children, 'music')
+                self.assertEqual([row.title for row in current.result(timeout=2)], ['New Jazz'])
+            finally:
+                release.set()
+            self.assertEqual(len(stale.result(timeout=2)), 2)
+        self.assertEqual([row.title for row in catalog.children('music')], ['New Jazz'])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(catalog.metadata('station:s1').title, 'New Jazz')
+        from radiotime import RadioTimeError
+        with self.assertRaises(RadioTimeError):
+            catalog.metadata('station:s2')
 
     def test_zip_saved_location_wins_and_customs_need_no_network(self):
         def handler(path, query):

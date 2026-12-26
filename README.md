@@ -86,6 +86,7 @@ This will be released separately.
 
 ## Help and further setup
 
+- [Dev update notes for December 26, 2026](docs/releases/2026-12-26-dev.md) cover playback, alarms, settings and update recovery.
 - [Health checks](docs/guides/health-checks.md) and [troubleshooting](docs/guides/troubleshooting.md) for pairing, radio, and speaker issues.
 - [Deploying, updating, and rolling back](docs/guides/deploying.md) for the bridge software on the Pi.
 - [Radio](docs/features/RADIO.md), [third-party speaker playback](docs/features/NON-SONOS-PLAYBACK.md), and [Home Assistant device controls](docs/features/SMART-DEVICES.md) for optional features.

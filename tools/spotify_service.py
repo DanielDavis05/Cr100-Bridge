@@ -8,12 +8,10 @@ service. Request logging deliberately excludes SOAP headers and credentials.
 from __future__ import annotations
 
 import collections
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from concurrent.futures import Future
-from functools import wraps
+from functools import cache, wraps
 import hashlib
-import io
-import json
 import re
 import threading
 import time
@@ -21,7 +19,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit
 
-from smapi_service import SmapiService, collection, text
+from smapi_service import ART_BYTES, IssuedItems, SmapiService, artwork_jpeg, collection, text
 from spotify_client import SpotifyError
 from spotify_playback import owns, resolve_playback
 from spotify_menu import (ALIAS_PREFIX, FeatureLocked, LOCK_MESSAGE, menu_for_controller,
@@ -41,8 +39,6 @@ CACHE_LIMIT = 128
 NODE_LIMIT = 4000
 SCOPED_CONTEXT_LIMIT = 16000
 ART_LIMIT = 128
-ART_BYTES = 4 * 1024 * 1024
-ART_PIXELS = 16_000_000
 IMAGE_HOSTS = frozenset(('i.scdn.co', 'mosaic.scdn.co', 'image-cdn-ak.spotifycdn.com',
                          'image-cdn-fa.spotifycdn.com'))
 
@@ -64,13 +60,16 @@ def _account_bound(method):
     def call(self, *args, **kwargs):
         if hasattr(self.request, 'grant'):
             return method(self, *args, **kwargs)
-        self.request.grant = self.sync_grant()
+        with self.lock:
+            self.request.grant = self.sync_grant()
+            self.request.catalog_version = self.catalog_version
         try:
             result = method(self, *args, **kwargs)
             self.sync_grant()
             return result
         finally:
             del self.request.grant
+            del self.request.catalog_version
     return call
 
 
@@ -87,10 +86,11 @@ class SpotifyService(SmapiService):
         self.folder_provider = folder_provider
         self.playback_policy = playback_policy
         self.on_locked = on_locked
-        self.issued_contexts = collections.OrderedDict()
+        self.issued_contexts = IssuedItems()
         self.lock = threading.RLock()
         self.cache = collections.OrderedDict()
         self.search_snapshots = collections.OrderedDict()
+        self.search_continuations = collections.OrderedDict()
         self.search_flights = {}
         self.catalog_version = 1
         self.images = collections.OrderedDict()
@@ -121,7 +121,6 @@ class SpotifyService(SmapiService):
                 self._grant = active
                 self.invalidate_catalog()
                 self.issued_contexts.clear()
-                self.search_flights.clear()
                 self.images.clear()
                 self.image_sources.clear()
                 self.nodes.clear()
@@ -134,6 +133,8 @@ class SpotifyService(SmapiService):
     def _check_grant(self):
         if getattr(self.request, 'grant', self._grant) != self._grant:
             raise CatalogueError('Spotify sign-in changed. Reopen Spotify from the Music menu.')
+        if getattr(self.request, 'catalog_version', self.catalog_version) != self.catalog_version:
+            raise CatalogueError('The Spotify catalog changed. Reopen Spotify from the Music menu.')
 
     def descriptor(self):
         values = super().descriptor()
@@ -153,28 +154,71 @@ class SpotifyService(SmapiService):
     def playback_policy_for(self, uri, metadata=''):
         return self.playback_policy if self.owns(uri, metadata) else None
 
-    @_account_bound
     def resolve_playback(self, uri, metadata='', controller_ip=None):
-        if self.menu_settings is None:
-            return resolve_playback(uri, metadata, service_id=self.service_id)
-        contexts = set()
+        result, revalidate = self.prepare_playback(uri, metadata, controller_ip)
+        revalidate()
+        return result
+
+    def prepare_playback(self, uri, metadata='', controller_ip=None):
+        """Resolve the selection once and retain its controller and menu route."""
+        address = controller_ip if controller_ip is not None else getattr(self.request, 'address', None)
+        preview = getattr(self.request, 'preview', None) if controller_ip is None else None
+        entry = None
+
+        @contextmanager
+        def playback_request():
+            with self.request_context(address, preview):
+                try:
+                    yield
+                except (LookupError, CatalogueError) as error:
+                    # Use the player's safe UPnP fault path. FeatureLocked is
+                    # already a ValueError and must remain identifiable.
+                    raise ValueError(str(error)) from None
+
+        @cache  # The URI and DIDL id/res can repeat the same alias in this request.
         def decode(value):
-            try:
-                entry, raw = self._resolve_scope(value)
-            except (LookupError, CatalogueError) as error:
-                # Player transports map ValueError to a safe UPnP fault. Menu
-                # refresh/unavailable-folder errors must use that same path.
-                # FeatureLocked is already a ValueError and stays identifiable.
-                raise ValueError(str(error)) from None
-            contexts.add(entry['id'])
+            nonlocal entry
+            current, raw = self._resolve_scope(value)
+            if entry is not None and current['id'] != entry['id']:
+                raise ValueError('Playback metadata has inconsistent menu context.')
+            entry = current
             if not ID.fullmatch(raw):
                 raise ValueError('This menu item cannot be played.')
             return raw
-        with self.request_context(controller_ip) if controller_ip is not None else nullcontext():
-            result = resolve_playback(uri, metadata, service_id=self.service_id, item_decoder=decode)
-            if len(contexts) != 1:
-                raise ValueError('Playback metadata has inconsistent menu context.')
-            return result
+
+        with playback_request():
+            if self._closed:
+                raise ValueError('Music service is closed.')
+            client, service_id = self.client, self.service_id
+            caller = self.caller()[1]
+            with self.lock:
+                grant = self.sync_grant()
+                version = self.catalog_version
+            if grant is None:
+                raise ValueError('Sign in to Spotify before playing this item.')
+            result = resolve_playback(uri, metadata, service_id=service_id,
+                                      item_decoder=decode if self.menu_settings is not None else None)
+            folders = self.folder_provider if entry and entry['kind'] == 'folder' else None
+            revision = getattr(folders, 'revision', None)
+
+        def revalidate():
+            with playback_request():
+                if (self._closed or self.client is not client or self.service_id != service_id
+                        or self.caller()[1] != caller or (self.menu_settings is None) != (entry is None)):
+                    raise ValueError('Spotify or controller changed. Reopen Spotify from the Music menu.')
+                if entry is not None:
+                    current = self._entry(entry['id'])
+                    if current['kind'] != entry['kind'] or current['target'] != entry['target']:
+                        raise ValueError('This menu item changed. Refresh Spotify from the Music menu.')
+                    if current['kind'] == 'folder' and (self.folder_provider is not folders
+                                                       or getattr(folders, 'revision', None) != revision):
+                        raise ValueError('This folder changed. Refresh Spotify from the Music menu.')
+                    if result[0] != self._entry_target(current) and not self._was_issued(current, result[0]):
+                        raise ValueError('This cached menu item is unavailable. Refresh Spotify from the Music menu.')
+                if self.sync_grant() != grant or self.catalog_version != version:
+                    raise ValueError('Spotify changed. Reopen Spotify from the Music menu.')
+
+        return result, revalidate
 
     def start(self):
         with self._lifecycle_lock:
@@ -241,10 +285,7 @@ class SpotifyService(SmapiService):
         key = self._context_key(entry, raw)
         with self.lock:
             self._check_grant()
-            self.issued_contexts[key] = None
-            self.issued_contexts.move_to_end(key)
-            while len(self.issued_contexts) > SCOPED_CONTEXT_LIMIT:
-                self.issued_contexts.popitem(last=False)
+            self.issued_contexts.remember(key, None, SCOPED_CONTEXT_LIMIT)
 
     def _was_issued(self, entry, raw):
         key = self._context_key(entry, raw)
@@ -589,7 +630,10 @@ class SpotifyService(SmapiService):
         if len(term) > 500:
             raise CatalogueError('Search text is too long.')
         nodes = self._search_snapshot(category, term, refresh=index == 0)
-        return self._page(nodes[index:index + count], index, len(nodes), 'searchResult')
+        # node() exposes the metadata cache to callers. Keep those dictionaries
+        # independent of the pinned search window.
+        page = [dict(node) for node in nodes[index:index + count]]
+        return self._page(page, index, len(nodes), 'searchResult')
 
     @_account_bound
     def _search_snapshot(self, category, term, refresh=True):
@@ -602,65 +646,86 @@ class SpotifyService(SmapiService):
         refine their search to find items outside the first 50 Spotify slots.
         """
         key = (category, term)
+        caller_key = (self.caller()[1], key)
+        owner = False
         with self.lock:
             self._check_grant()
-            hit = self.search_snapshots.get(key)
-            # A continuation page keeps the original snapshot even if the TTL
-            # elapsed while the user was reading it. A new search at index 0
-            # can refresh the window after five minutes.
-            if hit and (not refresh or time.monotonic() - hit[0] < SEARCH_SNAPSHOT_TTL):
-                self.search_snapshots.move_to_end(key)
-                return hit[1]
-            future = self.search_flights.get(key)
-            owner = future is None
-            if owner:
-                future = Future()
-                self.search_flights[key] = future
+            if not refresh:
+                # Never splice a newer ordering into an evicted or cold page.
+                future = self.search_continuations.get(caller_key)
+                if future is None:
+                    raise CatalogueError('These search results expired. Search again.')
+            else:
+                hit = self.search_snapshots.get(key)
+                if hit and time.monotonic() - hit[0] < SEARCH_SNAPSHOT_TTL:
+                    self.search_snapshots.move_to_end(key)
+                    future = hit[1]
+                else:
+                    future = self.search_flights.get(key)
+                    if future is None:
+                        owner = True
+                        future = self.search_flights[key] = Future()
+                # Pin even a pending result so overlapping ranges see the same
+                # ordering. A refresh replaces only this caller's reference.
+                self.search_continuations[caller_key] = future
+            self.search_continuations.move_to_end(caller_key)
+            while len(self.search_continuations) > SEARCH_SNAPSHOT_LIMIT:
+                self.search_continuations.popitem(last=False)
         if not owner:
             return future.result()
         try:
-            nodes, seen, offset, pages, raw_count = [], set(), 0, 0, 0
-            for _ in range(SEARCH_WINDOW // SEARCH_LIMIT):
-                data = self._get('/search', {'q': term, 'type': SEARCH[category],
-                                             'offset': offset, 'limit': SEARCH_LIMIT})
-                page = data.get(category)
-                items = page.get('items') if isinstance(page, dict) else None
-                if not isinstance(items, list):
-                    raise CatalogueError('Spotify could not return these search results.')
-                pages += 1
-                items = items[:min(SEARCH_LIMIT, SEARCH_WINDOW - raw_count)]
-                raw_count += len(items)
-                for item in items:
-                    try:
-                        node = self._node(item, SEARCH[category])
-                    except (CatalogueError, AttributeError, TypeError, ValueError, OverflowError):
-                        continue
-                    if node['id'] not in seen:
-                        seen.add(node['id'])
-                        nodes.append(node)
-                # Neither the provider's total nor next URL is trusted as a
-                # global item count or a URL to fetch. Follow fixed API offsets
-                # only while the provider says there is a next page.
-                if not items or not page.get('next') or raw_count >= SEARCH_WINDOW:
-                    break
-                offset += len(items)
+            snapshot = self._load_search_window(category, term)
             with self.lock:
                 self._check_grant()
-                self.search_snapshots[key] = (time.monotonic(), nodes)
+                self.search_snapshots[key] = (time.monotonic(), future)
                 self.search_snapshots.move_to_end(key)
                 while len(self.search_snapshots) > SEARCH_SNAPSHOT_LIMIT:
                     self.search_snapshots.popitem(last=False)
-            self.log({'event': 'spotify-search-window', 'category': category,
-                      'api_pages': pages, 'raw_slots': raw_count, 'results': len(nodes)})
-            future.set_result(nodes)
-            return nodes
+                del self.search_flights[key]
         except BaseException as error:
-            future.set_exception(error)
-            raise
-        finally:
+            # Remove this flight before waking waiters so a retry can start
+            # immediately, even if the previous failure is still unwinding.
             with self.lock:
                 if self.search_flights.get(key) is future:
-                    self.search_flights.pop(key, None)
+                    del self.search_flights[key]
+                for caller, pending in list(self.search_continuations.items()):
+                    if pending is future:
+                        del self.search_continuations[caller]
+            future.set_exception(error)
+            raise
+        future.set_result(snapshot)
+        return snapshot
+
+    def _load_search_window(self, category, term):
+        nodes, seen, offset, pages, raw_count = [], set(), 0, 0, 0
+        for _ in range(SEARCH_WINDOW // SEARCH_LIMIT):
+            data = self._get('/search', {'q': term, 'type': SEARCH[category],
+                                         'offset': offset, 'limit': SEARCH_LIMIT})
+            page = data.get(category)
+            items = page.get('items') if isinstance(page, dict) else None
+            if not isinstance(items, list):
+                raise CatalogueError('Spotify could not return these search results.')
+            pages += 1
+            items = items[:min(SEARCH_LIMIT, SEARCH_WINDOW - raw_count)]
+            raw_count += len(items)
+            for item in items:
+                try:
+                    node = self._node(item, SEARCH[category])
+                except (CatalogueError, AttributeError, TypeError, ValueError, OverflowError):
+                    continue
+                if node['id'] not in seen:
+                    seen.add(node['id'])
+                    nodes.append(node)
+            # Neither the provider's total nor next URL is trusted as a
+            # global item count or a URL to fetch. Follow fixed API offsets
+            # only while the provider says there is a next page.
+            if not items or not page.get('next') or raw_count >= SEARCH_WINDOW:
+                break
+            offset += len(items)
+        snapshot = tuple(nodes)
+        self.log({'event': 'spotify-search-window', 'category': category,
+                  'api_pages': pages, 'raw_slots': raw_count, 'results': len(snapshot)})
+        return snapshot
 
     def invalidate_catalog(self):
         """Explicitly invalidate controller caches after a catalogue mutation."""
@@ -668,6 +733,8 @@ class SpotifyService(SmapiService):
             self.catalog_version += 1
             self.cache.clear()
             self.search_snapshots.clear()
+            self.search_continuations.clear()
+            self.search_flights.clear()
 
     @_account_bound
     def dispatch(self, method, args):
@@ -675,15 +742,12 @@ class SpotifyService(SmapiService):
             # A clock-based version invalidates active native search caches
             # while they are being filled. Reads leave this sequence stable;
             # explicit catalogue mutations may call invalidate_catalog().
-            with self.lock:
-                version = str(self.catalog_version)
-                if self._grant and self._grant != 'fixed':
-                    # Controller versions must also change across a player restart.
-                    version = str(int.from_bytes(hashlib.sha256((self._grant + version).encode()).digest()[:4], 'big'))
+            context = ()
             if self.menu_settings is not None:
                 revision = self.folder_provider.revision if self.folder_provider is not None else ''
-                content = json.dumps([self._menu(), revision, version], sort_keys=True, separators=(',', ':'))
-                version = str(int.from_bytes(hashlib.sha256(content.encode()).digest()[:4], 'big'))
+                context = (self.caller()[1], self._menu(), revision)
+            with self.lock:
+                version = self.issued_contexts.revision(self.catalog_version, self._grant, *context)
             return ('<getLastUpdateResult><catalog>%s</catalog><favorites>%s</favorites>'
                     '<pollInterval>%d</pollInterval></getLastUpdateResult>'
                     % (version, version, POLL_INTERVAL))
@@ -744,7 +808,6 @@ class SpotifyService(SmapiService):
         return '<%s>%s</%s>' % (tag, fields, tag) if wrap else fields
 
     def _fetch_art(self, source):
-        from PIL import Image
         if not self._image_url([{'url': source}]):
             raise ValueError('Unapproved image source')
         request = urllib.request.Request(source, headers={'User-Agent': 'CR100-Bridge/1.0'})
@@ -754,18 +817,7 @@ class SpotifyService(SmapiService):
             if int(response.headers.get('Content-Length') or 0) > ART_BYTES:
                 raise ValueError('Image too large')
             data = response.read(ART_BYTES + 1)
-        if len(data) > ART_BYTES:
-            raise ValueError('Image too large')
-        try:
-            with Image.open(io.BytesIO(data)) as picture:
-                if picture.width * picture.height > ART_PIXELS:
-                    raise ValueError('Image dimensions too large')
-                picture.thumbnail((200, 200))
-                output = io.BytesIO()
-                picture.convert('RGB').save(output, 'JPEG', quality=85, progressive=False)
-        except Image.DecompressionBombError:
-            raise ValueError('Image dimensions too large') from None
-        return output.getvalue()
+        return artwork_jpeg(data)
 
     def handle_get(self, request):
         match = re.fullmatch(r'/art/([a-f0-9]{24})\.jpg', urlsplit(request.path).path)

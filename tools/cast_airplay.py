@@ -20,6 +20,7 @@ import time
 import xml.etree.ElementTree as ET
 
 from cast_stream import SAMPLE_RATE
+from stream_workers import terminate_child
 
 DEFAULT_BASE_PORT = 7000
 DEFAULT_UDP_BASE = 6001
@@ -246,6 +247,7 @@ class ShairportMetadataParser:
         self._buf = bytearray()
         self._in_bundle = False
         self._bundle = {}
+        self._client_ip = ''
 
     def feed(self, data):
         if not data:
@@ -289,18 +291,27 @@ class ShairportMetadataParser:
         text = payload.decode('utf-8', errors='replace').strip() if payload else ''
 
         if kind == 'ssnc':
+            if code in ('conn', 'clip') and text:
+                if self._client_ip and text != self._client_ip:
+                    # An interrupted sender may never send mden or disc.
+                    self._in_bundle = False
+                    self._bundle.clear()
+                self._client_ip = text
             if code == 'conn':
                 self.on_event('client_connect', {'ip': text} if text else {})
             elif code == 'disc':
-                self._in_bundle = False
-                self._bundle.clear()
+                if not text or text == self._client_ip or not self._client_ip:
+                    self._client_ip = ''
+                    self._in_bundle = False
+                    self._bundle.clear()
                 self.on_event('session_end', {'ip': text} if text else {})
             elif code == 'abeg':
                 self.on_event('active_start', {})
             elif code == 'aend':
                 self.on_event('active_end', {})
             elif code == 'pbeg':
-                self.on_event('play_start', {})
+                # AirPlay 1 can send clip before pbeg without a conn event.
+                self.on_event('play_start', {'ip': self._client_ip} if self._client_ip else {})
             elif code == 'pend':
                 self._in_bundle = False
                 self._bundle.clear()
@@ -320,7 +331,7 @@ class ShairportMetadataParser:
                     bundle = dict(self._bundle)
                     self._bundle.clear()
                     self.on_event('metadata', bundle)
-            elif code == 'PICT' and payload:
+            elif code == 'PICT':
                 self.on_event('artwork', {'data': payload})
             elif code == 'prgr' and text:
                 progress = self._parse_progress(text)
@@ -497,23 +508,7 @@ class AirPlayInstance:
 
     @staticmethod
     def _terminate(proc):
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=1)
-        except (OSError, ProcessLookupError):
-            pass
-        finally:
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe:
-                    try:
-                        pipe.close()
-                    except OSError:
-                        pass
+        terminate_child(proc, grace=2, pipes=('stdout', 'stderr'))
 
     def _supervise_loop(self):
         delay = RESTART_FIRST

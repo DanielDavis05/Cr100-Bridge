@@ -43,6 +43,20 @@ all encodings for that track, the bridge can fall back to one finite Connect
 track. A lost acknowledgement never triggers that fallback. An ordinary HA
 room without a verified local Sonos endpoint keeps its available HA controls.
 
+Before removing a track the bridge checks the page seen by that controller
+against the current queue. Direct Sonos and Home Assistant rooms with a
+verified native endpoint also send the speaker's queue revision with the
+removal. Home Assistant's ordinary removal service only accepts a position.
+The bridge blocks competing edits to the same group while it reads the queue
+again and submits that position. An external app can still change the queue
+between the final check and the call.
+If the bridge reports a changed queue, browse it again before retrying.
+
+For native queue replacements the bridge checks the old tracks and the new
+selection before removing anything. An interrupted operation may leave the
+staged tracks in the queue if it cannot safely undo the addition. Check the
+visible queue before adding the same selection again.
+
 The bridge reads the speaker's play mode again at the end of the queue.
 An unknown mode blocks continuation. A stopped player showing row one at
 zero after finishing the last song can be reporting a normal Sonos rewind.

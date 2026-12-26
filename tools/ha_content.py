@@ -11,15 +11,16 @@ they are.
 from __future__ import annotations
 
 import dataclasses
-import html
-import re
 import threading
 import time
-from urllib.parse import quote, unquote
+import weakref
+from contextlib import contextmanager
+from urllib.parse import quote
 
+from backends import track_revision
 from content import (BROADCAST_CLASS, CACHE_TTL, PAGE_LIMIT, PLAIN_SCHEMES, RADIO_PREFIX, TRACK_CLASS, ContentError,
                      ContentSource, Node, derived_id)
-from sonos_queue_art import SonosQueueArt
+from sonos_queue_art import SonosQueueArt, queue_target
 from room_capabilities import RoomBinding
 
 QUEUE_TTL = 2.0           # the CR100 asks for Q:0 metadata many times in a row
@@ -55,7 +56,8 @@ CONTAINER_CLASS = {'album': 'object.container.album.musicAlbum', 'artist': 'obje
 
 def guess(object_id):
     """(media_content_id, media_content_type) from the shape of a Sonos ID alone."""
-    if object_id.startswith('FV:2/'): return object_id, 'favorite_item_id'
+    # FV:2/ also contains derived IDs for playlists and other HA favorites.
+    # Only the favorites listing knows the corresponding media ID and type.
     if object_id.startswith('SQ:'): return object_id, 'playlist'
     if object_id.startswith('A:'):
         category, _, rest = object_id[2:].partition('/')
@@ -70,6 +72,13 @@ class GenericNode(Node):
     owner: str = ''
 
 
+@dataclasses.dataclass(frozen=True)
+class HAQueueRevision:
+    """Identity of an HA queue page, including its group and registry bindings."""
+    source: tuple
+    revision: int
+
+
 class Content(ContentSource):
     """The household's content, browsed through any Sonos room's media_player entity
     (the room key is its entity_id)."""
@@ -77,14 +86,17 @@ class Content(ContentSource):
     def __init__(self, ha, art=None, log=print, binding=None):
         super().__init__(art, log)
         self.ha = ha
+        self.library_locks = weakref.WeakValueDictionary()
         self.queue_locks = {}
+        self.queue_writers = {}   # physical leader -> writer count, or None during positional removal
+        self.queue_generations = {}
         self.signatures = {}
         self.revisions = {}
         self.watches = {}
         self.closed = False
         self.on_queue_change = None
         self.binding = binding or (lambda entity: RoomBinding())
-        self.queue_art = SonosQueueArt(ha, log) if art else None
+        self.queue_art = SonosQueueArt(ha, log, binding=self.binding) if art else None
 
     # --- Home Assistant -------------------------------------------------------------
     def browse_ha(self, entity, ha_id=None, ha_type=None):
@@ -129,27 +141,94 @@ class Content(ContentSource):
                 if until > time.monotonic(): self.watch_queue(entity, until)
 
     def queue_page(self, key, start, count, *, fresh=False):
-        nodes = self.queue(key, refresh=fresh)
+        nodes, revision = self._queue_snapshot(key, fresh)
         if self.binding(key).is_sonos and not fresh: self.watch_queue(key, time.monotonic() + 60)
-        return nodes[start:start + min(count or PAGE_LIMIT, PAGE_LIMIT)], len(nodes), None
+        return nodes[start:start + min(count or PAGE_LIMIT, PAGE_LIMIT)], len(nodes), revision
 
     def queue(self, entity, refresh=False):
         """The room's queue as Q:0/<n> items (1-based, as the CR100 numbers tracks)."""
+        return self._queue_snapshot(entity, refresh)[0]
+
+    def queue_changed(self, key):
+        with self.lock:
+            self.queue_generations[key] = self.queue_generations.get(key, 0) + 1
+            super().queue_changed(key)
+
+    def _queue_source(self, entity):
+        target = queue_target(self.ha, self.binding, entity)
+        if not target: raise ContentError(720, 'Cannot verify the Home Assistant queue coordinator')
+        return (*target, getattr(self.ha, 'connection_generation', None),
+                self.queue_generations.get(entity, 0), self.queue_generations.get(target[0], 0))
+
+    @contextmanager
+    def queue_write(self, entity, *, positional=False):
+        """Only index-based removal needs exclusive access. Never wait under the cache lock."""
+        with self.lock:
+            leader = self._queue_source(entity)[0]
+            writers = self.queue_writers.get(leader, 0)
+            if self.closed or writers is None or (positional and writers):
+                raise ContentError(720, 'The Home Assistant queue is busy. Refresh and try again.')
+            self.queue_writers[leader] = None if positional else writers + 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                if positional or self.queue_writers[leader] == 1:
+                    del self.queue_writers[leader]
+                else:
+                    self.queue_writers[leader] -= 1
+                if leader != entity:
+                    self.queue_changed(leader)
+
+    def checked_queue_row(self, entity, number, expected, *, refresh=False):
+        """Check the controller's snapshot again at the point of a positional write."""
+        if refresh:
+            self._queue_snapshot(entity, True)
+        with self.lock:
+            current = HAQueueRevision(self._queue_source(entity), self.revisions.get(entity, 0))
+            rows = self.signatures.get(entity, ())
+            if self.closed or current != expected or not 1 <= number <= len(rows):
+                raise ContentError(720, 'The Home Assistant queue changed. Refresh and try again.')
+            return len(rows), rows[number - 1]
+
+    def _queue_snapshot(self, entity, refresh):
         provider = getattr(self, 'queue_provider', None)
-        entries = provider(entity) if callable(provider) else None
-        if entries is not None:   # a bridge-owned queue (non-Sonos player)
+        snapshot = provider(entity) if callable(provider) else None
+        if snapshot is not None:   # a bridge-owned queue (non-Sonos player)
+            entries, revision = snapshot
             return [Node('Q:0/%d' % number, 'Q:0', entry.title, entry.ref, 'track', False, TRACK_CLASS,
                          uri=entry.ref, artist=entry.artist, album=entry.album, thumbnail=entry.art)
-                    for number, entry in enumerate(entries, 1)]
-        if not self.binding(entity).is_sonos:
-            raise ContentError(720, 'Native queue browsing is unavailable for this Home Assistant player')
+                    for number, entry in enumerate(entries, 1)], revision
         with self.lock:
-            if self.closed and refresh: return []
             lock = self.queue_locks.setdefault(entity, threading.Lock())
         with lock:
-            nodes = self.cached((entity, 'Q:0'), QUEUE_TTL)
-            if nodes is None or refresh: nodes = self.read_queue(entity)
-        return nodes
+            for _ in range(2):
+                with self.lock:
+                    if self.closed: return [], None
+                    source = self._queue_source(entity)
+                    cached = None if refresh else self.cached((entity, 'Q:0'), QUEUE_TTL)
+                    if cached and cached[0] == source:
+                        return cached[1], HAQueueRevision(source, self.revisions.get(entity, 0))
+                try:
+                    nodes = self.read_queue(source[0])
+                except ContentError:
+                    with self.lock:
+                        if not self.closed and source != self._queue_source(entity): continue
+                    raise
+                signature = tuple((n.uri, n.title, n.artist, n.album) for n in nodes)
+                with self.lock:
+                    if self.closed: return [], None
+                    if source != self._queue_source(entity): continue
+                    changed = self.signatures.get(entity, signature) != signature
+                    self.signatures[entity] = signature
+                    if changed: self.revisions[entity] = self.revisions.get(entity, 0) + 1
+                    self.store((entity, 'Q:0'), (source, nodes))
+                    revision = HAQueueRevision(source, self.revisions.get(entity, 0))
+                    break
+            else:
+                raise ContentError(720, 'Queue changed during Browse')
+        if changed and self.on_queue_change and not self.closed: self.on_queue_change(entity)
+        return nodes, revision
 
     def read_queue(self, entity):
         try:
@@ -157,33 +236,28 @@ class Content(ContentSource):
         except Exception as error:
             self.log({'event': 'queue-failed', 'entity': entity, 'error': str(error)})
             raise ContentError(720, 'Cannot process the request: %s' % error) from error
-        tracks = response.get(entity) or next(iter(response.values()), None) or []
-        nodes = [Node('Q:0/%d' % number, 'Q:0', track.get('media_title') or '', track.get('media_content_id'), 'track',
-                      False, TRACK_CLASS, uri=track.get('media_content_id') or '',
-                      artist=track.get('media_artist') or '', album=track.get('media_album_name') or '',
-                      thumbnail=next((track[k] for k in ('thumbnail', 'media_image_url', 'album_art_uri')
-                                      if isinstance(track.get(k), str) and track[k]), ''))
-                 for number, track in enumerate(tracks, 1)]
-        signature = tuple((n.uri, n.title, n.artist, n.album) for n in nodes)
-        with self.lock:
-            changed = self.signatures.get(entity, signature) != signature
-            self.signatures[entity] = signature
-            if changed: self.revisions[entity] = self.revisions.get(entity, 0) + 1
-            self.store((entity, 'Q:0'), nodes)
-        if changed and self.on_queue_change and not self.closed: self.on_queue_change(entity)
-        return nodes
+        tracks = response.get(entity) if isinstance(response, dict) else None
+        if not isinstance(tracks, list) or not all(isinstance(track, dict) for track in tracks):
+            raise ContentError(720, 'Cannot verify the Home Assistant queue')
+        return [Node('Q:0/%d' % number, 'Q:0', track.get('media_title') or '', track.get('media_content_id'), 'track',
+                     False, TRACK_CLASS, uri=track.get('media_content_id') or '',
+                     artist=track.get('media_artist') or '', album=track.get('media_album_name') or '',
+                     thumbnail=next((track[k] for k in ('thumbnail', 'media_image_url', 'album_art_uri')
+                                     if isinstance(track.get(k), str) and track[k]), ''))
+                for number, track in enumerate(tracks, 1)]
 
     def decorate_queue(self, entity, nodes, start):
         """Recover artwork only for rows being returned, including hover metadata."""
-        if not self.queue_art or not nodes or all(node.thumbnail for node in nodes): return nodes
+        if not self.queue_art or not nodes: return nodes
         if not self.binding(entity).is_sonos: return nodes   # bridge queue rows carry their own art
         # Current-track proxy art changes as playback advances. Keep it out of
         # the cached queue nodes so a later hover cannot inherit another track's
         # image. Native page results have their own URI-validated helper cache.
         nodes = [dataclasses.replace(node) for node in nodes]
-        pictures = self.queue_art.lookup(entity, [node.uri for node in nodes], start)
-        for index, picture in pictures.items():
-            if not nodes[index].thumbnail: nodes[index].thumbnail = picture
+        if not all(node.thumbnail for node in nodes):
+            pictures = self.queue_art.lookup(entity, [node.uri for node in nodes], start)
+            for index, picture in pictures.items():
+                if not nodes[index].thumbnail: nodes[index].thumbnail = picture
         # A current-track HA proxy is useful when the native endpoint is absent,
         # but never put the playing track's image on other queue entries.
         attributes = (self.ha.state(entity).get('attributes') or {})
@@ -194,6 +268,13 @@ class Content(ContentSource):
         if current_uri != node.uri or not current_uri: return nodes
         picture = attributes.get('entity_picture')
         if not node.thumbnail and isinstance(picture, str): node.thumbnail = picture
+        if node.thumbnail and (node.thumbnail == picture or '/api/media_player_proxy/' in node.thumbnail):
+            node.art_revision = track_revision('%s:%s' % (entity, current_uri),
+                                               attributes.get('media_title') or node.title,
+                                               attributes.get('media_artist') or attributes.get('media_album_artist')
+                                               or node.artist,
+                                               attributes.get('media_album_name') or node.album,
+                                               attributes.get('media_duration'))
         return nodes
 
     def node_from(self, parent, child, favourite=False, scope=None):
@@ -230,69 +311,81 @@ class Content(ContentSource):
             if node.object_id not in seen: seen.add(node.object_id); nodes.append(node)
         return nodes
 
-    def lookup(self, object_id):
+    def library_scope(self, entity):
+        """Sonos rooms in one HA config entry share a catalog. Other trees belong to one player."""
+        binding = self.binding(entity)
+        if binding.is_sonos and binding.group_key:
+            return 'sonos', binding.group_key
+        return 'entity', entity, binding.platform, binding.group_key, binding.device_id, binding.native_id
+
+    def lookup(self, object_id, scope):
         """(media_content_id, media_content_type) to browse for a container ID."""
         if object_id in TOP and TOP[object_id][2] is not None: return TOP[object_id][2:]
-        with self.lock: node = self.nodes.get(object_id)
+        with self.lock: node = self.nodes.get((scope, object_id))
         if node and node.container: return node.ref, node.kind
         found = guess(object_id)
-        if found and found[1] != 'favorite_item_id': return found
+        if found: return found
         raise ContentError(701, 'No such object: %s' % object_id)
 
     def page(self, entity, object_id, start, count):
-        nodes = self._children(entity, object_id)
-        page = nodes[start:start + min(count or PAGE_LIMIT, PAGE_LIMIT)]
-        if object_id != 'Q:0':
-            for node in page: self.register(node)
-        return page, len(nodes)
+        limit = min(count or PAGE_LIMIT, PAGE_LIMIT)
+        nodes = self._children(entity, object_id, start, limit)
+        return nodes[start:start + limit], len(nodes)
 
     def children(self, entity, object_id):
         """Direct callers can open the first page without going through Browse."""
-        nodes = self._children(entity, object_id)
-        if object_id != 'Q:0':
-            for node in nodes[:PAGE_LIMIT]: self.register(node)
-        return nodes
+        return self._children(entity, object_id, 0, PAGE_LIMIT)
 
-    def _children(self, entity, object_id):
+    def _children(self, entity, object_id, start=0, count=0):
         if object_id == 'Q:0': return self.queue(entity)
-        if not self.binding(entity).is_sonos:
-            return self.generic_children(entity, object_id)
-        nodes = self.cached(object_id, CACHE_TTL)
-        if nodes is not None: return nodes
-        if object_id == 'AI:': nodes = []
-        elif object_id == 'FV:2': nodes = self.favourites(entity)
-        else:
-            ha_id, ha_type = self.lookup(object_id)
-            result = self.browse_ha(entity, ha_id, ha_type)
-            nodes = [self.node_from(object_id, child) for child in result.get('children') or []]
-        self.store(object_id, nodes)
-        return nodes
-
-    def generic_children(self, entity, object_id):
-        """HA's opaque browse tree, without inventing Sonos catalog categories."""
-        if object_id == 'AI:': return []
-        key = ('ha-browser', entity, object_id)
-        nodes = self.cached(key, CACHE_TTL)
-        if nodes is not None: return nodes
+        scope = self.library_scope(entity)
+        key = scope, object_id
         with self.lock:
-            node = self.nodes.get(object_id)
+            lock = self.library_locks.setdefault(key, threading.Lock())
+        # Coalesce identical reads only. The lock expires with the last caller.
+        with lock:
+            nodes = self.cached(key, CACHE_TTL)
+            fresh = nodes is None
+            if fresh: nodes = self._read_children(entity, object_id, scope)
+            with self.lock:
+                if self.closed or self.library_scope(entity) != scope:
+                    raise ContentError(720, 'Media source changed during Browse')
+                if fresh:
+                    if object_id == 'FV:2':
+                        # Each HA response is the whole favorites list, including deletions.
+                        for old_key, old in list(self.nodes.items()):
+                            if old_key[0] == scope and old.parent_id == object_id:
+                                self._forget_uri(scope, old)
+                                del self.nodes[old_key]
+                    self.store(key, nodes)
+                for node in nodes[start:start + count]: self.register(node, scope)
+            return nodes
+
+    def _read_children(self, entity, object_id, scope):
+        if object_id == 'AI:': return []
+        if self.binding(entity).is_sonos:
+            if object_id == 'FV:2': return self.favourites(entity)
+            ha_id, ha_type = self.lookup(object_id, scope)
+            result = self.browse_ha(entity, ha_id, ha_type)
+            return [self.node_from(object_id, child) for child in result.get('children') or []]
+
+        # HA's opaque browse tree, without inventing Sonos catalog categories.
+        with self.lock: node = self.nodes.get((scope, object_id))
         if object_id != 'A:' and (not isinstance(node, GenericNode) or node.owner != entity or not node.container):
             raise ContentError(701, 'This player has no such media collection')
         result = self.browse_ha(entity) if object_id == 'A:' else self.browse_ha(entity, node.ref, node.kind)
-        nodes = [self.node_from(object_id, child, scope=entity) for child in result.get('children') or []]
-        self.store(key, nodes)
-        return nodes
+        return [self.node_from(object_id, child, scope=entity) for child in result.get('children') or []]
 
     # --- CR100 side -------------------------------------------------------------------
     def metadata(self, entity, object_id):
+        scope = self.library_scope(entity)
         if not self.binding(entity).is_sonos and not object_id.startswith('Q:'):
             if object_id == 'AI:':
                 return Node('AI:', '0', 'Line-In', None, None, True, 'object.container', child_count=0)
             if object_id == 'A:':
                 return Node('A:', '0', 'Home Assistant Media', None, None, True, 'object.container',
-                            child_count=len(self.generic_children(entity, object_id)))
-            with self.lock:
-                node = self.nodes.get(object_id)
+                            child_count=len(self._children(entity, object_id)))
+            with self.lock: node = self.nodes.get((scope, object_id))
             if isinstance(node, GenericNode) and node.owner == entity: return node
             raise ContentError(701, 'This player has no such media collection')
         if object_id in TOP:
@@ -302,25 +395,35 @@ class Content(ContentSource):
         if object_id.startswith('Q:0/'):
             for node in self.queue(entity):
                 if node.object_id == object_id: return node
-        with self.lock: node = self.nodes.get(object_id)
-        if node: return node
+        elif object_id.startswith('FV:2/'):
+            for node in self._children(entity, 'FV:2'):
+                if node.object_id == object_id: return node
+        else:
+            with self.lock: node = self.nodes.get((scope, object_id))
+            if node: return node
         raise ContentError(701, 'No such object: %s' % object_id)
 
-    def resolve(self, uri, metadata=''):
-        """The Node the CR100 means by a URI (and its DIDL) it was given, or None."""
-        candidates = []
-        match = re.search(r'<(?:item|container)\b[^>]*?\bid="([^"]*)"', metadata or '')
-        if match: candidates.append(html.unescape(match.group(1)))
-        if uri.startswith('x-rincon-playlist:') and '#' in uri: candidates.append(uri.split('#', 1)[1])
-        if uri.startswith(RADIO_PREFIX): candidates.append(unquote(uri[len(RADIO_PREFIX):]))
-        with self.lock:
-            if uri in self.by_uri: candidates.append(self.by_uri[uri])
-            for object_id in candidates:
-                if object_id in self.nodes: return self.nodes[object_id]
-        # Not in the registry (bridge restarted since the CR100 browsed it): a track's own URI
-        # plays as it is; a Sonos ID's shape still says what it is.
+    def resolve_for(self, key, uri, metadata=''):
+        return self.resolve(uri, metadata, key=key)
+
+    def resolve(self, uri, metadata='', *, key=None):
+        """Use the same library as Browse, including a configured shared library."""
+        if key is None:
+            # Legacy direct callers without a room can only use an unambiguous registry.
+            with self.lock: scopes = {scope for scope, _ in self.nodes if scope is not None}
+            scope = next(iter(scopes)) if len(scopes) == 1 else None
+        else:
+            scope = self.library_scope(key)
+        node, candidates = self.registered_item(uri, metadata, scope)
+        if node and (key is None or node.parent_id != 'FV:2'): return node
         if uri.startswith(PLAIN_SCHEMES): return Node(uri, '', '', uri, 'music', False, TRACK_CLASS, uri=uri)
+        if key is not None and not self.binding(key).is_sonos: return None
         for object_id in candidates:
+            if key is not None and object_id.startswith('FV:2/'):
+                # Rebuild the original mapping after LRU eviction or restart. Never
+                # send a derived FV:2 ID to HA as a native favorite_item_id.
+                try: return self.metadata(key, object_id)
+                except ContentError: return None
             found = guess(object_id)
-            if found: return Node(object_id, '', '', found[0], found[1], found[1] != 'favorite_item_id', '')
+            if found: return Node(object_id, '', '', found[0], found[1], True, '')
         return None

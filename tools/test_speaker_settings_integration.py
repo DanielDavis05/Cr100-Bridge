@@ -60,7 +60,9 @@ class SettingsIntegration(unittest.TestCase):
             log=lambda _: None, port=0, backends=[backend], refs=refs, music_service=services)
         self.addCleanup(house.close)
         backend.settings.refresh()
-        self.assertTrue(wait_for(lambda: 'bass' in house.players[1].state.backend.operation_capabilities()))
+        # Member EQ and the coordinator's timer come from separate reads.
+        self.assertTrue(wait_for(lambda: {'bass', 'sleep_timer'} <=
+                                 house.players[1].state.backend.operation_capabilities()))
         services.start()
         house.start('127.0.0.1', ssdp=False)
         return SimpleNamespace(fake=fake, leader=leader, member=member, backend=backend,
@@ -104,6 +106,22 @@ class SettingsIntegration(unittest.TestCase):
                     self.assertEqual(f.ha.calls, [])
                     generic = self.rows(f.settings, self.rows(f.settings, 'root')['Generic'])
                     self.assertEqual(list(generic), ['No supported speaker settings available'])
+
+    def test_ha_cancel_checks_native_generation_when_no_event_arrives(self):
+        f = self.setup_backend('ha')
+        start = self.choice(f, 'Member', 'Sleep timer', 'Sleep after 15 minutes')
+        self.assertEqual(smapi(f.settings, 'createItem', {'favorite': start})[0], 200)
+        cancel = self.choice(f, 'Member', 'Sleep timer', 'Cancel sleep timer')
+        with f.backend.settings.refresh_lock:
+            # A different controller replaces the timer between polls. HA
+            # does not subscribe to the coordinator's AVTransport events.
+            f.leader.do_ConfigureSleepTimer({'NewSleepTimerDuration': '0:30:00'})
+            deadline, writes = f.leader.sleep_deadline, self.writes(f.leader)
+            self.assertEqual(smapi(f.settings, 'createItem', {'favorite': cancel})[0], 500)
+            self.assertEqual(f.leader.sleep_deadline, deadline)
+            self.assertEqual(self.writes(f.leader), writes)
+            self.assertEqual(self.writes(f.member), [])
+            self.assertEqual(f.ha.calls, [])
 
     def test_accounts_coexist_and_fixed_mode_rejects_cached_eq_action(self):
         f = self.setup_backend('sonos')

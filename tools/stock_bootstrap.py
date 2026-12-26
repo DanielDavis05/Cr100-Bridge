@@ -198,17 +198,18 @@ class BootstrapManager:
                 self.records = {}
         self.interrupted = {mac: dict(record) for mac, record in self.records.items()
                             if record.get("status") in ACTIVE}
+        # Keep the original records for fixture cleanup. Room recovery updates
+        # terminal records, including when it succeeds on the first attempt.
+        for mac in self.interrupted:
+            record = self.records[mac]
+            launch = bool(record.get("flash_launch_sent"))
+            record["status"] = "uncertain" if launch else "failed"
+            record["message"] = ("Bridge restarted after the flash launch; inspect the controller before retrying."
+                                 if launch else "Bridge restarted during bootstrap; start a new session.")
+            record["can_cancel"] = False
+        changed = bool(self.interrupted)
         recovered = self._attempt_recovery(timeout=3)
-        changed = False
-        for record in self.records.values():
-            if record.get("status") in ACTIVE:
-                launch = bool(record.get("flash_launch_sent"))
-                record["status"] = "uncertain" if launch else "failed"
-                record["message"] = ("Bridge restarted after the flash launch; inspect the controller before retrying."
-                                     if launch else "Bridge restarted during bootstrap; start a new session.")
-                record["can_cancel"] = False
-                changed = True
-        if recovered or changed:
+        if changed and not recovered:
             self._save()
 
     def _attempt_recovery(self, *, timeout: float = 8) -> bool:

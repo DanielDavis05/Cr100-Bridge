@@ -1,4 +1,5 @@
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import unittest
 from urllib.parse import parse_qs, urlsplit
@@ -60,6 +61,42 @@ class ClientTests(unittest.TestCase):
         for thread in threads:
             thread.join(2)
         self.assertEqual(len(calls), 1)
+
+    def test_clear_detaches_old_flight_and_old_reply_cannot_replace_new_cache(self):
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def transport(url, **kwargs):
+            calls.append(url)
+            if len(calls) == 1:
+                entered.set()
+                self.assertTrue(release.wait(4))
+                return {'body': [{'text': 'old'}]}
+            return {'body': [{'text': 'new'}]}
+        client = RadioTimeClient(transport, min_request_interval=0)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            stale = pool.submit(client.browse)
+            try:
+                self.assertTrue(entered.wait(1))
+                client.clear_cache()
+                current = pool.submit(client.browse)
+                self.assertEqual(current.result(timeout=2).body[0]['text'], 'new')
+            finally:
+                release.set()
+            self.assertEqual(stale.result(timeout=2).body[0]['text'], 'old')
+        self.assertEqual(client.browse().body[0]['text'], 'new')
+        self.assertEqual(len(calls), 2)
+
+    def test_new_track_drops_raw_and_derived_art_but_retains_station_identity(self):
+        first = merge_metadata({'playing': 'Artist - Song', 'playing_image': 'first.jpg',
+                                'current_track': 'Old program', 'name': 'Station', 'logo': 'logo.jpg'})
+        second = merge_metadata(first, {'current_song': 'Second', 'current_artist': 'Artist',
+                                        'current_album_art': None, 'current_track': 'New program'})
+        self.assertEqual((second['song_title'], second['song_artist'], second['program']),
+                         ('Second', 'Artist', 'New program'))
+        self.assertEqual((second['station_name'], second['artwork']), ('Station', 'logo.jpg'))
+        self.assertNotIn('playing_image', second)
+        self.assertNotIn('playing', second)
+        self.assertEqual(second['song_image'], '')
 
     def test_navigation_is_public_and_host_scoped(self):
         client, calls = self.client()

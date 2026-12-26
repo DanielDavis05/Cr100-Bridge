@@ -36,6 +36,7 @@ HVAC_ACTION_LABELS = {
 }
 CLIMATE_TARGET_TEMP = 1
 CLIMATE_TARGET_RANGE = 2
+CLIMATE_TARGETS = {'single': 'temperature', 'low': 'target_temp_low', 'high': 'target_temp_high'}
 CLIMATE_FAN_MODE = 8
 CLIMATE_TURN_OFF = 128
 CLIMATE_TURN_ON = 256
@@ -91,6 +92,45 @@ def snap_tenths(tenths, min_tenths, max_tenths, step_tenths):
     steps = _signed_round((tenths - min_tenths) / step_tenths)
     snapped = min_tenths + steps * step_tenths
     return max(min_tenths, min(max_tenths, snapped))
+
+
+@dataclass(frozen=True)
+class ClimateTargetSpec:
+    """The setpoint controls and constraints for one thermostat mode, in tenths."""
+    mode: str
+    fields: tuple
+    minimum: int
+    maximum: int
+    step: int
+    unit: str
+    gap: int
+
+    def resolve(self, reported, edits=None):
+        """Apply edits in gesture order, keeping the unedited limit when possible."""
+        edits = edits or {}
+        if any(key not in self.fields or type(value) is not int for key, value in edits.items()):
+            raise ValueError('Setpoint does not match the current thermostat controls')
+        if not self.fields: return {}
+        def snap(value):
+            return snap_tenths(value, self.minimum, self.maximum, self.step)
+        default = snap(200 if self.unit == 'C' else 680)
+        if 'single' in self.fields:
+            value = edits.get('single', reported['single'])
+            if value is None and self.mode in ('heat', 'cool'):
+                value = reported['low' if self.mode == 'heat' else 'high']
+            return {'single': default if value is None else snap(value)}
+        low, high = reported['low'], reported['high']
+        if low is None:
+            low = max(self.minimum, min(default, (high if high is not None else self.maximum) - self.gap))
+        if high is None: high = min(self.maximum, low + self.gap)
+        for key, value in edits.items():
+            if key == 'low':
+                high = max(self.minimum + self.gap, high)
+                low = min(snap(value), high - self.gap)
+            else:
+                low = min(self.maximum - self.gap, low)
+                high = max(snap(value), low + self.gap)
+        return {'low': low, 'high': high}
 
 
 def format_tenths(tenths):
@@ -188,7 +228,7 @@ def unavailable_row():
 
 
 class SmartCatalogue:
-    def __init__(self, snapshot, states, previous=None):
+    def __init__(self, snapshot, states, previous=None, *, config=None):
         self.registry = snapshot or {}
         self.registry_entities = _records(self.registry.get('entities'), 'entity_id')
         self.devices = _records(self.registry.get('devices'), 'id')
@@ -196,16 +236,19 @@ class SmartCatalogue:
         self.floors = _records(self.registry.get('floors'), 'floor_id')
         self.states = states or {}
         if not isinstance(self.states, dict): self.states = _records(self.states, 'entity_id')
-        self.entities = {}
+        self.entities, candidates = {}, set()
         for entity_id, entry in self.registry_entities.items():
             domain = entity_id.partition('.')[0]
             state = self.states.get(entity_id)
             if (not _ENTITY_ID.fullmatch(entity_id) or domain not in DOMAINS
                     or entry.get('disabled_by') or entry.get('hidden_by')
-                    or entry.get('entity_category') or not isinstance(state, dict)):
+                    or entry.get('entity_category')):
                 continue
             area_id = self._entry_area(entry)
             if area_id is None: continue
+            # Watch eligible registry entries before their first state arrives.
+            candidates.add(entity_id)
+            if not isinstance(state, dict): continue
             attributes = dict(state.get('attributes') or {})
             old = previous.entities.get(entity_id) if previous is not None else None
             # HA integrations may clear attributes while unavailable. Preserve
@@ -238,7 +281,7 @@ class SmartCatalogue:
                 if _number(attributes.get('percentage')) or isinstance(features, int) and features & 1:
                     level_kind = 'speed'
             elif domain == 'climate':
-                climate_meta = self._parse_climate(state, attributes, old)
+                climate_meta = self._parse_climate(state, attributes, old, config)
                 if climate_meta is None:
                     continue
                 level_kind = 'climate'
@@ -275,6 +318,7 @@ class SmartCatalogue:
                         if _ENTITY_ID.fullmatch(member) and member.startswith('light.')]
             referenced.update(children); pending.extend(children)
         self.referenced_entities = frozenset(referenced)
+        self.watched_entities = self.referenced_entities.union(candidates)
         area_entities = {}
         for entity_id, entity in self.entities.items():
             area_entities.setdefault(entity['area_id'], []).append(entity_id)
@@ -377,7 +421,7 @@ class SmartCatalogue:
         return any(entity['domain'] != 'climate' for entity in self.entities.values())
 
     @staticmethod
-    def _parse_climate(state, attributes, old=None):
+    def _parse_climate(state, attributes, old=None, config=None):
         raw_state = state.get('state', 'unknown')
         if raw_state not in (*HVAC_MODES, *UNAVAILABLE):
             return None
@@ -421,20 +465,36 @@ class SmartCatalogue:
         max_tenths = _signed_round(float(raw_max) * 10) if _number(raw_max) else (350 if unit == 'C' else 950)
         if min_tenths >= max_tenths:
             min_tenths, max_tenths = (70, 350) if unit == 'C' else (450, 950)
+        # A partial final step is not a selectable temperature. Round the
+        # deadband up to a whole step so clamping cannot invent a half step.
+        max_tenths -= (max_tenths - min_tenths) % step_tenths
+        points = {}
+        for field, attribute in CLIMATE_TARGETS.items():
+            raw = attributes.get(attribute)
+            points[field] = snap_tenths(_signed_round(raw * 10), min_tenths, max_tenths, step_tenths) \
+                if _number(raw) else None
+        fields = ()
+        if hvac_mode in ('heat', 'cool'):
+            fields = ('single',)
+        elif hvac_mode == 'heat_cool' or (hvac_mode == 'auto' and (
+                features & CLIMATE_TARGET_RANGE or (points['low'] is not None and points['high'] is not None))):
+            fields = ('low', 'high')
+        elif hvac_mode == 'auto' and (features & CLIMATE_TARGET_TEMP or points['single'] is not None):
+            fields = ('single',)
+        gap = 0
+        if 'low' in fields:
+            raw_gap = next((attributes[k] for k in ('target_temp_gap', 'min_temp_gap', 'deadband', 'min_deadband')
+                            if _number(attributes.get(k)) and attributes[k] > 0),
+                           (config or {}).get('climate_min_gap_' + unit.lower()))
+            if not _number(raw_gap) or raw_gap <= 0: raw_gap = 1 if unit == 'C' else 2
+            gap = max(1, math.ceil(raw_gap * 10 / step_tenths)) * step_tenths
+            if gap > max_tenths - min_tenths: fields = ()
+        spec = ClimateTargetSpec(hvac_mode, fields, min_tenths, max_tenths, step_tenths, unit, gap)
         current_temp = _signed_round(float(attributes['current_temperature']) * 10) \
             if _number(attributes.get('current_temperature')) else None
         current_humidity = _percentage(attributes.get('current_humidity'))
         raw_action = attributes.get('hvac_action')
         hvac_action = raw_action if isinstance(raw_action, str) and raw_action in HVAC_ACTION_LABELS else None
-        target_temp = snap_tenths(_signed_round(float(attributes['temperature']) * 10),
-                                  min_tenths, max_tenths, step_tenths) \
-            if _number(attributes.get('temperature')) else None
-        target_low = snap_tenths(_signed_round(float(attributes['target_temp_low']) * 10),
-                                 min_tenths, max_tenths, step_tenths) \
-            if _number(attributes.get('target_temp_low')) else None
-        target_high = snap_tenths(_signed_round(float(attributes['target_temp_high']) * 10),
-                                  min_tenths, max_tenths, step_tenths) \
-            if _number(attributes.get('target_temp_high')) else None
         fan_modes = []
         if features & CLIMATE_FAN_MODE and isinstance(attributes.get('fan_modes'), (list, tuple)):
             for fmode in attributes['fan_modes']:
@@ -442,9 +502,6 @@ class SmartCatalogue:
                     fan_modes.append(fmode)
         raw_fan = attributes.get('fan_mode')
         fan_mode = raw_fan if isinstance(raw_fan, str) and raw_fan in fan_modes else (fan_modes[0] if fan_modes else '')
-        raw_gap = next((attributes.get(k) for k in ('target_temp_gap', 'min_temp_gap', 'deadband', 'min_deadband')
-                        if _number(attributes.get(k)) and float(attributes.get(k)) > 0), None)
-        min_gap = max(step_tenths, _signed_round(float(raw_gap) * 10)) if raw_gap is not None else None
         return {
             'available': available,
             'hvac_mode': hvac_mode,
@@ -452,17 +509,10 @@ class SmartCatalogue:
             'hvac_action': hvac_action,
             'current_temp': current_temp,
             'current_humidity': current_humidity,
-            'target_temp': target_temp,
-            'target_low': target_low,
-            'target_high': target_high,
-            'min_tenths': min_tenths,
-            'max_tenths': max_tenths,
-            'step_tenths': step_tenths,
-            'unit': unit,
-            'features': features,
+            'target_spec': spec,
+            'setpoints': points,
             'fan_modes': tuple(fan_modes),
             'fan_mode': fan_mode,
-            'min_gap': min_gap,
         }
 
     def _member_closure(self, entity_id):
@@ -482,9 +532,8 @@ class SmartCatalogue:
         hvac_mode = entity['hvac_mode']
         hvac_action = entity['hvac_action']
         cur = entity['current_temp']
-        tgt = entity['target_temp']
-        low = entity['target_low']
-        high = entity['target_high']
+        points = entity['setpoints']
+        tgt, low, high = points['single'], points['low'], points['high']
         if not available:
             text = 'Unavailable'
             state_token = 'sdUnavailable'
@@ -503,10 +552,10 @@ class SmartCatalogue:
                 text = HVAC_MODE_LABELS[hvac_mode]
         elif hvac_mode in ('heat_cool', 'auto'):
             state_token = _climate_state_token(hvac_action, hvac_mode)
-            if low is not None and high is not None:
+            if 'low' in entity['target_spec'].fields and low is not None and high is not None:
                 span = f'{format_tenths(low)}–{format_tenths(high)}'
                 text = f'{format_tenths(cur)} ({span})' if cur is not None else span
-            elif tgt is not None:
+            elif 'single' in entity['target_spec'].fields and tgt is not None:
                 text = f'{format_tenths(cur)} ({format_tenths(tgt)})' if cur is not None else format_tenths(tgt)
             elif cur is not None:
                 text = f'{format_tenths(cur)} · {HVAC_MODE_LABELS[hvac_mode]}'
@@ -527,10 +576,8 @@ class SmartCatalogue:
         available = entity['available']
         hvac_mode = entity['hvac_mode']
         hvac_modes = entity['hvac_modes']
-        min_t, max_t, step_t, unit = entity['min_tenths'], entity['max_tenths'], entity['step_tenths'], entity['unit']
-        spec_tail = f'{min_t}:{max_t}:{step_t}:{unit}'
-        setpoint_struct = (min_t, max_t, step_t, unit)
-        default_temp = snap_tenths(200 if unit == 'C' else 680, min_t, max_t, step_t)
+        spec = entity['target_spec']
+        spec_tail = f'{spec.minimum}:{spec.maximum}:{spec.step}:{spec.unit}'
         mode_text = 'Unavailable' if not available else HVAC_MODE_LABELS.get(hvac_mode, 'Off')
         mode_token = _climate_mode_token(hvac_mode)
         rows = [
@@ -539,38 +586,14 @@ class SmartCatalogue:
                       state_token=mode_token, level_spec=f'{hvac_mode}:{",".join(hvac_modes)}',
                       structure=(hvac_mode, hvac_modes))
         ]
-        if hvac_mode in ('heat', 'cool'):
-            label = 'Heat to' if hvac_mode == 'heat' else 'Cool to'
-            st_token = 'sdHeat' if hvac_mode == 'heat' else 'sdCool'
-            val = entity['target_temp']
-            if val is None:
-                val = (entity['target_low'] if hvac_mode == 'heat' else entity['target_high']) or default_temp
+        for field, val in spec.resolve(entity['setpoints']).items():
+            cool = field == 'high' or hvac_mode == 'cool'
+            label = 'Cool to' if cool else 'Heat to'
+            token = _climate_mode_token(hvac_mode) if field == 'single' else ('sdCool' if cool else 'sdHeat')
             val_text = 'Unavailable' if not available else format_tenths(val)
-            rows.append(DeviceRow(f'SD:t:{entity_id}:single', label, f'{label}: {val_text}',
+            rows.append(DeviceRow(f'SD:t:{entity_id}:{field}', label, f'{label}: {val_text}',
                                   (entity_id,), 'climate', available, True, 'setpoint', val,
-                                  state_token=st_token, level_spec=f'{val}:{spec_tail}',
-                                  structure=setpoint_struct))
-        elif hvac_mode == 'heat_cool' or (hvac_mode == 'auto' and (
-                entity['features'] & CLIMATE_TARGET_RANGE or (entity['target_low'] is not None and entity['target_high'] is not None))):
-            low = entity['target_low'] if entity['target_low'] is not None else default_temp
-            high = entity['target_high'] if entity['target_high'] is not None else snap_tenths(low + (20 if unit == 'F' else 10), min_t, max_t, step_t)
-            low_text = 'Unavailable' if not available else format_tenths(low)
-            high_text = 'Unavailable' if not available else format_tenths(high)
-            rows.append(DeviceRow(f'SD:t:{entity_id}:low', 'Heat to', f'Heat to: {low_text}',
-                                  (entity_id,), 'climate', available, True, 'setpoint', low,
-                                  state_token='sdHeat', level_spec=f'{low}:{spec_tail}',
-                                  structure=setpoint_struct))
-            rows.append(DeviceRow(f'SD:t:{entity_id}:high', 'Cool to', f'Cool to: {high_text}',
-                                  (entity_id,), 'climate', available, True, 'setpoint', high,
-                                  state_token='sdCool', level_spec=f'{high}:{spec_tail}',
-                                  structure=setpoint_struct))
-        elif hvac_mode == 'auto' and (entity['features'] & CLIMATE_TARGET_TEMP or entity['target_temp'] is not None):
-            val = entity['target_temp'] if entity['target_temp'] is not None else default_temp
-            val_text = 'Unavailable' if not available else format_tenths(val)
-            rows.append(DeviceRow(f'SD:t:{entity_id}:single', 'Heat to', f'Heat to: {val_text}',
-                                  (entity_id,), 'climate', available, True, 'setpoint', val,
-                                  state_token='sdHeatCool', level_spec=f'{val}:{spec_tail}',
-                                  structure=setpoint_struct))
+                                  state_token=token, level_spec=f'{val}:{spec_tail}', structure=(spec,)))
         if entity['fan_modes']:
             fmode = entity['fan_mode']
             fan_text = 'Unavailable' if not available else fan_label(fmode)

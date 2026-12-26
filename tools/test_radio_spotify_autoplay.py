@@ -95,7 +95,7 @@ class RadioAutoplayCoexistence(unittest.TestCase):
                    'media_ref': {'provider': 'radio', 'content_id': 'station:s1'}, 'run_id': 'denied-selection'}
         handle = self.house.alarm_runtime.execute(PlaybackRequest('live', 'station:s1'), context)
         session = self.house.radio_playback.session(self.player.config.udn)
-        with patch.object(self.house.music_service, 'resolve_playback', side_effect=ValueError('Account is locked')):
+        with patch.object(self.house.music_service, 'prepare_playback', side_effect=ValueError('Account is locked')):
             status, body = soap(self.player, AVT, 'AVTransport', 'SetAVTransportURI',
                 '<InstanceID>0</InstanceID><CurrentURI>%s</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>'
                 % html.escape(self.wire()))

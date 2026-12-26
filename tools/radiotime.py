@@ -223,19 +223,26 @@ class RadioTimeClient:
             result = RadioResponse(head, body, url, ttl, lower_headers)
             if cache and ttl:
                 with self._lock:
-                    self._cache[url] = (self.clock() + ttl, copy.deepcopy(result))
-                    self._cache.move_to_end(url)
-                    while len(self._cache) > self.max_cache_entries:
-                        self._cache.popitem(last=False)
+                    # The event is the flight's identity. A refresh detaches
+                    # it even if another request for this URL starts at once.
+                    if self._flights.get(url) is flight:
+                        self._cache[url] = (self.clock() + ttl, copy.deepcopy(result))
+                        self._cache.move_to_end(url)
+                        while len(self._cache) > self.max_cache_entries:
+                            self._cache.popitem(last=False)
             return result
         finally:
             with self._lock:
-                self._flights.pop(url, None)
+                if self._flights.get(url) is flight:
+                    self._flights.pop(url)
                 flight.set()
 
     def clear_cache(self):
         with self._lock:
             self._cache.clear()
+            for flight in self._flights.values():
+                flight.set()
+            self._flights.clear()
 
     def browse(self, url='Browse.ashx', **params):
         return self.request(url, params)
@@ -448,10 +455,21 @@ class RadioTimeClient:
                     latlon='%s,%s' % (place['latitude'], place['longitude']))
 
 
+def song_fields(row):
+    title = row.get('current_song') or row.get('song_title') or ''
+    artist = row.get('current_artist') or row.get('song_artist') or ''
+    album = row.get('current_album') or row.get('song_album') or ''
+    playing = str(row.get('playing') or '')
+    if ' - ' in playing:
+        performer, song = playing.split(' - ', 1)
+        title, artist = title or song, artist or performer
+    return title, artist, album
+
+
 def merge_metadata(browse=None, profile=None, now_playing=None):
     """Preserve raw fields and add canonical fields; callers guard playback generation.
 
-    Missing/null profile fields must not erase a useful browse logo or song cover.
+    Missing/null fields preserve station data and covers for the same song.
     A caller with fresher stream metadata must reconcile identity before applying
     this snapshot; the public API may cache its view for a considerable interval.
     """
@@ -460,13 +478,22 @@ def merge_metadata(browse=None, profile=None, now_playing=None):
         if isinstance(source, RadioResponse):
             source = next((row for row in source.body if row.get('element') in ('station', 'show', 'topic')), {})
         if isinstance(source, dict):
+            if any(old and new and str(old).strip().casefold() != str(new).strip().casefold()
+                   for old, new in zip(song_fields(result), song_fields(source))):
+                # Remove both provider and derived keys. Otherwise a later
+                # partial profile can bring an older track's art back.
+                for key in ('playing', 'playing_image', 'current_song', 'current_artist', 'current_album',
+                            'current_album_art', 'song_title', 'song_artist', 'song_album', 'song_image',
+                            'artwork', 'program', 'current_track', 'current_show', 'current_host'):
+                    result.pop(key, None)
+            if any(key in source for key in ('current_track', 'program', 'current_show')):
+                for key in ('current_track', 'program', 'current_show'):
+                    result.pop(key, None)
             result.update({key: value for key, value in source.items() if value is not None and value != ''})
     result['station_name'] = result.get('name') or result.get('station_name') or result.get('text', '')
-    result['song_title'] = result.get('current_song') or result.get('song_title', '')
-    result['song_artist'] = result.get('current_artist') or result.get('song_artist', '')
-    result['song_album'] = result.get('current_album') or result.get('song_album', '')
+    result['song_title'], result['song_artist'], result['song_album'] = song_fields(result)
     result['station_image'] = result.get('logo') or result.get('station_image') or result.get('image', '')
     result['song_image'] = result.get('current_album_art') or result.get('playing_image') or result.get('song_image', '')
-    result['program'] = result.get('current_track') or result.get('program', '')
+    result['program'] = result.get('current_track') or result.get('current_show') or result.get('program', '')
     result['artwork'] = result['song_image'] or result['station_image']
     return result

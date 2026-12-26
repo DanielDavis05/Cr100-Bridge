@@ -114,6 +114,23 @@ class NetworkSelection(unittest.TestCase):
             changed = zoneplayers.reconcile_sonos_selection(path, backend, lambda _: None)
             self.assertTrue(zoneplayers.sonos_selection_changed(changed, backend, names, refs, slots))
 
+    def test_previous_household_snapshot_cannot_populate_new_host_preferences(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'config.json'
+            old = {'backend': 'sonos', 'sonos': {'hosts': 'old'}, 'rooms': []}
+            new = {'backend': 'sonos', 'sonos': {'hosts': ['new']}, 'rooms': []}
+            path.write_text(json.dumps(old))
+            def changed_host():
+                path.write_text(json.dumps(new))
+                return {TECHSERV: 'Former household'}, {}
+            backend = SimpleNamespace(hosts=['old'], selection_snapshot=changed_host)
+            self.assertEqual(zoneplayers.reconcile_sonos_selection(path, backend, lambda _: None), new)
+            self.assertEqual(json.loads(path.read_text()), new)
+            backend.hosts = ['new']
+            backend.selection_snapshot = lambda: ({BEDROOM: 'Bedroom'}, {})
+            result = zoneplayers.reconcile_sonos_selection(path, backend, lambda _: None)
+            self.assertEqual([room['id'] for room in result['rooms']], [BEDROOM[6:]])
+
     def test_discovery_cannot_overwrite_concurrent_user_edits(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'config.json'; path.write_text(json.dumps(config()))
@@ -200,7 +217,8 @@ class PhysicalRouting(unittest.TestCase):
         self.assertTrue(backend.ready.wait(5))
         self.assertTrue(wait_for(lambda: backend.speaker(TECHSERV[6:]).available is True))
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder)/'config.json'; path.write_text(json.dumps(config()))
+            path = Path(folder)/'config.json'
+            path.write_text(json.dumps({**config(), 'sonos': {'hosts': [techserv.base]}}))
             def load_house():
                 with patch.object(backends, 'load', return_value={'sonos': backend}):
                     names, refs, slots, _ = zoneplayers.load_rooms(path, lambda _: None)

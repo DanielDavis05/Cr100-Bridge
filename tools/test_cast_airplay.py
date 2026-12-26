@@ -5,17 +5,14 @@ import base64
 import http.client
 import io
 import json
-import os
 from pathlib import Path
 import re
 import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
-from unittest.mock import MagicMock
 
 from PIL import Image
 
@@ -108,22 +105,30 @@ class CastStreamTests(unittest.TestCase):
 
         # GET streams 44-byte WAV header + live PCM bytes pushed after connect + clean EOF
         sample_pcm = b'\x10\x00\x20\x00' * 100
-
-        def stream_and_finish():
-            time.sleep(0.05)
-            feed.write(sample_pcm)
-            time.sleep(0.08)
-            streamer.unregister(token)
-
-        threading.Thread(target=stream_and_finish, daemon=True).start()
         conn = http.client.HTTPConnection('127.0.0.1', streamer.port, timeout=3)
+        self.addCleanup(conn.close)
         conn.request('GET', f'/cast/{token}.wav')
-        resp = conn.getresponse()
-        body = resp.read()
+        with conn.getresponse() as resp:
+            self.assertEqual(resp.status, 200)
+            # The server subscribes at the live edge before sending the header.
+            # Keep the feed open until the entire sample has actually arrived.
+            self.assertEqual(resp.read(44), cast_stream.wav_header())
+            feed.write(sample_pcm)
+            audio = bytearray()
+            deadline = time.monotonic() + 3
+            while sample_pcm not in audio and time.monotonic() < deadline:
+                chunk = resp.read1(16384)
+                if not chunk:
+                    break
+                audio.extend(chunk)
+            streamer.unregister(token)
+            audio.extend(resp.read())
         conn.close()
-        self.assertEqual(resp.status, 200)
-        self.assertTrue(body.startswith(cast_stream.wav_header()))
-        self.assertEqual(body[44:44 + len(sample_pcm)], sample_pcm)
+        before, sample, after = audio.partition(sample_pcm)
+        self.assertEqual(sample, sample_pcm)
+        for silence in (before, after):
+            self.assertEqual(len(silence) % cast_stream.FRAME_BYTES, 0)
+            self.assertFalse(any(silence))
 
         # Cover art JPEG serving
         art_url = streamer.put_art('abc123', b'\xff\xd8\xff\xd9')
@@ -728,12 +733,12 @@ class CastPlaybackHomeAssistantTests(unittest.TestCase):
         cast.on_event('media_player.bose', 'session_end', {})
         self.assertTrue(_wait_until(lambda: any(service == 'turn_off' for service, _, _ in ha.calls)))
 
-    def test_ha_speaker_restores_previous_playing_stream_on_session_end(self):
+    def _ha_stream(self, initial_state='playing', **attrs):
         zp = zoneplayers.load_peer_module(zoneplayers.DEFAULT_PEER_DIR)
         zoneplayers.configure_profile(zp)
         ha = fake_ha.FakeHA([{
             'entity_id': 'media_player.bose',
-            'state': 'playing',
+            'state': initial_state,
             'attributes': {
                 'friendly_name': 'Bose Den',
                 'supported_features': 1 | 2 | 4 | 8 | 128 | 256 | 512 | 4096 | 16384,
@@ -741,6 +746,7 @@ class CastPlaybackHomeAssistantTests(unittest.TestCase):
                 'media_content_type': 'music',
                 'volume_level': 0.3,
                 'is_volume_muted': False,
+                **attrs,
             },
         }])
         ha.platforms['media_player.bose'] = 'soundtouch'
@@ -762,7 +768,10 @@ class CastPlaybackHomeAssistantTests(unittest.TestCase):
         house.cast_playback = cast
         house.start('127.0.0.1', ssdp=False)
         self.addCleanup(house.close)
+        return ha, cast, house.by_ref[('ha', 'media_player.bose')]
 
+    def test_ha_speaker_restores_previous_playing_stream_on_session_end(self):
+        ha, cast, _ = self._ha_stream()
         cast.on_event('media_player.bose', 'session_start', {})
         self.assertTrue(_wait_until(lambda: any(
             service == 'play_media' and str(data.get('media_content_id', '')).endswith('.wav')
@@ -773,6 +782,31 @@ class CastPlaybackHomeAssistantTests(unittest.TestCase):
             service == 'play_media' and data.get('media_content_id') == 'http://example.invalid/jazz-radio.mp3'
             for service, _, data in ha.calls
         )))
+
+    def test_paused_ha_queue_row_resume_through_cr100(self):
+        uri = 'media-source://podcasts/episode-4'
+        ha, cast, player = self._ha_stream('paused', media_content_id=uri, media_content_type='podcast',
+                                           media_position=74, media_duration=300, media_title='Episode Four')
+        # FakeHA acknowledges a new queue row but still reports the earlier ID.
+        cast.on_event('media_player.bose', 'play_start', {})
+        session = cast.session(player.config.udn)
+        self.assertTrue(_wait_until(lambda: session.speaker_playing))
+        cast.on_event('media_player.bose', 'session_end', {})
+        self.assertTrue(_wait_until(lambda: not cast._restoring))
+        self.assertEqual([s for s, _, _ in ha.calls if s.startswith(('media_', 'play_'))],
+                         ['play_media', 'media_stop'])
+        state = player.state
+        info, _ = state.action('AVTransport', 'GetTransportInfo', {'InstanceID': '0'})
+        self.assertEqual(info['CurrentTransportState'], 'PAUSED_PLAYBACK')
+        pos, _ = state.action('AVTransport', 'GetPositionInfo', {'InstanceID': '0'})
+        self.assertEqual(pos['RelTime'], '0:01:14')
+        self.assertIn('Episode Four', pos['TrackMetaData'])
+        self.assertNotIn('/cast/', state.last_change())
+        state.action('AVTransport', 'Play', {'InstanceID': '0', 'Speed': '1'})
+        self.assertEqual([(s, d) for s, _, d in ha.calls[-2:]], [
+            ('play_media', {'media_content_id': uri, 'media_content_type': 'podcast'}),
+            ('media_seek', {'seek_position': 74}),
+        ])
 
     def test_ha_sonos_room_sends_native_didl_metadata_and_restores_queue(self):
         from room_capabilities import RoomBinding

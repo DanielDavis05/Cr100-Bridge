@@ -51,6 +51,7 @@ class Household(unittest.TestCase):
         for player in self.house.players:
             c = http.client.HTTPConnection('127.0.0.1', player.config.port, timeout=5)
             c.request('GET', '/xml/device_description.xml'); r = c.getresponse(); body = r.read().decode()
+            c.close()
             self.assertEqual(r.status, 200)
             self.assertIn(player.config.udn, body); self.assertIn(player.config.room, body)
             self.assertIn('34.16-37101', body)  # 7.1 profile
@@ -139,6 +140,7 @@ class Household(unittest.TestCase):
             self.assertEqual(zone_groups(events.get(timeout=5)), [['Den'], ['Living Room']])
         finally:
             server.shutdown()
+            server.server_close()
 
     def test_independent_volume(self):
         soap(self.kitchen, '/MediaRenderer/RenderingControl/Control', 'RenderingControl', 'SetVolume',
@@ -158,6 +160,9 @@ class Household(unittest.TestCase):
         self.assertFalse(self.house.join(self.kitchen.config.udn, 'RINCON_NOPE01400'))
         self.assertFalse(self.house.join(self.kitchen.config.udn, self.kitchen.config.udn))
         self.assertFalse(self.house.leave(self.kitchen.config.udn))
+        self.assertTrue(self.house.join(self.kitchen.config.udn, self.living.config.udn))
+        self.assertFalse(self.house.join(self.living.config.udn, self.kitchen.config.udn))
+        self.assertEqual(groups(self.house.topology()), [['Kitchen', 'Living Room']])
 
 
 class AlarmPresentation(unittest.TestCase):

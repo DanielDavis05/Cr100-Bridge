@@ -286,10 +286,15 @@ class WebUI(unittest.TestCase):
                         self.assertNotIn(SECOND, link.stations)
 
     def test_forget_removes_the_controller_and_everything_kept_for_it(self):
-        self.bridge.update_config(lambda c: c.update(music_services=[{'provider': 'spotify', 'controller_menus': {
-            FIRST_MAC: {'items': []}, SECOND_MAC: {'items': []}}}]))
+        self.bridge.update_config(lambda c: c.update(
+            music_services=[{'provider': 'spotify', 'controller_menus': {
+                FIRST_MAC: {'items': []}, SECOND_MAC: {'items': []}}}],
+            spotify_music_service={'enabled': False, 'controller_menus': {SECOND_MAC: {'items': []}}}))
         self.bridge.details[SECOND_MAC] = {'firmware': '4.3.2'}
-        result = self.bridge.forget_controller(SECOND_MAC.upper())
+        with patch.object(self.bridge, 'reload_players', return_value={'applied': True}) as reload_players:
+            result = self.bridge.forget_controller(SECOND_MAC.upper())
+        reload_players.assert_called_once_with()
+        self.assertTrue(result['applied'])
         self.assertEqual(result['remaining'], 1)
         self.assertEqual(self.saved()['controllers'], [STATE['controllers'][0]])
         self.assertEqual(self.state_path.stat().st_mode & 0o777, 0o600)
@@ -298,6 +303,7 @@ class WebUI(unittest.TestCase):
         config = json.loads(self.config_path.read_text())
         self.assertEqual(config['controllers'], {FIRST_MAC: {'name': 'Kitchen'}})
         self.assertEqual(config['music_services'][0]['controller_menus'], {FIRST_MAC: {'items': []}})
+        self.assertEqual(config['spotify_music_service'], {'enabled': False, 'controller_menus': {}})
         self.assertNotIn(SECOND_MAC, self.bridge.details)
         listing = self.bridge.controllers()
         self.assertEqual([c['mac'] for c in listing['controllers']], [FIRST_MAC])
@@ -307,6 +313,110 @@ class WebUI(unittest.TestCase):
                      lambda: self.bridge.forget_controller(SECOND_MAC)):
             with self.assertRaises(webui.ApiError) as caught: call()
             self.assertEqual(caught.exception.status, 404)
+
+    def test_repair_after_forget_has_no_live_component_or_spotify_preferences(self):
+        from controller_visibility import visible_components
+        from music_service_registry import provider_settings
+        from spotify_menu import default_items, menu_for_controller
+        custom = default_items()
+        custom[0]['label'] = 'My custom name'
+        self.bridge.update_config(lambda c: c['controllers'][SECOND_MAC].update(visible_components=[]))
+        self.bridge.update_config(lambda c: c.update(spotify_music_service={
+            'controller_menus': {SECOND_MAC: {'items': custom}}}))
+        live = self.bridge.config()
+        def reload_players():
+            live.clear()
+            live.update(self.bridge.config())
+            return {'applied': True}
+        self.bridge.reload_players = reload_players
+        self.assertEqual(visible_components(live, SECOND_MAC), frozenset())
+        self.assertNotEqual(menu_for_controller(provider_settings(live, 'spotify'), SECOND_MAC), default_items())
+        self.bridge.forget_controller(SECOND_MAC)
+        self.state_path.write_text(json.dumps(STATE))
+        self.assertIsNone(visible_components(live, SECOND_MAC))
+        self.assertEqual(menu_for_controller(provider_settings(live, 'spotify'), SECOND_MAC), default_items())
+        self.assertEqual(self.bridge.spotify_controller(SECOND_MAC)['name'], 'Controller')
+
+    def test_failed_profile_write_keeps_the_pairing_available_for_retry(self):
+        state, config = self.state_path.read_bytes(), self.config_path.read_bytes()
+        with patch('webui.update_config_file', side_effect=OSError('offline')), self.assertRaises(webui.ApiError) as error:
+            self.bridge.forget_controller(SECOND_MAC)
+        self.assertEqual(error.exception.status, 500)
+        self.assertEqual(self.state_path.read_bytes(), state)
+        self.assertEqual(self.config_path.read_bytes(), config)
+        self.updates.cancel_controller.assert_not_called()
+
+    def test_same_address_after_repair_does_not_adopt_an_in_flight_status_read(self):
+        self.bridge.leases.return_value = {SECOND_MAC: '192.0.2.5'}
+        self.bridge.link_status.return_value['stations'][SECOND_MAC] = {'last_heard_s': 0}
+        def repair(_):
+            self.bridge.forget_controller(SECOND_MAC)
+            self.state_path.write_text(json.dumps(STATE))
+            return {'firmware': 'old'}
+        with patch('webui.read_cr100_status', side_effect=repair) as status:
+            self.bridge.refresh_details()
+            status.assert_called_once_with('192.0.2.5')
+        self.assertNotIn(SECOND_MAC, self.bridge.details)
+        with patch('webui.read_cr100_status', return_value={'firmware': 'new'}):
+            self.bridge.refresh_details()
+        self.assertEqual(self.bridge.details[SECOND_MAC]['firmware'], 'new')
+
+    def test_menu_save_started_before_forget_cannot_recreate_a_removed_profile(self):
+        from spotify_menu import default_items
+        def forget_while_validating(items):
+            self.bridge.forget_controller(SECOND_MAC)
+            return items
+        with (patch('spotify_menu.validate_items', side_effect=forget_while_validating),
+              self.assertRaises(webui.ApiError) as rejected):
+            self.bridge.save_spotify_menu(SECOND_MAC, {'items': default_items()})
+        self.assertEqual(rejected.exception.status, 404)
+        self.assertNotIn('spotify_music_service', self.bridge.config())
+
+    def test_in_flight_profile_edits_cannot_restore_preferences_after_same_mac_repair(self):
+        from spotify_menu import default_items
+        menu = default_items()
+        menu[0]['label'] = 'Old label'
+        edits = {
+            'menu': lambda: self.bridge.save_spotify_menu(SECOND_MAC, {'items': menu}),
+            'name': lambda: self.bridge.rename_controller(SECOND_MAC, 'Old name'),
+            'reconnect': lambda: self.bridge.save_controller_reconnect(SECOND_MAC, {'enabled': False}),
+            'components': lambda: self.bridge.save_controller_components(SECOND_MAC, {'visible_components': []}),
+        }
+        lookup = self.bridge.spotify_controller
+        for label, edit in edits.items():
+            found, resume = threading.Event(), threading.Event()
+            def paused_lookup(mac):
+                result = lookup(mac)
+                found.set()
+                self.assertTrue(resume.wait(3))
+                return result
+            with (self.subTest(label=label), patch.object(self.bridge, 'spotify_controller', side_effect=paused_lookup),
+                  ThreadPoolExecutor(1) as pool):
+                pending = pool.submit(edit)
+                try:
+                    self.assertTrue(found.wait(2))
+                    self.bridge.forget_controller(SECOND_MAC)
+                    self.state_path.write_text(json.dumps(STATE))
+                finally:
+                    resume.set()
+                with self.assertRaises(webui.ApiError) as rejected:
+                    pending.result(timeout=2)
+                self.assertEqual(rejected.exception.status, 409)
+                self.assertNotIn('spotify_music_service', self.bridge.config())
+                self.assertNotIn(SECOND_MAC, self.bridge.config()['controllers'])
+        self.bridge.rename_controller(SECOND_MAC, 'New name')
+        self.assertEqual(self.bridge.spotify_controller(SECOND_MAC)['name'], 'New name')
+
+    def test_incomplete_firmware_cleanup_is_reported_and_still_reloads_profiles(self):
+        self.updates.invalidate_firmware_identity.side_effect = OSError('offline')
+        with (patch.object(self.bridge, 'reload_players', return_value={'applied': True}) as reload_players,
+              self.assertRaises(webui.ApiError) as error):
+            self.bridge.forget_controller(SECOND_MAC)
+        self.assertEqual(error.exception.status, 500)
+        self.assertIn('firmware identity', str(error.exception))
+        self.updates.cancel_controller.assert_called_once()
+        reload_players.assert_called_once()
+        self.assertNotIn(SECOND_MAC, self.bridge.controller_macs(self.saved()))
 
     def test_forgetting_the_last_controller_returns_to_no_controllers(self):
         self.bridge.forget_controller(FIRST_MAC)

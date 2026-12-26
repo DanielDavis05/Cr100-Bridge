@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import firmware_catalog  # noqa: E402
 from firmware_catalog import CatalogError, CatalogUnavailable, FirmwareCatalog, withdrawal_warning  # noqa: E402
 
 
@@ -192,9 +193,144 @@ class FirmwareCatalogTest(unittest.TestCase):
         self.assertEqual(cat.latest()['manifest_revision'], 11)
         self.assertEqual(self._catalog({}).latest()['manifest_revision'], 11)
         old = self._responses()
+        state = json.loads((self.cache_dir / 'state.json').read_text())
+        selected = self.cache_dir / ('revision-%d' % state['manifest_slot'])
         for name in ('manifest.json', 'manifest.json.sig'):
-            (self.cache_dir / name).write_bytes(old['https://update.example.test/' + name])
+            (selected / name).write_bytes(old['https://update.example.test/' + name])
         self.assertFalse(self._catalog({}).latest()['available'])
+
+    def test_interruptions_before_and_after_each_write_leave_one_accepted_revision(self):
+        root = self.cache_dir
+        digest = hashlib.sha256(self.upd_bytes).hexdigest()
+        atomic_write = firmware_catalog._atomic_write_bytes
+        for filename in ('manifest.json', 'manifest.json.sig', 'state.json'):
+            for after in (False, True):
+                with self.subTest(file=filename, after=after):
+                    self.cache_dir = root / (filename + str(after))
+                    responses = self._responses()
+                    writer = self._catalog(responses)
+                    writer.refresh()
+                    warm = self._catalog({})
+                    self.assertEqual(warm._current_manifest()['revision'], 10)
+                    responses.update(self._responses(revision=11, withdrawn=True))
+
+                    def interrupt(path, data):
+                        if path.name == filename and not after:
+                            raise OSError('Before write')
+                        atomic_write(path, data)
+                        if path.name == filename:
+                            raise OSError('After write')
+
+                    with patch.object(firmware_catalog, '_atomic_write_bytes', side_effect=interrupt):
+                        with self.assertRaises(OSError):
+                            writer.refresh()
+                    committed = filename == 'state.json' and after
+                    revision = 11 if committed else 10
+                    for client in (writer, warm, self._catalog({})):
+                        self.assertEqual(client._current_manifest()['revision'], revision)
+                        self.assertEqual(client.latest()['available'], not committed)
+                    self.assertEqual(bool(withdrawal_warning(self.cache_dir, digest)), committed)
+                    with self.assertRaisesRegex(CatalogError, 'withdrawn'):
+                        writer.refresh()
+                    self.assertEqual(warm._current_manifest()['revision'], 11)
+                    self.assertIn('R30', withdrawal_warning(self.cache_dir, digest))
+
+    def test_legacy_cache_remains_readable_until_first_successful_publication(self):
+        self.cache_dir.mkdir()
+        original = self._responses()
+        for name in ('manifest.json', 'manifest.json.sig'):
+            (self.cache_dir / name).write_bytes(original['https://update.example.test/' + name])
+        digest = hashlib.sha256((self.cache_dir / 'manifest.json').read_bytes()).hexdigest()
+        state = self.cache_dir / 'state.json'
+        state.write_text(json.dumps(dict(max_revision=10, manifest_sha256=digest, withdrawn={})))
+        cached = self._catalog({})
+        self.assertEqual(cached.latest()['manifest_revision'], 10)
+        writer = self._catalog(self._responses(revision=11))
+        original_write = firmware_catalog._atomic_write_bytes
+
+        def before_commit(path, data):
+            if path == state:
+                raise OSError('Before commit')
+            original_write(path, data)
+
+        with patch.object(firmware_catalog, '_atomic_write_bytes', side_effect=before_commit):
+            with self.assertRaises(OSError):
+                writer.refresh()
+        self.assertEqual(self._catalog({}).latest()['manifest_revision'], 10)
+        writer.refresh()
+        self.assertEqual(cached.latest()['manifest_revision'], 11)
+        for revision in range(12, 16):
+            self._catalog(self._responses(revision=revision)).refresh()
+            self.assertEqual(cached.latest()['manifest_revision'], revision)
+        self.assertEqual(len(list(self.cache_dir.glob('revision-*'))), 2)
+
+    def test_legacy_writer_preserves_obsolete_slot_when_publishing_a_newer_root_pair(self):
+        warm = self._catalog(self._responses())
+        warm.refresh()
+        state_file = self.cache_dir / 'state.json'
+        state = json.loads(state_file.read_text())
+        self.assertEqual(state['manifest_slot'], 0)
+        digest = hashlib.sha256(self.upd_bytes).hexdigest()
+        # Pre-slot refresh() replaces the root pair, then updates the known
+        # fields of state.json, preserving any fields added by newer writers.
+        for revision, withdrawn in ((11, False), (12, True)):
+            responses = self._responses(revision=revision, withdrawn=withdrawn)
+            for name in ('manifest.json', 'manifest.json.sig'):
+                (self.cache_dir / name).write_bytes(responses['https://update.example.test/' + name])
+            if revision == 11:
+                # A root pair without a matching committed revision is invisible.
+                for client in (warm, self._catalog({})):
+                    self.assertEqual(client.latest()['manifest_revision'], 10)
+            raw = (self.cache_dir / 'manifest.json').read_bytes()
+            state.update(max_revision=revision, manifest_sha256=hashlib.sha256(raw).hexdigest(),
+                         withdrawn={digest: 'R30'} if withdrawn else {})
+            state_file.write_text(json.dumps(state))
+            for client in (warm, self._catalog({})):
+                self.assertEqual(client._current_manifest()['revision'], revision)
+                self.assertEqual(client.latest()['available'], not withdrawn)
+                if withdrawn:
+                    with self.assertRaisesRegex(CatalogError, 'withdrawn'):
+                        client.ensure_latest_package(refresh=False)
+            self.assertEqual(bool(withdrawal_warning(self.cache_dir, digest)), withdrawn)
+        self._catalog(self._responses(revision=13)).refresh()
+        for client in (warm, self._catalog({})):
+            self.assertEqual(client.latest()['manifest_revision'], 13)
+        self.assertFalse(withdrawal_warning(self.cache_dir, digest))
+
+    def test_legacy_root_must_match_both_committed_revision_and_contents(self):
+        warm = self._catalog(self._responses())
+        warm.refresh()
+        state_file = self.cache_dir / 'state.json'
+        state = json.loads(state_file.read_text())
+        current = self._responses(revision=11)['https://update.example.test/manifest.json']
+        state.update(max_revision=11, manifest_sha256=hashlib.sha256(current).hexdigest())
+        state_file.write_text(json.dumps(state))
+        for revision in (11, 12):
+            responses = self._responses(revision=revision, stable='R29')
+            for name in ('manifest.json', 'manifest.json.sig'):
+                (self.cache_dir / name).write_bytes(responses['https://update.example.test/' + name])
+            for client in (warm, self._catalog({})):
+                self.assertFalse(client.latest()['available'])
+                with self.assertRaises(CatalogError):
+                    client.ensure_latest_package(refresh=False)
+
+    def test_first_publication_requires_a_committed_pointer(self):
+        responses = self._responses()
+        client = self._catalog(responses)
+        original = firmware_catalog._atomic_write_bytes
+
+        def interrupt(path, data):
+            if path.name == 'state.json':
+                raise OSError('Cannot select revision')
+            original(path, data)
+
+        with patch.object(firmware_catalog, '_atomic_write_bytes', side_effect=interrupt):
+            with self.assertRaises(OSError):
+                client.refresh()
+        self.assertFalse(client.latest()['available'])
+        self.assertFalse(self._catalog({}).latest()['available'])
+        client.refresh()
+        self.assertEqual(self._catalog({}).latest()['manifest_revision'], 10)
 
     def test_withdrawal_during_download_is_rechecked_before_staging(self):
         cat = self._catalog(self._responses())

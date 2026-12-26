@@ -1,7 +1,7 @@
 """Read missing queue artwork from Sonos without changing its queue or transport.
 
-HA's sonos.get_queue response omits albumArtURI. Its trusted registries identify
-the speaker; a bounded ContentDirectory Browse supplies art for the visible page.
+HA's sonos.get_queue response omits albumArtURI. The backend's cached HA binding
+identifies the speaker. A bounded ContentDirectory Browse supplies the visible art.
 Both queue position and resource URI must match before artwork is used.
 """
 from __future__ import annotations
@@ -15,7 +15,6 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from urllib.parse import urljoin, urlsplit
 
-REGISTRY_TTL = 300
 ART_TTL = 30
 ERROR_TTL = 5
 NETWORK_TIMEOUT = 2
@@ -47,6 +46,30 @@ def _device_base(url):
     except ValueError:
         return None
     return 'http://%s:1400' % address
+
+
+def _coordinator(ha, entity, member=None):
+    state = ha.state(entity)
+    if not state or (isinstance(state, dict) and state.get('state') in ('unavailable', 'unknown')): return None
+    attributes = state.get('attributes') if isinstance(state, dict) else None
+    members = attributes.get('group_members') if isinstance(attributes, dict) else None
+    if members is None: return entity if member is None else None
+    if isinstance(members, list) and entity in members and (member is None or member in members) \
+            and all(isinstance(m, str) and m for m in members):
+        return members[0]
+    return None
+
+
+def queue_target(ha, binding, entity):
+    """Use the same cached HA group and registry identities for the queue and its art."""
+    coordinator = _coordinator(ha, entity)
+    room = binding(entity)
+    if not coordinator or not room or not room.is_sonos: return None
+    if coordinator == entity: return coordinator, room, room
+    leader = binding(coordinator)
+    if not leader or not leader.is_sonos or leader.group_key != room.group_key: return None
+    if _coordinator(ha, coordinator, member=entity) != coordinator: return None
+    return coordinator, room, leader
 
 
 def _art_url(base, value):
@@ -81,40 +104,24 @@ def _xml(data):
 
 
 class SonosQueueArt:
-    def __init__(self, ha, log=print, opener=None):
-        self.ha, self.log = ha, log
+    def __init__(self, ha, log=print, opener=None, *, binding=None):
+        self.ha, self.log, self.binding = ha, log, binding
         self.opener = opener or urllib.request.build_opener(_NoRedirect())
         self.lock = threading.RLock()
-        self.registry_until = 0
-        self.bases = {}
         self.cache = collections.OrderedDict()
         self.fetching = {}
 
-    def _base(self, entity):
-        # HA lists the group coordinator first. Its Q:0 is the group's queue.
-        state = self.ha.state(entity) or {}
-        members = (state.get('attributes') or {}).get('group_members') or []
-        if isinstance(members, list) and members and isinstance(members[0], str):
-            entity = members[0]
-        with self.lock:
-            if time.monotonic() >= self.registry_until:
-                try:
-                    entities = self.ha.call({'type': 'config/entity_registry/list'}, NETWORK_TIMEOUT)
-                    devices = self.ha.call({'type': 'config/device_registry/list'}, NETWORK_TIMEOUT)
-                    if not isinstance(entities, list) or not isinstance(devices, list):
-                        raise ValueError('Missing Sonos registry')
-                    device_urls = {d.get('id'): _device_base(d.get('configuration_url'))
-                                   for d in devices if isinstance(d, dict)}
-                    self.bases = {e['entity_id']: device_urls[e.get('device_id')]
-                                  for e in entities if isinstance(e, dict) and e.get('platform') == 'sonos'
-                                  and isinstance(e.get('entity_id'), str) and device_urls.get(e.get('device_id'))}
-                    self.registry_until = time.monotonic() + REGISTRY_TTL
-                except Exception:
-                    self.bases = {}
-                    self.registry_until = time.monotonic() + ERROR_TTL
-                    # Registry/URL content can include unrelated private data.
-                    self.log({'event': 'queue-art-registry-unavailable'})
-            return self.bases.get(entity)
+    def _source(self, entity):
+        if self.binding is None: return None   # standalone callers without a trusted cached endpoint
+        try:
+            target = queue_target(self.ha, self.binding, entity)
+        except Exception:
+            self.log({'event': 'queue-art-binding-unavailable', 'entity': entity})
+            return None
+        if not target: return None
+        coordinator, _, leader = target
+        base = _device_base(leader.native_url)
+        return (coordinator, leader, base) if base else None
 
     def lookup(self, entity, uris, start=0):
         """Return page-relative index -> art URL; failures never prevent browsing.
@@ -125,17 +132,17 @@ class SonosQueueArt:
         """
         if not uris or not 0 <= start <= 1_000_000 or len(uris) > MAX_PAGE:
             return {}
-        base = self._base(entity)
-        if not base:
+        source = self._source(entity)
+        if not source:
             return {}
-        key = (base, start, tuple(uris))
+        key = (source, start, tuple(uris))
         with self.lock:
             now = time.monotonic()
             # Reuse a previously browsed page for a later single-item hover.
             for cached_key, (until, images) in reversed(self.cache.items()):
-                host, first, resources = cached_key
+                origin, first, resources = cached_key
                 offset = start - first
-                if until > now and host == base and offset >= 0 \
+                if until > now and origin == source and offset >= 0 \
                         and resources[offset:offset + len(uris)] == tuple(uris):
                     return {index - offset: image for index, image in images.items()
                             if offset <= index < offset + len(uris)}
@@ -144,21 +151,24 @@ class SonosQueueArt:
                 self.fetching[key] = threading.Event()
         if waiter is not None:
             if not waiter.wait(NETWORK_TIMEOUT + 1): return {}
+            if source != self._source(entity): return {}
             with self.lock:
                 return dict(self.cache.get(key, (0, {}))[1])
         art, ttl = {}, ART_TTL
         try:
-            art = self._browse(base, uris, start)
+            art = self._browse(source[2], uris, start)
         except Exception:
             ttl = ERROR_TTL
             self.log({'event': 'queue-art-unavailable', 'entity': entity})
+        current = source == self._source(entity)
         with self.lock:
-            self.cache[key] = (time.monotonic() + ttl, art)
-            self.cache.move_to_end(key)
-            while len(self.cache) > MAX_CACHE:
-                self.cache.popitem(last=False)
+            if current:
+                self.cache[key] = (time.monotonic() + ttl, art)
+                self.cache.move_to_end(key)
+                while len(self.cache) > MAX_CACHE:
+                    self.cache.popitem(last=False)
             self.fetching.pop(key).set()
-            return dict(art)
+            return dict(art) if current else {}
 
     def _browse(self, base, uris, start):
         body = ('<s:Envelope xmlns:s="%s"><s:Body><u:Browse xmlns:u="%s">'

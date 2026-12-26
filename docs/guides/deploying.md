@@ -3,7 +3,7 @@
 How to get a change from your checkout onto the Pi, and how to back out.
 For a first install on a fresh Pi, see [Supported installation](../../README.md#supported-installation).
 
-The examples use two shell variables. Set them once:
+Set the Pi's address once for the examples below.
 
 ```sh
 PI=kali@<pi-address>          # the Pi's home-network address, key-based SSH
@@ -17,11 +17,24 @@ python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt   #
 .venv/bin/python tools/test_link.py
 ```
 
-`run_tests.py` runs the test modules in parallel and takes under a minute; it also
-runs the `cr100_flash` tests. Plain `python -m unittest discover -s tools` still works
-but takes about ten minutes. `test_link.py` also runs a private radio-capture
-regression when `research/bridge-captures/` is present (see `tools/workspace.py`);
-otherwise it skips that part.
+`run_tests.py` runs the test modules in parallel, including the `cr100_flash`
+tests. `test_link.py` includes a private radio-capture regression when
+`research/bridge-captures/` is present (see `tools/workspace.py`).
+
+For web UI changes, run the offline browser tests from a Git checkout.
+They use the real web page with simulated bridge responses. If Node.js
+and Playwright with Chromium are already installed, run the last command
+with your usual module path. Otherwise, with Node.js installed, use a
+temporary directory for Playwright.
+
+```sh
+WEB_TESTS="$(mktemp -d)"
+npm install --prefix "$WEB_TESTS" --no-save --no-package-lock playwright@1.61.1
+"$WEB_TESTS/node_modules/.bin/playwright" install chromium
+NODE_PATH="$WEB_TESTS/node_modules" node --test tests/webui_offline.test.cjs
+```
+
+Set `CHROMIUM_EXECUTABLE_PATH` to use an existing Chromium executable.
 
 ## 2. Build the archive
 
@@ -67,8 +80,11 @@ Before you run it:
 Run the [health checks](health-checks.md). At minimum:
 
 ```sh
-ssh $PI 'readlink -f /opt/cr100-bridge/current; systemctl is-active cr100-webui cr100-radio cr100-bridge'
+ssh $PI 'readlink -f /opt/cr100-bridge/current; systemctl is-active cr100-webui cr100-bridge'
 ```
+
+The bridge supervisor prepares the radio itself. The separate `cr100-radio`
+unit can remain inactive after a normal installation.
 
 Then confirm on the physical controller that Rooms lists your speakers and a menu
 opens. A green status page alone does not prove the controller can discover rooms.

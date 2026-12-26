@@ -17,8 +17,10 @@ import collections
 import dataclasses
 import hashlib
 import html
+import re
 import threading
 import time
+from urllib.parse import unquote
 
 PAGE_LIMIT = 100          # entries per Browse answer, whatever the CR100 asks for (it asks 500)
 CACHE_TTL = 30.0          # s a backend's list is reused while the CR100 pages through it
@@ -61,6 +63,7 @@ class Node:
     album: str = ''
     thumbnail: str = ''      # a picture reference the backend's ArtStore fetches
     child_count: int | None = None
+    art_revision: str | None = dataclasses.field(default=None, kw_only=True)
 
 
 def derived_id(parent, ref, kind):
@@ -78,8 +81,8 @@ class ContentSource:
     def __init__(self, art=None, log=print):
         self.art, self.log = art, log
         self.lock = threading.RLock()
-        self.nodes = collections.OrderedDict()   # object ID -> Node (LRU)
-        self.by_uri = {}                         # item URI -> object ID
+        self.nodes = collections.OrderedDict()   # (library, object ID) -> Node (one bounded LRU)
+        self.by_uri = {}                         # (library, item URI) -> object ID
         self.cache = {}                          # cache key -> (monotonic time, [Node])
 
     def children(self, key, object_id):
@@ -94,22 +97,45 @@ class ContentSource:
         """The Node the CR100 means by a URI (and its DIDL) it was given, or None."""
         raise NotImplementedError
 
+    def resolve_for(self, key, uri, metadata=''):
+        """Backends with a single shared library need no room-specific lookup."""
+        return self.resolve(uri, metadata)
+
     def decorate_queue(self, key, nodes, start):
         """Queue Nodes about to be returned, starting at queue index start; may add art."""
         return nodes
 
     # --- registry and cache ------------------------------------------------------
-    def register(self, node):
+    def _forget_uri(self, scope, node):
+        if node.uri and self.by_uri.get((scope, node.uri)) == node.object_id:
+            del self.by_uri[scope, node.uri]
+
+    def register(self, node, scope=None):
         with self.lock:
-            previous = self.nodes.get(node.object_id)
-            if previous and previous.uri and self.by_uri.get(previous.uri) == node.object_id:
-                del self.by_uri[previous.uri]
-            self.nodes[node.object_id] = node
-            self.nodes.move_to_end(node.object_id)
-            if node.uri: self.by_uri[node.uri] = node.object_id
+            key = scope, node.object_id
+            previous = self.nodes.get(key)
+            if previous: self._forget_uri(scope, previous)
+            self.nodes[key] = node
+            self.nodes.move_to_end(key)
+            if node.uri: self.by_uri[scope, node.uri] = node.object_id
             while len(self.nodes) > NODE_LIMIT:
-                _, old = self.nodes.popitem(last=False)
-                if old.uri and self.by_uri.get(old.uri) == old.object_id: del self.by_uri[old.uri]
+                (old_scope, _), old = self.nodes.popitem(last=False)
+                self._forget_uri(old_scope, old)
+
+    def registered_item(self, uri, metadata, scope=None):
+        """Return the registered selection and ordered IDs for backend-specific recovery."""
+        candidates = []
+        match = re.search(r'<(?:item|container)\b[^>]*?\bid="([^"]*)"', metadata or '')
+        if match: candidates.append(html.unescape(match.group(1)))
+        if uri.startswith('x-rincon-playlist:') and '#' in uri: candidates.append(uri.split('#', 1)[1])
+        if uri.startswith(RADIO_PREFIX): candidates.append(unquote(uri[len(RADIO_PREFIX):]))
+        with self.lock:
+            by_uri = self.by_uri.get((scope, uri))
+            if by_uri is not None: candidates.append(by_uri)
+            for object_id in candidates:
+                node = self.nodes.get((scope, object_id))
+                if node is not None: return node, candidates
+        return None, candidates
 
     def cached(self, key, ttl):
         with self.lock:
@@ -157,7 +183,8 @@ class ContentSource:
         if node.artist: fields.append('<dc:creator>%s</dc:creator>' % text(node.artist))
         if node.album: fields.append('<upnp:album>%s</upnp:album>' % text(node.album))
         if node.thumbnail and self.art:
-            fields.append('<upnp:albumArtURI>%s</upnp:albumArtURI>' % self.art.path_for(node.thumbnail, prefetch=False))
+            path = self.art.path_for(node.thumbnail, prefetch=False, revision=node.art_revision)
+            fields.append('<upnp:albumArtURI>%s</upnp:albumArtURI>' % path)
         if node.container and node.playable and node.ref is not None:
             uri = 'x-rincon-playlist:%s#%s' % (udn, node.object_id)
             fields.append('<res protocolInfo="x-rincon-playlist:*:*:*">%s</res>' % text(uri))

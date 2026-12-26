@@ -13,14 +13,13 @@ import time
 from urllib.parse import unquote
 
 from backends import BackendError
-from provider_playback import SpotifyPlaybackAdapter
-from sonos_smapi import NativeSmapiPlan
-from sonos_upnp import UPnPFault
-from spotify_media import _entry
+from bridge_queue import MAX_ENTRIES as MAX_COLLECTION
+from provider_playback import SpotifyPlaybackAdapter, checked_items
+from sonos_smapi import enqueue_native_tracks
+from spotify_media import CollectionError, _entry, collection_items, playlist_snapshot
 from spotify_menu import FeatureLocked, LOCK_MESSAGE, scoped_id
 from ui_events import UIEventError, UIResult
 
-MAX_COLLECTION = 1000
 OCCURRENCE_TTL = 300
 MAX_CONTEXTS = 256
 PLAN_TIMEOUT = 20
@@ -79,8 +78,8 @@ class SpotifyUIActions:
         match = COLLECTION.fullmatch(parent)
         if not match or match[1] != 'playlist': return None
         try:
-            return self._snapshot(*match.groups())
-        except UIEventError:
+            return playlist_snapshot(self._fresh, match[2])
+        except (CollectionError, UIEventError):
             return None
 
     def record(self, parent, index, total, nodes, snapshot=None, requested_count=None):
@@ -156,13 +155,6 @@ class SpotifyUIActions:
             raise UIEventError('provider_unavailable', 'Spotify returned an unreadable collection')
         return result
 
-    def _snapshot(self, kind, ident):
-        if kind != 'playlist': return None
-        value = self._fresh('/playlists/' + ident, {'fields': 'snapshot_id'}).get('snapshot_id')
-        if not isinstance(value, str) or not value or len(value) > 256:
-            raise UIEventError('unverifiable_collection', 'Spotify could not verify this playlist. Reopen it and try again.')
-        return value
-
     def plan(self, context, params):
         self.service.sync_grant()
         if set(params) != {'parent', 'index', 'track'} or not re.fullmatch(r'0|[1-9][0-9]{0,5}', params['index']):
@@ -195,38 +187,26 @@ class SpotifyUIActions:
                 raise UIEventError('unissued_occurrence', 'This track occurrence was not shown to this controller')
             kind, ident = match.groups()
             with self.service._scope(entry):
-                snapshot = self._snapshot(kind, ident)
-                if kind == 'playlist' and (not hit['snapshot'] or snapshot != hit['snapshot']):
-                    raise UIEventError('collection_changed', 'This playlist changed or could not be verified. Reopen it.')
-                path = '/%ss/%s/%s' % (kind, ident, 'tracks' if kind == 'album' else 'items')
-                nodes, entries, offset, total = [], [], 0, None
-                for _ in range(MAX_COLLECTION // 50):
-                    page = self._fresh(path, {'offset': offset, 'limit': 50})
-                    rows, page_total = page.get('items'), page.get('total')
-                    if type(page_total) is not int or not 0 <= page_total <= MAX_COLLECTION or not isinstance(rows, list):
-                        raise UIEventError('unsupported_collection', 'This action supports complete collections of up to 1,000 tracks')
-                    if total is None: total = page_total
-                    if total != page_total or len(rows) != min(50, total - offset):
-                        raise UIEventError('collection_changed', 'This collection changed. Reopen the track list.')
-                    for row in rows:
-                        item = (row.get('item') or row.get('track')) if kind == 'playlist' and isinstance(row, dict) else row
-                        try: node = self.service._node(item, 'track')
-                        except Exception:
-                            # Catalogue errors are intentionally mapped to a short,
-                            # actionable message without leaking provider details.
-                            raise UIEventError('unavailable_track', 'This collection contains an unavailable or unsupported track') from None
-                        if not node.get('canPlay'):
-                            raise UIEventError('unavailable_track', 'This collection contains an unplayable track')
-                        nodes.append(node)
-                        entries.append(_entry(item))
-                    offset += len(rows)
-                    if offset == total: break
-                if total is None or len(nodes) != total or total != hit['total'] or index >= total:
+                try:
+                    items = collection_items(self._fresh, kind, ident, expected_snapshot=hit['snapshot'])
+                except CollectionError as error:
+                    raise UIEventError(error.code, str(error)) from None
+                total = len(items)
+                if total != hit['total'] or index >= total:
                     raise UIEventError('collection_changed', 'This collection changed. Reopen the track list.')
+                nodes, entries = [], []
+                for item in items:
+                    try:
+                        node = self.service._node(item, 'track')
+                        queue_entry = _entry(item)
+                    except Exception:
+                        raise UIEventError('unavailable_track', 'This collection contains an unavailable or unsupported track') from None
+                    if not node.get('canPlay') or queue_entry is None:
+                        raise UIEventError('unavailable_track', 'This collection contains an unplayable track')
+                    nodes.append(node)
+                    entries.append(queue_entry)
                 if any(pos >= total or nodes[pos]['id'] != uri for pos, uri in observed.items()):
                     raise UIEventError('collection_changed', 'The displayed track order changed. Reopen the track list.')
-                if self._snapshot(kind, ident) != snapshot:
-                    raise UIEventError('collection_changed', 'This playlist changed while loading. Try again.')
                 self._check_scope()
             return OccurrencePlan(tuple(node['id'] for node in nodes), index, key, hit['epoch'], tuple(entries[index:]))
 
@@ -261,29 +241,25 @@ class SpotifyUIActions:
         return room
 
     @staticmethod
-    def _enqueue_plan(room, prepared):
-        """Try another account encoding only after an explicit rejection.
-
-        A timeout/unreadable acknowledgement can follow a successful enqueue;
-        retrying an alternate encoding in that case can duplicate the occurrence.
-        """
-        if room.backend.name == 'ha':
-            return room.enqueue_native_smapi(NativeSmapiPlan(tuple(prepared), False, 'Spotify'))
-        failure = None
-        for item in prepared:
-            try:
-                return room.add_to_queue(item.uri, item.metadata, False)
-            except BackendError as error:
-                failure = error
-                fault = error.__cause__
-                if not isinstance(fault, UPnPFault) or fault.code != 800:
-                    raise
-        if failure is not None: raise failure
-        raise BackendError('Empty validated playback plan')
+    def _enqueue_plan(transport, prepared, replace, validate, confirmed):
+        """Keep authorization and the original member binding through the final Play."""
+        def call(action, args):
+            validate()
+            return transport(action, args)
+        return enqueue_native_tracks(prepared, transport.coordinator.base, call, replace=replace,
+                                     queue_uri=transport.queue_uri, confirmed=confirmed)
 
     def _execute(self, context, params, replace):
+        addressed = context.room
         room = self._target(context, replace)
         initial_target = tuple(room.ref)
+        bridge = getattr(room, 'bridge', None)
+        try:
+            transport = None if bridge is not None else addressed._sonos_transport()
+        except BackendError:
+            raise UIEventError('unsupported_room', 'A verified Sonos coordinator is required') from None
+        if transport is not None and transport.coordinator.key != room.key:
+            raise UIEventError('room_changed', 'This room changed groups. Select it again before applying.')
         deadline = self.clock() + PLAN_TIMEOUT
         with self.service.request_context(context.controller_ip):
             previous = getattr(self.service.request, 'ui_deadline', None)
@@ -292,20 +268,30 @@ class SpotifyUIActions:
                 plan = self.plan(context, params)
             finally:
                 self.service.request.ui_deadline = previous
-        # Validate all native encodings before clearing or changing the queue.
+        # Materialize the entire suffix and all its account alternatives before I/O.
         songs = plan.songs
         try:
-            bridge = getattr(room, 'bridge', None)
             if bridge is not None:
-                if any(entry is None or entry.ref != song for entry, song in zip(plan.entries, songs)):
+                if len(plan.entries) != len(songs) or any(
+                        entry is None or entry.ref != song for entry, song in zip(plan.entries, songs)):
                     raise ValueError('Invalid track')
-                plans = []
             else:
                 adapter = room.backend.playback_adapters if room.backend.name == 'sonos' else SpotifyPlaybackAdapter()
-                plans = [(song, adapter.prepare(song, 'music')) for song in songs]
+                plans = tuple(checked_items(adapter.prepare(song, 'music')) for song in songs)
         except (BackendError, ValueError):
             raise UIEventError('unsupported_encoding', 'This music cannot be queued on the selected speaker') from None
-        key = tuple(room.ref)
+
+        def validate():
+            if (context.room is not addressed or tuple(self._target(context, replace).ref) != initial_target
+                    or getattr(room, 'bridge', None) is not bridge):
+                raise UIEventError('room_changed', 'This room changed groups. Select it again before applying.')
+            with self.service.request_context(context.controller_ip):
+                if self.identity() != plan.key[0]:
+                    raise UIEventError('expired_context', 'This controller changed. Reopen Spotify.')
+                self._scope(params['parent'])
+                self._validate_plan(plan)
+
+        key = initial_target
         with self.lock:
             if key not in self.queue_locks:
                 # One lock per active configured room, rather than per request.
@@ -316,52 +302,54 @@ class SpotifyUIActions:
         with queue_lock:
             if self.clock() >= deadline:
                 raise UIEventError('loading_timeout', 'This collection took too long to load. Try again.')
-            if tuple(self._target(context, replace).ref) != initial_target:
-                raise UIEventError('room_changed', 'This room changed groups. Select it again before applying.')
-            # Recheck menu policy after network reads and immediately before I/O.
-            with self.service.request_context(context.controller_ip):
-                self._scope(params['parent'])
-                self._validate_plan(plan)
+            validate()
+            if transport is not None:
+                try: transport.check()
+                except BackendError:
+                    raise UIEventError('room_changed', 'This room changed. Select it again before applying.') from None
             policy = self.service.playback_policy
             if replace:
                 for observer in context.household.playback_policies:
                     callback = getattr(observer, 'before_action', None)
                     if callable(callback): callback(room, 'AVTransport', 'SetAVTransportURI', {})
             added = 0
+
+            def confirmed(count):
+                nonlocal added
+                added = count
+
             try:
                 if bridge is not None:
+                    validate()
                     if replace: bridge.replace_entries(plan.entries)
                     else: bridge.enqueue_entries(plan.entries)
                     added = len(songs)
                     room.queue_edited()
-                elif replace:
-                    room.clear_queue()
-                for song, prepared in plans:
-                    if tuple(self._target(context, replace).ref) != initial_target:
-                        raise BackendError('Room changed groups during queue update')
-                    with self.service.request_context(context.controller_ip):
-                        self._scope(params['parent'])
-                        self._validate_plan(plan)
-                    # Execute the exact fully validated plan. Re-preparing here
-                    # could fail only after Play from here cleared the old queue.
-                    result = self._enqueue_plan(room, prepared)
-                    if not isinstance(result, dict) or str(result.get('NumTracksAdded')) != '1':
-                        raise BackendError('The renderer did not confirm one queued track')
-                    added += 1
-                    if not replace and policy is not None:
-                        callback = getattr(policy, 'queue_added', None)
-                        if callable(callback): callback(room, song, result, as_next=False)
-                if replace:
-                    if tuple(self._target(context, replace).ref) != initial_target:
-                        raise BackendError('Room changed groups before playback')
-                    if bridge is None: room.play_track(1)
-                    coordinator = context.household.coordinator.get(context.player.config.udn, context.player.config.udn)
-                    context.household.source_action_committed(coordinator, 'AVTransport', 'SetAVTransportURI', {})
-                    if policy is not None:
-                        callback = getattr(policy, 'after_action', None)
-                        if callable(callback): callback(room, 'AVTransport', 'Play', {})
+                else:
+                    try:
+                        result = self._enqueue_plan(transport, plans, replace, validate, confirmed)
+                        transport.check()
+                    finally:
+                        room.queue_edited()
             except Exception:
-                raise UIEventError('partial_queue', 'Confirmed %d of %d additions. Playback or the last request may also have changed; check the queue before retrying.' % (added, len(songs))) from None
+                raise UIEventError('partial_queue', 'Confirmed %d of %d additions before interruption. '
+                                   'Staged rows may have been removed. Playback may also have changed. '
+                                   'Check the queue before retrying.' % (added, len(songs))) from None
+
+            # A failed observer must not turn a committed batch into a
+            # retryable queue failure and duplicate all its tracks.
+            def notify(callback, *args, **kwargs):
+                if not callable(callback): return
+                try: callback(*args, **kwargs)
+                except Exception as error:
+                    self.service.log({'event': 'playback-policy-update-failed', 'error_type': type(error).__name__})
+
+            if replace:
+                owner = context.household.by_ref.get(initial_target, context.player)
+                notify(context.household.source_action_committed, owner.config.udn, 'AVTransport', 'SetAVTransportURI', {})
+                notify(getattr(policy, 'after_action', None), room, 'AVTransport', 'Play', {})
+            elif bridge is None:
+                notify(getattr(policy, 'queue_added', None), room, songs[0], result, as_next=False)
         return UIResult(('Playing' if replace else 'Added') + ' %d tracks from this position' % added,
                         {'tracks': added, 'operation': 'play_from' if replace else 'queue_from'})
 

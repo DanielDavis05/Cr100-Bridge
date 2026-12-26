@@ -19,9 +19,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backends
 import fake_ha
 import ha_backend
-from ha_client import HomeAssistant
+from ha_client import HAError, HomeAssistant
 from ha_hub import HAHub
 import smart_device_service
+from smart_devices import ClimateTargetSpec
 import zoneplayers
 from test_zoneplayers import HOUSEHOLD, zp
 from ui_events import decode_params, encode_request
@@ -430,7 +431,6 @@ class SmartDevicesHTTP(unittest.TestCase):
         row = 'switch.lantern_plug'
         state = root[row]['class'].split('.')[2]
         desired = 'off' if state == 'sdOn' else 'on'
-        original = self.service.client.call_service
         def ignored(*args, **kwargs): return None  # HA accepts but the state never changes
         with patch.object(smart_device_service, 'CONFIRM_TIMEOUT', .3), \
                 patch.object(self.service.client, 'call_service', ignored):
@@ -1240,6 +1240,216 @@ class SmartDevicesHTTP(unittest.TestCase):
             'climate', 'set_temperature', ['climate.landing_hvac'],
             {'target_temp_low': 69, 'target_temp_high': 75}))
         self.assertGreater(climate_calls[0][4], 10.0)
+
+    def _climate_rows(self, entity='climate.landing_hvac'):
+        self.assertEqual(self.prop('CR100_DevicesAvailable:climate'), '1')
+        return self.browse('SD:t:' + entity)[0]
+
+    def _setpoint(self, rows, field, value, *, wait=True, code='done'):
+        row = next(name for name in rows if name.endswith(':' + field))
+        request = self.send('devices.climate.setpoint', {
+            **self.token(rows, row), 'target': field, 'value': str(value)})
+        if wait:
+            self.assertTrue(self.finished(request))
+            self.assertEqual(self.result(request)['code'], code)
+        return request
+
+    def _report_climate(self, entity='climate.landing_hvac', state=None, **attrs):
+        self.fake.set(entity, state, **attrs)
+        self.assertTrue(wait_for(lambda: self.hub.client.state(entity) == self.fake.states[entity]))
+
+    def _block_device_worker(self):
+        entered, release = threading.Event(), threading.Event()
+        writes = []
+        def blocked(domain, service, targets, data=None, **kwargs):
+            if domain == 'climate':
+                writes.append(data)
+            else:
+                entered.set()
+                self.assertTrue(release.wait(10))
+        self.enterContext(patch.object(self.hub.client, 'call_service', side_effect=blocked))
+        self.addCleanup(release.set)
+        root, _ = self.browse()
+        self.send('devices.power', {**self.token(root, 'switch.lantern_plug'), 'desired': 'off'})
+        self.assertTrue(entered.wait(3))
+        return release, writes
+
+    def test_climate_new_mode_drops_queued_single_and_same_shape_old_range(self):
+        thermostat = 'climate.lantern_thermostat'
+        single, pair = self._climate_rows(thermostat), self._climate_rows()
+        release, writes = self._block_device_worker()
+        old = self._setpoint(single, 'single', 710, wait=False)
+        old_low = self._setpoint(pair, 'low', 690, wait=False)
+        self._report_climate(thermostat, 'heat_cool', target_temp_low=68, target_temp_high=74)
+        self._report_climate(state='auto', target_temp_low=65)
+        first = self._setpoint(self._climate_rows(thermostat), 'high', 760, wait=False)
+        second = self._setpoint(self._climate_rows(), 'high', 770, wait=False)
+        release.set()
+        for request in (old, old_low, first, second):
+            self.assertTrue(self.finished(request))
+        self.assertEqual(self.result(first)['status'], 'ok')
+        self.assertEqual(self.result(second)['status'], 'ok')
+        self.assertEqual(writes, [{'target_temp_low': 68, 'target_temp_high': 76},
+                                  {'target_temp_low': 65, 'target_temp_high': 77}])
+
+    def test_climate_merged_field_keeps_its_own_expiry_and_rechecks_current_pair(self):
+        now = [100.0]
+        self.service.clock = lambda: now[0]
+        rows = self._climate_rows()
+        release, writes = self._block_device_worker()
+        self._setpoint(rows, 'low', 690, wait=False)
+        now[0] += smart_device_service.CLIMATE_ACTION_TIMEOUT - 1
+        latest = self._setpoint(rows, 'high', 760, wait=False)
+        self._report_climate(target_temp_low=66)
+        now[0] += 2
+        release.set()
+        self.assertTrue(self.finished(latest))
+        self.assertEqual(self.result(latest)['status'], 'ok')
+        self.assertEqual(writes, [{'target_temp_low': 66, 'target_temp_high': 76}])
+
+    def test_climate_changed_constraints_reject_merged_job_at_dispatch(self):
+        rows = self._climate_rows()
+        release, writes = self._block_device_worker()
+        self._setpoint(rows, 'low', 690, wait=False)
+        latest = self._setpoint(rows, 'high', 760, wait=False)
+        self._report_climate(target_temp_gap=4)
+        release.set()
+        self.assertTrue(self.finished(latest))
+        self.assertEqual(self.result(latest)['code'], 'list_changed')
+        self.assertEqual(writes, [])
+
+    def test_climate_mode_ack_blocks_an_old_edit_until_the_mode_event(self):
+        entity = 'climate.lantern_thermostat'
+        rows = self._climate_rows(entity)
+        release, writes = self._block_device_worker()
+        mode = self.send('devices.climate.mode', {
+            **self.token(rows, 'SD:t:' + entity + ':mode'), 'mode': 'heat_cool'})
+        stale = self._setpoint(rows, 'single', 720, wait=False)
+        release.set()
+        self.assertTrue(self.finished(mode))
+        self.assertTrue(self.finished(stale))
+        self.assertEqual(self.result(mode)['status'], 'ok')
+        self.assertEqual(self.result(stale)['code'], 'busy')
+        self._report_climate(entity, 'heat_cool')
+        self._setpoint(self._climate_rows(entity), 'high', 760)
+        self.assertEqual(writes, [{'hvac_mode': 'heat_cool'}, {'target_temp_low': 68, 'target_temp_high': 76}])
+
+    def test_climate_state_changed_during_resolution_prevents_the_call(self):
+        rows = self._climate_rows()
+        resolve = ClimateTargetSpec.resolve
+        def change_mode(policy, reported, edits=None):
+            values = resolve(policy, reported, edits)
+            if edits: self._report_climate(state='off')
+            return values
+        with patch.object(ClimateTargetSpec, 'resolve', change_mode):
+            self._setpoint(rows, 'low', 690, code='list_changed')
+        self.assertEqual(self.fake.service_requests, [])
+
+    def test_climate_acknowledged_limits_survive_sensor_and_intermediate_echoes(self):
+        rows = self._climate_rows()
+        key = self.player.config.udn, 'SD:t:climate.landing_hvac'
+        self.service.clock = lambda: 100.0
+        with patch.object(self.hub.client, 'call_service', return_value=None) as write:
+            self._setpoint(rows, 'low', 690)
+            self.assertTrue(wait_for(lambda: key in self.service.updates))
+            self._report_climate(current_temperature=71)
+            self._setpoint(rows, 'high', 760)
+            self._climate_rows()
+            last = self.service.updates[key]
+            self._setpoint(rows, 'low', 700)
+            self.assertTrue(wait_for(lambda: self.service.updates[key] > last))
+            # A delayed report of the first command only. Neither newer edit
+            # is confirmed yet, and HA's actual snapshot must stay untouched.
+            self._report_climate(target_temp_low=69)
+            current = self._climate_rows()
+            self.assertEqual(current['SD:t:climate.landing_hvac:low']['title'], 'Heat to: 70°')
+            self.assertEqual(current['SD:t:climate.landing_hvac:high']['title'], 'Cool to: 76°')
+            self.assertEqual(self.hub.client.state('climate.landing_hvac')['attributes']['target_temp_low'], 69)
+            self._setpoint(rows, 'high', 780)
+            self._report_climate(target_temp_low=70, target_temp_high=76)
+            self._setpoint(rows, 'low', 710)
+        self.assertEqual([c.args[3] for c in write.call_args_list], [
+            {'target_temp_low': 69, 'target_temp_high': 74},
+            {'target_temp_low': 69, 'target_temp_high': 76},
+            {'target_temp_low': 70, 'target_temp_high': 76},
+            {'target_temp_low': 70, 'target_temp_high': 78},
+            {'target_temp_low': 71, 'target_temp_high': 78}])
+
+    def test_climate_confirmation_external_change_and_rejection_reconcile_independently(self):
+        rows = self._climate_rows()
+        replies = [None, HAError('Rejected'), None, None, None]
+        with patch.object(self.hub.client, 'call_service', side_effect=replies) as write:
+            self._setpoint(rows, 'low', 690)
+            self._setpoint(rows, 'low', 700, code='device_failed')
+            self._setpoint(rows, 'high', 760)
+            self.assertEqual(write.call_args.args[3], {'target_temp_low': 69, 'target_temp_high': 76})
+            # Confirmation retires the earlier edit. A later return to the
+            # original value is now a new authoritative change.
+            self._report_climate(target_temp_low=69)
+            self._climate_rows()
+            self._report_climate(target_temp_low=68)
+            self._setpoint(rows, 'high', 770)
+            self.assertEqual(write.call_args.args[3], {'target_temp_low': 68, 'target_temp_high': 77})
+            self._report_climate(target_temp_high=73)
+            self._setpoint(rows, 'low', 670)
+            self.assertEqual(write.call_args.args[3], {'target_temp_low': 67, 'target_temp_high': 73})
+
+    def test_climate_reversal_does_not_mistake_the_original_reading_for_an_echo(self):
+        rows = self._climate_rows()
+        with patch.object(self.hub.client, 'call_service', return_value=None) as write:
+            self._setpoint(rows, 'low', 690)
+            self._setpoint(rows, 'low', 680)
+            self._report_climate(current_temperature=72)
+            self._climate_rows()
+            self._report_climate(target_temp_low=69)
+            self._setpoint(rows, 'high', 760)
+            self.assertEqual(write.call_args.args[3], {'target_temp_low': 68, 'target_temp_high': 76})
+            # After the reversal actually arrives, 69 is a new external edit.
+            self._report_climate(target_temp_low=68)
+            self._climate_rows()
+            self._report_climate(target_temp_low=69)
+            self._setpoint(rows, 'high', 770)
+            self.assertEqual(write.call_args.args[3], {'target_temp_low': 69, 'target_temp_high': 77})
+
+    def test_climate_late_ack_does_not_supersede_a_newer_report(self):
+        rows = self._climate_rows()
+        entered, release = threading.Event(), threading.Event()
+        def write(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(8))
+        with patch.object(self.hub.client, 'call_service', side_effect=write) as calls:
+            try:
+                prior = self._setpoint(rows, 'low', 690, wait=False)
+                self.assertTrue(entered.wait(3))
+                self._report_climate(target_temp_low=66)
+                latest = self._setpoint(rows, 'high', 760, wait=False)
+            finally:
+                release.set()
+            self.assertTrue(self.finished(prior))
+            self.assertTrue(self.finished(latest))
+        self.assertEqual(calls.call_args.args[3], {'target_temp_low': 66, 'target_temp_high': 76})
+
+    def test_climate_acknowledgements_do_not_survive_mode_reconnect_or_expiry(self):
+        now = [100.0]
+        self.service.clock = lambda: now[0]
+        rows = self._climate_rows()
+        with patch.object(self.hub.client, 'call_service', return_value=None) as write:
+            self._setpoint(rows, 'low', 690)
+            self._report_climate(state='auto')
+            rows = self._climate_rows()
+            self._setpoint(rows, 'high', 770)
+            self.assertEqual(write.call_args.args[3], {'target_temp_low': 68, 'target_temp_high': 77})
+            self.hub.client.connection_generation += 1
+            self._setpoint(rows, 'low', 700)
+            self.assertEqual(write.call_args.args[3], {'target_temp_low': 70, 'target_temp_high': 74})
+            now[0] += smart_device_service.CLIMATE_ECHO_LIMIT - 1
+            self._setpoint(rows, 'high', 770)
+            now[0] += 2
+            self._setpoint(rows, 'high', 780)
+            self.assertEqual(write.call_args.args[3], {'target_temp_low': 70, 'target_temp_high': 78})
+            now[0] += smart_device_service.CLIMATE_ECHO_LIMIT + 1
+            self._setpoint(rows, 'high', 760)
+            self.assertEqual(write.call_args.args[3], {'target_temp_low': 68, 'target_temp_high': 76})
 
 
 class NativeArea(unittest.TestCase):

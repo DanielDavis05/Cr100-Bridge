@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Offline WebSocket lifecycle, state ordering and authenticated picture fetching."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import http.server
 import json
+import queue
 import sys
 import threading
 import unittest
@@ -12,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ha_client
+import ha_hub
 
 
 class Socket:
@@ -56,6 +59,23 @@ class Socket:
         frame = await self.frames.get()
         if frame is None: raise StopAsyncIteration
         return frame
+
+
+class HeldReplies(Socket):
+    """Complete startup, then let the test decide when to deliver each reply."""
+    def __init__(self):
+        super().__init__()
+        self.requests = queue.Queue()
+
+    async def send(self, raw):
+        message = json.loads(raw)
+        if message['type'] in ('auth', 'subscribe_events', 'get_states'):
+            return await super().send(raw)
+        self.requests.put(message)
+
+    def reply(self, client, request, result):
+        client.loop.call_soon_threadsafe(self.push, 'reply', {
+            'type': 'result', 'id': request['id'], 'success': True, 'result': result})
 
 
 class Session(unittest.TestCase):
@@ -110,6 +130,76 @@ class Session(unittest.TestCase):
         self.assertNotIsInstance(caught.exception, ha_client.HARequestTimeout)
         self.assertFalse(caught.exception.acknowledged.is_set())
         self.assertFalse(client.connected.is_set())
+        self.assertEqual((client.pending, client.acknowledgements), ({}, {}))
+
+    @patch('ha_hub.REGISTRY_TIMEOUT', .05)
+    def test_unanswered_registry_rounds_expire_while_events_keep_arriving(self):
+        socket = HeldReplies()
+        client = self.start(socket)
+        hub = ha_hub.HAHub(client, lambda _: None)
+        self.addCleanup(hub.close)
+        for index in range(3):
+            self.assertFalse(hub.refresh())
+            client.loop.call_soon_threadsafe(socket.push, 'event', {
+                'type': 'event', 'id': socket.subscription,
+                'event': {'data': {'entity_id': 'player', 'new_state': {'state': str(index)}}}})
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), client.loop).result(2)
+            self.assertEqual(client.state('player'), {'state': str(index)})
+            self.assertTrue(client.connected.is_set())
+            self.assertEqual((client.pending, client.acknowledgements, client.registry_reads), ({}, {}, {}))
+        self.assertEqual(socket.requests.qsize(), 3 * len(ha_hub.REGISTRIES))
+
+    def test_registry_callers_share_a_request_until_the_last_waiter_leaves(self):
+        socket = HeldReplies()
+        client = self.start(socket)
+        payload = {'type': 'config/entity_registry/list'}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(client.call, payload, 2)
+            sent = socket.requests.get(timeout=1)
+            with self.assertRaises(ha_client.HARequestTimeout):
+                client.call(payload, timeout=.05)
+            self.assertTrue(socket.requests.empty())
+            socket.reply(client, sent, [{'id': 'shared'}])
+            self.assertEqual(first.result(2), [{'id': 'shared'}])
+        self.assertEqual((client.pending, client.acknowledgements, client.registry_reads), ({}, {}, {}))
+
+    def test_close_settles_outstanding_registry_read_before_stopping_loop(self):
+        socket = HeldReplies()
+        client = self.start(socket)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiting = pool.submit(client.call, {'type': 'config/area_registry/list'}, 2)
+            socket.requests.get(timeout=1)
+            client.close()
+            with self.assertRaisesRegex(ha_client.HAError, 'Connection lost'):
+                waiting.result(timeout=1)
+        self.assertEqual((client.pending, client.acknowledgements, client.registry_reads), ({}, {}, {}))
+
+    def test_late_read_results_do_not_complete_a_retry_or_retire_a_write(self):
+        socket = HeldReplies()
+        client = self.start(socket)
+        with self.assertRaises(ha_client.HARequestTimeout) as error:
+            client.call_service('light', 'turn_on', 'light.study', timeout=.05)
+        write = socket.requests.get(timeout=1)
+        ack = error.exception.acknowledged
+        for payload in ({'type': 'config/device_registry/list'},
+                        {'type': 'media_player/browse_media', 'entity_id': 'player'},
+                        {'type': 'call_service', 'domain': 'sonos', 'service': 'get_queue'}):
+            with self.subTest(payload=payload), ThreadPoolExecutor(max_workers=1) as pool:
+                with self.assertRaises(ha_client.HARequestTimeout):
+                    client.call(payload, timeout=.05)
+                old = socket.requests.get(timeout=1)
+                retry = pool.submit(client.call, payload, 2)
+                new = socket.requests.get(timeout=1)
+                self.assertNotEqual(new['id'], old['id'])
+                socket.reply(client, old, ['old'])
+                socket.reply(client, new, ['new'])
+                self.assertEqual(retry.result(2), ['new'])
+                self.assertEqual(list(client.pending), [write['id']])
+                self.assertEqual(client.acknowledgements, {write['id']: ack})
+                self.assertFalse(ack.is_set())
+        socket.reply(client, write, {})
+        self.assertTrue(ack.wait(2))
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), client.loop).result(2)
         self.assertEqual((client.pending, client.acknowledgements), ({}, {}))
 
 

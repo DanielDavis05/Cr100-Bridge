@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
-from alarms import (AlarmError, AlarmMediaRef, AlarmProviderRegistry, AlarmService,
+from alarms import (HISTORY_LIMIT, RECOVERY_SECONDS, AlarmError, AlarmMediaRef, AlarmProviderRegistry, AlarmService,
                     CallbackAlarmExecutor,
                     NativeAlarmProgram, PlaybackRequest, next_occurrence)
 
@@ -185,11 +185,43 @@ class Alarms(unittest.TestCase):
         self.assertEqual(self.service.store.run(run['id'])['status'], 'snoozed')
 
     def test_pause_does_not_stop_playback_after_manual_takeover(self):
+        for action in ('Pause', 'Stop'):
+            with self.subTest(action=action):
+                alarm = self.save()
+                run = self.service.run_now(alarm['id'])
+                self.player.current['kitchen'] = 'manual-selection'
+                self.assertIsNone(self.service.action('AVTransport', action, {}, 'kitchen'))
+                self.assertEqual(self.service.store.run(run['id'])['status'], 'superseded')
+                self.assertFalse(any(event[0] == 'stop' for event in self.player.events))
+
+    def test_transport_cancels_a_pending_retry_without_claiming_the_current_source(self):
+        self.provider.failure = AlarmError('lookup failed')
         alarm, run = self.fire()
-        self.player.current['kitchen'] = 'manual-selection'
-        self.assertEqual(self.service.action('AVTransport', 'Pause', {}, 'kitchen'), {})
-        self.assertEqual(self.service.store.run(run['id'])['status'], 'superseded')
-        self.assertFalse(any(event[0] == 'stop' for event in self.player.events))
+        self.assertEqual(run['status'], 'retry')
+        self.assertIsNone(self.service.action('AVTransport', 'Stop', {}, 'kitchen'))
+        self.provider.failure = None
+        self.clock.advance(5)
+        self.service.tick()
+        self.assertEqual(self.service.store.run(run['id'])['status'], 'cancelled')
+        self.assertEqual(len(self.provider.calls), 1)
+        self.assertEqual(self.player.events, [])
+
+    def test_failed_simultaneous_alarm_cannot_retry_after_short_winner_finishes(self):
+        self.save(volume=90)
+        self.save(media_ref={'provider': 'chime', 'content_id': 'default'}, volume=12, duration=1)
+        self.provider.failure = AlarmError('lookup failed')
+        self.clock.advance(10)
+        self.service.tick()
+        first, winner = self.service.store.runs()
+        self.assertEqual((first['status'], winner['status']), ('superseded', 'playing'))
+        self.provider.failure = None
+        self.clock.advance(1)
+        self.service.tick()
+        self.clock.advance(4)
+        self.service.tick()
+        self.assertEqual(len(self.provider.calls), 1)
+        self.assertEqual([event[0] for event in self.player.events], ['chime', 'stop'])
+        self.assertEqual(self.player.events[0][1]['volume'], 12)
 
     def test_duplicate_due_alarms_ring_once_without_changing_stored_alarms(self):
         first, duplicate = self.save(), self.save()
@@ -200,6 +232,17 @@ class Alarms(unittest.TestCase):
         self.assertEqual([run['alarm_id'] for run in runs], [first['id'], duplicate['id']])
         self.assertEqual(sum(event[0] == 'play' for event in self.player.events), 1)
         self.assertTrue(all(alarm['enabled'] for alarm in self.service.list()))
+
+    def test_slow_acknowledgement_does_not_defeat_same_occurrence_suppression(self):
+        self.save(duration=30)
+        self.save(duration=30)
+        self.provider.on_resolve = lambda: self.clock.advance(12)
+        self.clock.advance(10)
+        self.service.tick(now=self.clock())
+        first, second = self.service.store.runs()
+        self.assertEqual((first['status'], second['status']), ('playing', 'superseded'))
+        self.assertEqual(first['deadline'], self.clock() + 30)
+        self.assertEqual(len(self.provider.calls), 1)
 
     def test_recent_alarm_in_another_room_does_not_suppress_due_alarm(self):
         self.save(); self.save(room='patio')
@@ -441,6 +484,255 @@ class Alarms(unittest.TestCase):
         self.assertEqual(self.player.events, [])
         self.assertEqual(self.service.store.runs()[-1]['status'], 'cancelled')
 
+    def test_definition_scan_cannot_claim_a_deleted_disabled_or_replaced_alarm(self):
+        web = self.make(executor=False)
+        self.save()
+        deleted, disabled, edited = [self.save(room=room) for room in ('patio', 'hall', 'bedroom')]
+        def change_others():
+            self.provider.on_resolve = None
+            web.delete(deleted['id'])
+            web.save({'id': disabled['id'], 'enabled': False})
+            web.save({'id': edited['id'], 'room': 'studio'})
+        self.provider.on_resolve = change_others
+        self.clock.advance(10)
+        self.service.tick()
+        self.clock.advance(1)
+        self.service.tick()
+        self.assertEqual([event[-1]['room'] for event in self.player.events], ['kitchen'])
+        for stale in (deleted, disabled, edited):
+            self.assertIsNone(self.service.store.claim(stale, self.clock(), self.clock()))
+
+    def test_failed_resolution_cannot_revive_a_cancelled_retry_or_fallback(self):
+        web = self.make(executor=False)
+        for attempts in (1, 2):
+            alarm = self.save()
+            self.service.max_attempts = attempts
+            def cancel():
+                web.delete(alarm['id'])
+                raise RuntimeError('directory offline')
+            self.provider.on_resolve = cancel
+            run = self.service.run_now(alarm['id'])
+            self.assertEqual(run['status'], 'cancelled')
+            self.clock.advance(5)
+            self.service.tick()
+        self.assertEqual(self.player.events, [])
+
+    def test_edit_between_failed_dispatch_and_chime_cancels_both(self):
+        web = self.make(executor=False)
+        alarm = self.save()
+        def fail(request, context):
+            web.save({'id': alarm['id'], 'enabled': False})
+            raise AlarmError('renderer refused source')
+        with patch.object(self.service.executor, '_execute', side_effect=fail):
+            run = self.service.run_now(alarm['id'])
+        self.assertEqual(run['status'], 'cancelled')
+        self.assertEqual(self.player.events, [])
+
+    def test_cancel_during_renderer_acknowledgement_stops_only_the_late_owner(self):
+        web = self.make(executor=False)
+        for takeover in (False, True):
+            alarm = self.save()
+            def acknowledge(request, context):
+                handle = self.player.execute(request, context)
+                web.delete(alarm['id'])
+                if takeover: self.player.current['kitchen'] = 'manual'
+                return handle
+            with patch.object(self.service.executor, '_execute', side_effect=acknowledge):
+                run = self.service.run_now(alarm['id'])
+            self.assertEqual(run['status'], 'cancelled')
+            self.assertEqual('kitchen' in self.player.current, takeover)
+        self.assertEqual([event[0] for event in self.player.events], ['play', 'stop', 'play'])
+
+    def test_late_acknowledgement_after_delete_recovers_a_failed_cleanup_stop_on_restart(self):
+        web = self.make(executor=False)
+        alarm = self.save()
+        def acknowledge_after_delete(request, context):
+            handle = self.player.execute(request, context)
+            web.delete(alarm['id'], expected_revision=alarm['revision'])
+            return handle
+        with patch.object(self.service.executor, '_execute', side_effect=acknowledge_after_delete), \
+             patch.object(self.service.executor, 'stop', side_effect=TimeoutError('lost Stop reply')):
+            run = self.service.run_now(alarm['id'])
+        self.assertEqual(run['status'], 'cancelling')
+        self.assertEqual(self.service.store.run(run['id'])['handle'], self.player.current['kitchen'])
+        self.assertIsNone(self.service.action('AVTransport', 'Pause', {}, 'kitchen'))
+        self.close_service(self.service)
+        self.service = self.make()
+        self.assertEqual(self.service.store.run(run['id'])['status'], 'cancelled')
+        self.assertEqual([event[0] for event in self.player.events], ['play', 'stop'])
+        self.assertNotIn('kitchen', self.player.current)
+
+    def test_stale_delete_rechecks_revision_inside_the_store_transaction(self):
+        web = self.make(executor=False)
+        alarm, run = self.fire()
+        original = web.store.delete
+        def edit_before_delete(alarm_id, **kwargs):
+            self.service.save({'id': alarm_id, 'volume': 55})
+            return original(alarm_id, **kwargs)
+        with patch.object(web.store, 'delete', side_effect=edit_before_delete):
+            with self.assertRaises(AlarmError) as error:
+                web.delete(alarm['id'], expected_revision=alarm['revision'])
+        self.assertEqual(error.exception.code, 409)
+        self.assertEqual(web.store.get(alarm['id'])['volume'], 55)
+        self.assertEqual(web.store.run(run['id'])['status'], 'playing')
+
+    def test_queued_preview_keeps_revision_even_for_legacy_callers(self):
+        web = self.make(executor=False)
+        alarm = self.save(volume=5)
+        cmd = web.command('test', alarm_id=alarm['id'])
+        self.assertEqual(cmd['expected_revision'], alarm['revision'])
+        web.save({'id': alarm['id'], 'room': 'patio', 'volume': 90})
+        self.service.tick()
+        self.assertEqual(web.store.command(cmd['id'])['state'], 'failed')
+        self.assertEqual(self.player.events, [])
+        with self.assertRaises(AlarmError) as error:
+            web.command('test', alarm_id=alarm['id'], expected_revision=alarm['revision'])
+        self.assertEqual(error.exception.code, 409)
+
+    def test_web_commands_never_retarget_a_new_alarm_in_the_same_room(self):
+        web = self.make(executor=False)
+        alarm, run = self.fire()
+        second = self.save(time='17:00')
+        reviewed = dict(room=alarm['room'], alarm_id=alarm['id'], run_id=run['id'],
+                        expected_revision=alarm['revision'])
+        controls = [web.command(action, **reviewed) for action in ('snooze', 'stop')]
+        controls.append(web.command('stop', room='kitchen'))
+        current = self.service.run_now(second['id'])
+        for incorrect in (dict(run_id=current['id']), dict(alarm_id=second['id']), dict(room='patio')):
+            with self.assertRaises(AlarmError):
+                web.command('stop', **{**reviewed, **incorrect})
+        self.service.tick()
+        self.assertEqual([web.store.command(c['id'])['state'] for c in controls], ['failed'] * 3)
+        self.assertEqual(self.player.current['kitchen'], current['id'])
+        self.assertEqual(web.store.run(current['id'])['status'], 'playing')
+
+    def test_web_control_checks_revision_again_after_ownership_io(self):
+        web = self.make(executor=False)
+        for action in ('snooze', 'stop'):
+            alarm = self.save()
+            run = self.service.run_now(alarm['id'])
+            cmd = web.command(action, alarm_id=alarm['id'], run_id=run['id'], expected_revision=1)
+            def edit(context, handle):
+                if handle == run['id'] and web.store.get(alarm['id'])['revision'] == 1:
+                    web.save({'id': alarm['id'], 'volume': 40})
+                return self.player.owns(context, handle)
+            with patch.object(self.service.executor, 'owns', side_effect=edit):
+                self.service.tick()
+            self.assertEqual(web.store.command(cmd['id'])['state'], 'failed')
+            self.assertEqual(self.player.current['kitchen'], run['id'])
+        self.assertFalse(any(event[0] == 'stop' for event in self.player.events))
+
+    def test_web_snooze_cancel_after_resume_cannot_stop_the_child_run(self):
+        alarm, parent = self.fire()
+        self.service.snooze('kitchen', 10)
+        web = self.make(executor=False)
+        self.clock.advance(10)
+        self.service.tick()
+        child = self.service.active('kitchen')[0]
+        self.assertNotEqual(child['id'], parent['id'])
+        for action in ('stop', 'cancel_snooze', 'snooze'):
+            with self.assertRaises(AlarmError) as error:
+                web.command(action, room='kitchen', alarm_id=alarm['id'], expected_revision=alarm['revision'],
+                            run_id=parent['id'])
+            self.assertEqual(error.exception.code, 409)
+        self.assertEqual(self.player.current['kitchen'], child['handle'])
+
+    def test_delete_during_stop_uses_the_single_acknowledged_stop(self):
+        alarm, run = self.fire()
+        web = self.make(executor=False)
+        def delete_and_stop(context, handle):
+            web.delete(alarm['id'])
+            self.player.events.append(('stop', handle))
+            # Many Sonos sources retain their URI after Stop.
+        with patch.object(self.service.executor, 'stop', side_effect=delete_and_stop) as stop:
+            self.service.stop('kitchen')
+            self.service.tick()
+            stop.assert_called_once()
+        self.assertEqual(web.store.run(run['id'])['status'], 'cancelled')
+
+    def test_failed_stop_reconciliation_is_bounded_and_releases_controls(self):
+        _, run = self.fire(duration=10)
+        self.clock.advance(10)
+        with patch.object(self.service.executor, 'stop', side_effect=OSError('stop timed out')) as stop:
+            self.service.tick()
+            self.assertEqual(self.service.store.run(run['id'])['status'], 'cancelling')
+            self.assertIsNone(self.service.action('AVTransport', 'Pause', {}, 'kitchen'))
+            self.clock.advance(RECOVERY_SECONDS - 1)
+            self.service.tick()
+            self.clock.advance(1)
+            self.service.tick()
+            self.assertEqual(self.service.store.run(run['id'])['status'], 'failed')
+            self.assertEqual(stop.call_count, 2)
+
+    def test_recovered_handle_after_lost_acknowledgement_does_not_replay(self):
+        def lose_acknowledgement(request, context):
+            self.player.execute(request, context)
+            raise TimeoutError()
+        with patch.object(self.service.executor, '_execute', side_effect=lose_acknowledgement):
+            alarm = self.save()
+            result = self.service.run_now(alarm['id'])
+        self.assertEqual(result['status'], 'uncertain')
+        self.clock.advance(5)
+        self.service.tick()
+        self.service.tick()
+        run = self.service.store.run(result['id'])
+        self.assertEqual((run['status'], run['handle']), ('playing', run['id']))
+        self.assertEqual(run['deadline'], run['dispatch_at'] + alarm['duration'])
+        self.assertEqual(self.service.store.get_meta('alarm_run_sequence'), 1)
+        self.assertEqual([event[0] for event in self.player.events], ['play'])
+
+    def test_snapshot_identifies_playing_run_even_after_a_later_failed_test(self):
+        alarm, run = self.fire()
+        self.clock.advance(1)
+        self.player.failure = self.player.fallback_failure = AlarmError('refused')
+        failed = self.service.run_now(alarm['id'])
+        web = self.make(executor=False)
+        item = web.snapshot()['alarms'][0]
+        self.assertEqual(item['last_run']['id'], failed['id'])
+        self.assertEqual(item['run_id'], run['id'])
+        self.assertEqual(item['active_run']['room'], 'kitchen')
+        cmd = web.command('stop', room='kitchen', alarm_id=item['id'], run_id=item['run_id'],
+                          expected_revision=item['revision'])
+        self.service.tick()
+        self.assertEqual(web.store.command(cmd['id'])['result'], True)
+        self.assertEqual(web.store.run(run['id'])['status'], 'stopped')
+
+    def test_unknown_acknowledgement_expires_across_restart_without_claiming_controls(self):
+        self.player.failure = TimeoutError('ack lost')
+        alarm, run = self.fire(duration=None)
+        self.assertEqual(run['status'], 'uncertain')
+        self.assertIsNone(self.service.list()[0]['active_run'])
+        for action in ('Pause', 'Stop'):
+            self.assertIsNone(self.service.action('AVTransport', action, {}, alarm['room']))
+        self.clock.advance(RECOVERY_SECONDS - 1)
+        self.close_service(self.service)
+        self.service = self.make()
+        self.assertEqual(self.service.store.run(run['id'])['status'], 'uncertain')
+        self.clock.advance(1)
+        self.service.tick()
+        self.assertEqual(self.service.store.run(run['id'])['status'], 'failed')
+        self.assertEqual([event[0] for event in self.player.events], ['play'])
+        self.assertFalse(self.service.active('kitchen'))
+
+    def test_recovered_existing_handle_promotes_once_and_preserves_deadline(self):
+        alarm, run = self.fire(duration=300)
+        self.close_service(self.service)
+        handle = self.player.current.pop('kitchen')
+        events = []
+        self.service = self.make(on_change=events.append)
+        self.assertEqual(self.service.store.run(run['id'])['status'], 'uncertain')
+        events.clear()
+        self.player.current['kitchen'] = handle
+        self.clock.advance(15)
+        self.service.tick()
+        self.service.tick()
+        result = self.service.store.run(run['id'])
+        self.assertEqual((result['status'], result['deadline']), ('playing', run['deadline']))
+        self.assertIsNone(result.get('error'))
+        self.assertEqual([event['event'] for event in events], ['alarm-run-changed'])
+        self.assertEqual(self.service.event_values('AVTransport', 'kitchen')['AlarmRunning'], '1')
+        self.assertEqual(self.service.store.get_meta('alarm_run_sequence'), 1)
+
     def test_old_missed_alarm_is_journaled_without_late_audio(self):
         self.save(); self.clock.advance(3600); self.service.tick()
         self.assertEqual(self.player.events, [])
@@ -586,6 +878,174 @@ class Alarms(unittest.TestCase):
         self.fire(recurrence='ONCE')
         self.clock.advance(86400); self.service.tick()
         self.assertEqual(len(self.provider.calls), 1)
+
+    def test_implicit_once_date_follows_time_zone_rearm_and_web_round_trip(self):
+        alarm = self.save(recurrence='ONCE')
+        moved = self.service.save({**self.service.list()[0], 'time': '11:30:00'})
+        self.assertEqual(moved['once_date'], '2026-11-04')
+        shifted = self.service.save({'id': alarm['id'], 'timezone': 'America/Los_Angeles'})
+        self.assertEqual(shifted['once_date'], '2026-11-03')
+        self.assertEqual(next_occurrence(shifted, self.clock()), stamp('2026-11-03T19:30:00Z'))
+        self.service.save({'id': alarm['id'], 'enabled': False})
+        self.clock.advance(86400)
+        enabled = self.service.save({'id': alarm['id'], 'enabled': True})
+        self.assertEqual(enabled['once_date'], '2026-11-04')
+
+    def test_consumed_once_displays_complete_and_can_be_rearmed_at_same_second(self):
+        alarm, run = self.fire(recurrence='ONCE')
+        item = self.service.list()[0]
+        self.assertTrue(item['completed'])
+        self.assertIsNone(item['next_occurrence'])
+        self.assertEqual(item['active_run']['id'], run['id'])
+        entry = ET.fromstring(self.service.native_list()['CurrentAlarmList'])[0]
+        self.assertEqual(entry.get('Enabled'), '0')
+        changed = self.service.save({'id': alarm['id'], 'volume': 41})
+        self.assertEqual(changed['once_date'], alarm['once_date'])
+        rearmed = self.service.save({'id': alarm['id'], 'enabled': True})
+        self.assertEqual(next_occurrence(rearmed, self.clock()), self.clock() + 86400)
+        self.assertFalse(self.service.list()[0]['completed'])
+
+    def test_explicit_once_date_survives_edits_even_beyond_one_year(self):
+        alarm = self.save(recurrence='ONCE', once_date='2028-04-04')
+        edited = self.service.save({**alarm, 'time': '11:30:00'})
+        self.assertEqual(next_occurrence(edited, self.clock()), stamp('2028-04-04T11:30:00Z'))
+        self.service.save({'id': alarm['id'], 'enabled': False})
+        self.clock.advance(800 * 86400)
+        enabled = self.service.save({'id': alarm['id'], 'enabled': True})
+        self.assertEqual(enabled['once_date'], '2028-04-04')
+        self.assertTrue(self.service.list()[0]['completed'])
+
+    def test_retry_begins_at_resolution_failure_and_duration_at_acknowledgement(self):
+        def slow_failure():
+            self.provider.on_resolve = None
+            self.clock.advance(12)
+            raise TimeoutError('provider timeout')
+        self.provider.on_resolve = slow_failure
+        alarm, run = self.fire(duration=10)
+        self.assertEqual(run['retry_at'], self.clock() + 5)
+        self.service.set_clock_offset(-3600, time_server='')
+        self.clock.advance(4)
+        self.service.tick()
+        self.assertEqual(len(self.provider.calls), 1)
+        def slow_acknowledgement(request, context):
+            self.clock.advance(12)
+            return self.player.execute(request, context)
+        with patch.object(self.service.executor, '_execute', side_effect=slow_acknowledgement):
+            self.clock.advance(1)
+            self.service.tick()
+        playing = self.service.store.run(run['id'])
+        self.assertEqual(playing['started_at'], self.service.clock())
+        self.assertEqual(playing['deadline'], self.service.clock() + alarm['duration'])
+
+    def test_wall_jumps_do_not_move_live_retry_snooze_sleep_or_duration(self):
+        elapsed = [0]
+        self.close_service(self.service)
+        self.service = self.make(monotonic=lambda: elapsed[0])
+        self.provider.failure = OSError()
+        _, run = self.fire(duration=10)
+        self.provider.failure = None
+        self.clock.advance(3600)
+        elapsed[0] += 4
+        self.service.tick()
+        self.assertEqual(self.service.store.run(run['id'])['status'], 'retry')
+        self.clock.advance(-7200)
+        elapsed[0] += 1
+        self.service.tick()
+        self.assertEqual(self.service.store.run(run['id'])['status'], 'playing')
+        self.service.snooze('kitchen', 30)
+        self.player.current['patio'] = 'sleep'
+        self.service.set_sleep_timer('patio', 30)
+        self.clock.advance(7200)
+        elapsed[0] += 29
+        self.service.tick()
+        self.assertEqual(self.service.sleep_timer('patio')['RemainingSleepTimerDuration'], '0:00:01')
+        self.assertEqual(self.service.store.run(run['id'])['status'], 'snoozed')
+        elapsed[0] += 1
+        self.service.tick()
+        self.assertNotIn('patio', self.player.current)
+        child = self.service.active('kitchen')[0]
+        self.assertEqual(child['parent_id'], run['id'])
+        self.clock.advance(-7200)
+        elapsed[0] += 10
+        self.service.tick()
+        self.assertEqual(self.service.store.run(child['id'])['status'], 'expired')
+
+    def test_backward_clock_on_restart_cannot_add_an_hour_to_a_retry_or_timer(self):
+        self.provider.failure = OSError()
+        _, run = self.fire(duration=10)
+        self.player.current['patio'] = 'sleep'
+        self.service.set_sleep_timer('patio', 10)
+        self.close_service(self.service)
+        self.clock.advance(-3600)
+        self.service = self.make()
+        self.provider.failure = None
+        self.clock.advance(5)
+        self.service.tick()
+        self.assertEqual(self.service.store.run(run['id'])['status'], 'playing')
+        self.assertEqual(self.service.sleep_timer('patio')['RemainingSleepTimerDuration'], '0:00:05')
+        self.clock.advance(5)
+        self.service.tick()
+        self.assertNotIn('patio', self.player.current)
+
+    def test_timer_replaced_or_cleared_during_ownership_check_wins_across_connections(self):
+        other = self.make()
+        self.player.current['kitchen'] = 'same-track'
+        for replacement, remaining in ((600, '0:10:00'), (None, '')):
+            original = self.service.set_sleep_timer('kitchen', 30)
+            self.clock.advance(30)
+            def replace(context, handle):
+                other.set_sleep_timer('kitchen', replacement)
+                return True
+            with patch.object(self.service.executor, 'owns', side_effect=replace):
+                self.service.tick()
+            new = self.service.sleep_timer('kitchen')
+            self.assertEqual(new['RemainingSleepTimerDuration'], remaining)
+            self.assertEqual(int(new['CurrentSleepTimerGeneration']),
+                             int(original['CurrentSleepTimerGeneration']) + 1)
+            self.assertEqual(self.player.current['kitchen'], 'same-track')
+
+    def test_retired_runs_remain_deduplicated_and_latest_per_alarm_is_preserved(self):
+        alarm, rare = self.save(), self.save(room='patio')
+        store = self.service.store
+        first = self.clock() - 3600
+        rare_run = store.claim(rare, first - 60, first - 60)
+        store.update_run(rare_run['id'], status='expired')
+        for i in range(HISTORY_LIMIT + 10):
+            row = store.claim(alarm, first + i, first + i)
+            store.update_run(row['id'], status='expired')
+        self.assertLessEqual(len(store.runs()), HISTORY_LIMIT + 1)
+        self.assertIsNone(store.occurrence(alarm['id'], first))
+        self.close_service(self.service)
+        self.service = self.make()
+        self.assertIsNone(self.service.store.claim(alarm, first, self.clock()))
+        self.assertIsNotNone(self.service.store.claim(alarm, first - 1, self.clock()))
+        decoded = []
+        loads = json.loads
+        def count_history(*args, **kw):
+            value = loads(*args, **kw)
+            if isinstance(value, dict) and value.get('status') == 'expired': decoded.append(value['id'])
+            return value
+        with patch('alarms.json.loads', side_effect=count_history):
+            self.assertFalse(self.service.active('kitchen'))
+            self.assertEqual(decoded, [])
+            snapshot = self.service.snapshot()
+        self.assertLessEqual(len(decoded), 102)
+        self.assertEqual(len(snapshot['runs']), 100)
+        self.assertEqual(snapshot['alarms'][1]['last_run']['id'], rare_run['id'])
+
+    def test_retired_command_request_ids_cannot_be_replayed(self):
+        web = self.make(executor=False)
+        alarm = self.save()
+        pending = web.command('test', alarm_id=alarm['id'])
+        for i in range(HISTORY_LIMIT + 10):
+            cmd = web.command('test', alarm_id=alarm['id'], request_id='request-%d' % i)
+            web.store.update_command(cmd['id'], state='complete')
+        self.assertEqual(len(web.snapshot()['commands']), 100)
+        self.assertEqual(len(web.store.commands()), HISTORY_LIMIT + 1)
+        self.assertEqual(web.store.commands('pending'), [pending])
+        with self.assertRaises(AlarmError) as error:
+            web.command('test', alarm_id=alarm['id'], request_id='request-0')
+        self.assertEqual(error.exception.code, 409)
 
     def test_sleep_timer_and_cancellation_share_all_sources(self):
         self.player.current['kitchen'] = 'spotify-playback-generation'

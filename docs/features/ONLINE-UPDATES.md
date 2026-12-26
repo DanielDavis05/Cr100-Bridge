@@ -49,9 +49,10 @@ withdrawals it has learned from a signed catalog.
    [STOCK-BOOTSTRAP.md](STOCK-BOOTSTRAP.md)).
 
 The web UI reports upload progress and validation errors inline and refreshes
-pending-update status. The offer carries the uploaded package's SHA-256
-identity; if another administrator replaces the upload in between, the stale
-request is rejected.
+pending-update status. The offer carries both the uploaded package's SHA-256
+identity and an identifier for this selection. If another administrator
+replaces the upload, even with identical bytes, the earlier confirmation is
+rejected. Cancelling a completed transfer cannot undo a confirmed installation.
 
 **Cancel update** withdraws the offer before the download starts. During the
 tracking window, **Cancel tracking** withdraws the offer, blocks new download
@@ -152,14 +153,17 @@ its real embedded version; it does not fabricate a different version. Reporting
 that version before download leaves the selection armed for an install attempt.
 After downloading, ordinary target-version reports leave an identical-version
 attempt in `downloading`, available for another download/check until cancellation
-or expiry. The stock version cannot distinguish custom builds.
+or expiry. A catalog withdrawal blocks new downloads while the bridge tracks
+any transfer already underway. The stock version cannot distinguish custom builds.
 
 V3 adds package-specific installed-movie evidence. Validation extracts the single
 canonical `cfw3:<64 lowercase hexadecimal digits>` literal from the staged
 package's actual `/opt/swf/MainUI.swf`, storing it as `cfw_build_id`. The newly
 started movie reports it through `SetString('CR100_CFWBuild', ...)`. Only the
-paired controller with a downloading selection, exact expected build marker,
-and reported target version can complete that selection. A label such as `v3`,
+paired controller with a completed transfer, exact expected build marker,
+and reported target version can complete that selection. A matching heartbeat
+from the already running build cannot establish a successful reinstall. The
+bridge keeps such attempts unconfirmed. A label such as `v3`,
 a marker from a different image, another controller, or a version-only report
 cannot do so. V2 packages without a marker remain honestly unverified and
 retryable. This is a cooperative startup receipt on the paired controller
@@ -258,12 +262,16 @@ build's `build-info.json`:
    - `DOWNLOAD` fetches the GitHub commit archive once per job, verifies its
      structure, and stamps `build-info.json`.
    - `FLASHWRITE` stages a new `/opt/cr100-bridge/releases/release-*` tree,
-     builds its `.venv`, verifies imports, updates unit/CLI files, and
-     atomically flips `/opt/cr100-bridge/current` while keeping older releases
-     for rollback.
-   - `REBOOT` advances `BootSeq` and software version, notifies the controller,
-     and restarts `cr100-webui.service` and `cr100-bridge.service` right after
-     `DoPostUpdateTasks` (with a 5 s fallback timer).
+     builds its `.venv` and verifies imports. The running release stays selected.
+   - Once all participants reach `REBOOT`, the updater installs the new unit
+     and CLI files and switches `/opt/cr100-bridge/current`. An independent
+     worker restarts the web UI and bridge supervisor. `DoPostUpdateTasks`
+     can bring the restart forward.
+3. Both web and controller installations stay in `restarting` until the worker
+   verifies the running release, web session endpoint and player status.
+   On failure the worker restores the previous release and host files and
+   restarts the services. If recovery is interrupted, the saved activation
+   record and backups allow recovery to resume on startup.
 
 The explicit laboratory `UpdateService.check(..., demonstration=True)` path
 retains the simulated stub behavior (`stub=True`) for offline tests without

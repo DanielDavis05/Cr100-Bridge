@@ -16,9 +16,8 @@ import xml.etree.ElementTree as ET
 
 from content import ContentSource, Node, PAGE_LIMIT
 from ha_client import HARequestUncertain
-from smart_devices import (CLIMATE_TARGET_RANGE, CLIMATE_TARGET_TEMP,
-                           SmartCatalogue, area_container, room_container,
-                           snap_tenths)
+from smart_devices import (CLIMATE_TARGETS, ONE_SHOT, UNAVAILABLE,
+                           ClimateTargetSpec, SmartCatalogue, area_container, room_container)
 from ui_events import UIEventError, UIResult
 
 EXTERNAL_INTERVAL = 2.0
@@ -29,8 +28,7 @@ ACTION_TIMEOUT = 10.0
 CLIMATE_ACTION_TIMEOUT = 25.0
 UNCERTAIN_LIMIT = 30.0
 CLIMATE_UNCERTAIN_LIMIT = 60.0
-CLIMATE_MIN_GAP_F = 20
-CLIMATE_MIN_GAP_C = 10
+CLIMATE_ECHO_LIMIT = 60.0  # bound an acknowledged edit if HA never reports a new target
 # A controller turning a level slider sends a value every second or so, and
 # the light keeps changing for a while after each one. Every list publish makes
 # the controller run a blocking Browse, so while a level gesture is in progress
@@ -39,11 +37,6 @@ LEVEL_HOLD = 1.5        # seconds after the latest level action (received, start
                         # a level call still in flight holds its targets throughout
 LEVEL_CHANGE_QUIET = 1.0  # seconds after the target's latest state change
 LEVEL_HOLD_MAX = 8.0    # never hold a list update longer than this after a gesture's first action
-# A power press is shown at once: from receipt until HA reports the requested
-# state (or the request fails), the bridge lists its targets in that state, so a
-# second press made before the light settles reads the new state and a stale
-# event mid-transition never flips the row back.
-DOMAINS = {'light', 'switch', 'input_boolean', 'fan', 'scene', 'script', 'climate'}
 
 
 @dataclass
@@ -71,7 +64,29 @@ class Job:
     held: tuple = ()
     power: tuple = ()
     setpoints: dict = field(default_factory=dict)
-    setpoint_order: tuple = ()
+
+
+@dataclass(frozen=True)
+class SetpointEdit:
+    value: int
+    view: str
+    generation: int
+    started: float
+
+
+@dataclass
+class AcknowledgedSetpoint:
+    spec: ClimateTargetSpec
+    generation: int
+    history: tuple
+    until: float
+
+    def reconcile(self, reported):
+        # The first entry is the last HA reading. Keep it until HA moves
+        # forward, even for a quick reversal such as 68 -> 69 -> 68.
+        if reported not in self.history: return None
+        self.history = self.history[self.history.index(reported):]
+        return self.history[-1] if len(self.history) > 1 else None
 
 
 class SmartDeviceService:
@@ -91,15 +106,17 @@ class SmartDeviceService:
         self.uncertain = []
         self.snapshot, self.snapshot_revision = hub.snapshot(), hub.revision
         self.changed_entities, self.refresh_all = set(), True
-        self.own_until, self.entity_index = {}, {}
+        self.own_until = {}
         self.level_holds, self.deferred = {}, {}
-        # entity -> {'on': requested state, 'jobs': unfinished power jobs, 'until': expiry}
+        # Show power presses at once, so another press during a transition
+        # reverses the last request even if the light hasn't settled yet.
         self.power_targets = {}
+        self.acknowledged_setpoints = {}
+        self.changing_modes = {}
         self.notify_batch = None
         self.closed, self.revision = False, 0
-        self.catalogue = SmartCatalogue(self.snapshot, dict(self.client.states))
+        self.catalogue = SmartCatalogue(self.snapshot, dict(self.client.states), config=self.config)
         self.connected = self.client.connected.is_set()
-        self._index()
         self._state_listener = self.state_changed
         self._hub_listener = self.hub_changed
         self.client.listeners.append(self._state_listener)
@@ -190,18 +207,12 @@ class SmartDeviceService:
         view.rows, view.signature, view.painted = rows, signature, visible
         return changed, structural
 
-    def _index(self):
-        # Include registry candidates without a state, so their first state can
-        # add a row. Every unrelated state_changed costs just this dict lookup.
-        self.entity_index = {
-            entity_id: True for entity_id, e in self.catalogue.registry_entities.items()
-            if entity_id.split('.', 1)[0] in DOMAINS
-            and not any(e.get(k) for k in ('disabled_by', 'hidden_by', 'entity_category'))
-            and self.catalogue.resolve_area({'backend': 'ha', 'key': entity_id}) is not None}
-        self.entity_index.update({entity_id: True for entity_id in self.catalogue.referenced_entities})
+    @property
+    def entity_index(self):
+        return self.catalogue.watched_entities
 
     def state_changed(self, entity_id, state):
-        if self.entity_index.get(entity_id) is None: return
+        if entity_id not in self.entity_index: return
         with self.condition:
             self.state_versions[entity_id] = self.state_versions.get(entity_id, 0) + 1
             self.changed_entities.add(entity_id)
@@ -217,13 +228,56 @@ class SmartDeviceService:
         for entity, target in list(self.power_targets.items()):
             state = states.get(entity)
             actual = state.get('state') if isinstance(state, dict) else None
-            if actual in (None, 'unavailable', 'unknown') or not target['jobs'] and (
+            if actual is None or actual in UNAVAILABLE or not target['jobs'] and (
                     actual == ('on' if target['on'] else 'off') or now >= target['until']):
                 del self.power_targets[entity]
                 continue
             if actual != ('on' if target['on'] else 'off'):
                 states[entity] = dict(state, state='on' if target['on'] else 'off')
         return states
+
+    def _remember_setpoints(self, entity, values, generation):
+        """Only successful range writes can supply the next edit's other limit."""
+        if 'low' not in values or generation != self.client.connection_generation: return
+        entity_id = entity['entity_id']
+        until = self.clock() + CLIMATE_ECHO_LIMIT
+        for target, value in values.items():
+            before = entity['setpoints'][target]
+            key = (entity_id, target)
+            prior = self.acknowledged_setpoints.get(key)
+            if before == value:
+                if prior: prior.until = until  # both limits were acknowledged again
+                continue
+            history = prior.history if prior else (before,)
+            # Bound intermediate echoes without losing the original reading.
+            if len(history) > MAX_PENDING: history = history[:1] + history[2:]
+            self.acknowledged_setpoints[key] = AcknowledgedSetpoint(
+                entity['target_spec'], generation, history + (value,), until)
+        self.changed_entities.add(entity_id)
+
+    def _reconcile_setpoints(self, previous, now):
+        for entity_id, (old_mode, generation, until) in list(self.changing_modes.items()):
+            entity = self.catalogue.entities.get(entity_id)
+            if (not self.connected or generation != self.client.connection_generation or now >= until
+                    or not entity or not entity['available'] or entity['hvac_mode'] != old_mode):
+                del self.changing_modes[entity_id]
+        # HA may report sensor changes, the old pair, or an intermediate write
+        # before the newest one. A matching limit confirms it, and a different
+        # new limit supersedes it. Never change the client's actual HA snapshot.
+        changed = set()
+        for key, edit in list(self.acknowledged_setpoints.items()):
+            entity_id, field = key
+            entity = self.catalogue.entities.get(entity_id)
+            if (self.connected and edit.generation == self.client.connection_generation
+                    and now < edit.until and entity and entity['available'] and edit.spec == entity['target_spec']):
+                value = edit.reconcile(entity['setpoints'][field])
+                if value is not None:
+                    entity['setpoints'][field] = value
+                    if previous.entities.get(entity_id, {}).get('setpoints', {}).get(field) != value:
+                        changed.add(entity_id)
+                    continue
+            del self.acknowledged_setpoints[key]
+        return changed
 
     def _held(self, entity, now):
         hold = self.level_holds.get(entity)
@@ -259,8 +313,10 @@ class SmartDeviceService:
         with self.hub.lock:
             if self.hub.revision != self.snapshot_revision:
                 self.snapshot, self.snapshot_revision = self.hub.snapshot(), self.hub.revision
-        self.catalogue = SmartCatalogue(self.snapshot, states, previous=previous)
-        self._index()
+        self.catalogue = SmartCatalogue(self.snapshot, states, previous=previous, config=self.config)
+        # A successful range edit may change the displayed pair before the
+        # raw HA snapshot changes. Publish it like any other local action.
+        own_changes.update(self._reconcile_setpoints(previous, now))
         for key, view in list(self.views.items()):
             rooms = self._rooms(view.udn, view.address)
             climate = self._climate_for(view.address)
@@ -465,51 +521,14 @@ class SmartDeviceService:
             return None
         return int(value)
 
-    @staticmethod
-    def _valid_setpoint_targets(entity):
-        if not entity or entity.get('domain') != 'climate':
-            return ()
-        hvac_mode = entity.get('hvac_mode')
-        if hvac_mode in ('heat', 'cool'):
-            return ('single',)
-        if hvac_mode == 'heat_cool' or (hvac_mode == 'auto' and (
-                entity.get('features', 0) & CLIMATE_TARGET_RANGE
-                or (entity.get('target_low') is not None and entity.get('target_high') is not None))):
-            return ('low', 'high')
-        if hvac_mode == 'auto' and (
-                entity.get('features', 0) & CLIMATE_TARGET_TEMP or entity.get('target_temp') is not None):
-            return ('single',)
-        return ()
-
-    def _resolve_setpoints(self, entity, setpoints, target_order):
-        min_t, max_t, step_t, unit = entity['min_tenths'], entity['max_tenths'], entity['step_tenths'], entity['unit']
-        snapped = {k: snap_tenths(v, min_t, max_t, step_t) for k, v in setpoints.items()}
-        if 'single' in snapped:
-            val = snapped['single']
-            return {'temperature': val / 10 if val % 10 else val // 10}
-        if entity.get('min_gap') is not None:
-            gap = entity['min_gap']
-        else:
-            cfg_key = 'climate_min_gap_c' if unit == 'C' else 'climate_min_gap_f'
-            cfg_val = self.config.get(cfg_key)
-            if isinstance(cfg_val, (int, float)) and not isinstance(cfg_val, bool) and cfg_val > 0:
-                gap = max(step_t, round(float(cfg_val) * 10))
-            else:
-                gap = max(step_t, CLIMATE_MIN_GAP_C if unit == 'C' else CLIMATE_MIN_GAP_F)
-        default_temp = snap_tenths(200 if unit == 'C' else 680, min_t, max_t, step_t)
-        low = entity['target_low'] if entity['target_low'] is not None else default_temp
-        high = entity['target_high'] if entity['target_high'] is not None else snap_tenths(low + gap, min_t, max_t, step_t)
-        for target in (target_order or tuple(snapped)):
-            if target == 'low' and 'low' in snapped:
-                high = max(min_t + gap, min(max_t, high))
-                low = max(min_t, min(snapped['low'], high - gap))
-            elif target == 'high' and 'high' in snapped:
-                low = max(min_t, min(max_t - gap, low))
-                high = min(max_t, max(snapped['high'], low + gap))
-        return {
-            'target_temp_low': low / 10 if low % 10 else low // 10,
-            'target_temp_high': high / 10 if high % 10 else high // 10,
-        }
+    def _current_setpoints(self, job, spec):
+        # A merged field keeps its own view and budget, even when the latest
+        # gesture was issued under a fresh token or by another controller.
+        now = self.clock()
+        return {field: edit for field, edit in job.setpoints.items()
+                if field in spec.fields and edit.view in self.tokens
+                and edit.generation == self.client.connection_generation
+                and now - edit.started < CLIMATE_ACTION_TIMEOUT}
 
     def _validate(self, context, params):
         if self.closed or not self.enabled or not self.client.connected.is_set():
@@ -540,14 +559,14 @@ class SmartDeviceService:
             raise UIEventError('list_changed', 'List changed. Select again.')
         if not row.available: raise UIEventError('unavailable', 'Device unavailable')
         if action == 'power':
-            if row.domain in ('scene', 'script', 'climate') or params['desired'] not in ('on', 'off'):
+            if row.domain in ONE_SHOT or row.domain == 'climate' or params['desired'] not in ('on', 'off'):
                 raise UIEventError('unsupported_action', 'Device cannot switch power')
         elif action == 'level':
             value = params['value']
             if row.domain == 'climate' or not row.level_kind or not value.isascii() or not value.isdigit() or len(value) > 3 or not 0 <= int(value) <= 100:
                 raise UIEventError('unsupported_action', 'Device has no level control')
         elif action == 'activate':
-            if row.domain not in ('scene', 'script'):
+            if row.domain not in ONE_SHOT:
                 raise UIEventError('unsupported_action', 'Device cannot be started')
         elif action == 'climate.mode':
             if row.domain != 'climate' or row.level_kind not in ('hvacMode', 'climate'):
@@ -564,14 +583,15 @@ class SmartDeviceService:
         elif action == 'climate.setpoint':
             if row.domain != 'climate':
                 raise UIEventError('unsupported_action', 'Device has no setpoint control')
-            if self._parse_tenths(params['value']) is None or params['target'] not in ('single', 'low', 'high'):
+            if self._parse_tenths(params['value']) is None or params['target'] not in CLIMATE_TARGETS:
                 raise UIEventError('unsupported_action', 'Invalid setpoint value')
             entity = self.catalogue.entities.get(row.targets[0]) if row.targets else None
-            valid_targets = self._valid_setpoint_targets(entity)
             if (row.level_kind != 'setpoint' or not entity
-                    or params['target'] not in valid_targets
+                    or params['target'] not in entity['target_spec'].fields
                     or row.row_id != f'SD:t:{entity["entity_id"]}:{params["target"]}'):
                 raise UIEventError('list_changed', 'List changed. Select again.')
+            if entity['entity_id'] in self.changing_modes:
+                raise UIEventError('busy', 'Thermostat mode is changing. Try again.')
         # An unanswered call blocks its targets only while its answer can still
         # arrive: until HA answers, the connection is replaced, or a time limit.
         now, generation = self.clock(), self.client.connection_generation
@@ -611,20 +631,20 @@ class SmartDeviceService:
                     raise UIEventError('busy', 'Device busy. Try again.')
                 if context.action == 'devices.level': self._hold_level(self._expanded_targets(row, row.targets))
                 job = Job(context, dict(params), tuple(row.targets), feedback, started)
-                if context.action == 'devices.climate.setpoint':
-                    job.setpoints = {params['target']: int(params['value'])}
-                    job.setpoint_order = (params['target'],)
                 superseded = []
                 if context.action == 'devices.climate.setpoint':
+                    spec = self.catalogue.entities[job.targets[0]]['target_spec']
                     for old in self.pending:
                         if old.context.action == 'devices.climate.setpoint' and old.targets == job.targets:
-                            merged = dict(old.setpoints)
-                            merged.update(job.setpoints)
-                            order = tuple(t for t in old.setpoint_order if t not in job.setpoints) + job.setpoint_order
-                            job.setpoints, job.setpoint_order = merged, order
+                            job.setpoints.update(self._current_setpoints(old, spec))
                             old.targets = ()
                             superseded.append(old)
                     for old in superseded: self.pending.remove(old)
+                    # The last gesture is applied last, including a second edit
+                    # of a limit already in the ordered mapping.
+                    job.setpoints.pop(params['target'], None)
+                    job.setpoints[params['target']] = SetpointEdit(
+                        int(params['value']), params['view'], self.client.connection_generation, started)
                 elif context.action == 'devices.climate.mode':
                     for old in self.pending:
                         if old.context.action in ('devices.climate.mode', 'devices.climate.setpoint') and old.targets == job.targets:
@@ -721,6 +741,12 @@ class SmartDeviceService:
                     self._hold_level(affected, busy=True)
                 climate_entity = self.catalogue.entities.get(targets[0]) if targets and row.domain == 'climate' else None
                 generation = self.client.connection_generation
+                if job.context.action == 'devices.climate.setpoint' and targets:
+                    spec = climate_entity['target_spec']
+                    edits = self._current_setpoints(job, spec)
+                    if job.params['target'] not in edits:
+                        raise UIEventError('list_changed', 'List changed. Select again.')
+                    observed = self.catalogue.states[targets[0]]
             if not targets: return self._finish(job, outcome='superseded')
             action = job.context.action[len('devices.'):]
             data = {}
@@ -732,9 +758,11 @@ class SmartDeviceService:
                 service, data = 'set_fan_mode', {'fan_mode': job.params['fan']}
             elif action == 'climate.setpoint':
                 service = 'set_temperature'
-                data = self._resolve_setpoints(climate_entity,
-                    job.setpoints or {job.params['target']: int(job.params['value'])},
-                    job.setpoint_order or (job.params['target'],))
+                values = spec.resolve(climate_entity['setpoints'], {k: edit.value for k, edit in edits.items()})
+                data = {CLIMATE_TARGETS[k]: v / 10 if v % 10 else v // 10 for k, v in values.items()}
+                if (generation != self.client.connection_generation or not self.client.connected.is_set()
+                        or self.client.states.get(targets[0]) != observed):
+                    raise UIEventError('list_changed', 'List changed. Select again.')
             elif row.domain == 'fan': service, data = 'set_percentage', {'percentage': int(job.params['value'])}
             elif int(job.params['value']) == 0: service = 'turn_off'
             else: service, data = 'turn_on', {'brightness_pct': int(job.params['value'])}
@@ -744,9 +772,21 @@ class SmartDeviceService:
             with self.condition:
                 for target in affected: self.own_until[target] = self.clock() + CONFIRM_TIMEOUT
                 if job.context.action == 'devices.level': self._hold_level(affected, busy=False)
+                if action == 'climate.setpoint':
+                    self._remember_setpoints(climate_entity, values, generation)
+                elif action == 'climate.mode' and generation == self.client.connection_generation:
+                    # An accepted mode command can precede its state event.
+                    # Never resolve another edit against the previous mode.
+                    self.changing_modes.pop(targets[0], None)
+                    if job.params['mode'] != climate_entity['hvac_mode']:
+                        self.changing_modes[targets[0]] = (
+                            climate_entity['hvac_mode'], generation, self.clock() + CLIMATE_ECHO_LIMIT)
+                        for limit in ('low', 'high'):
+                            self.acknowledged_setpoints.pop((targets[0], limit), None)
+                        self.changed_entities.add(targets[0])
                 if all(self.state_versions.get(t, 0) == version for t, version in zip(targets, versions)):
                     self.confirmations.append((self.clock() + CONFIRM_TIMEOUT, targets, versions))
-                    if action == 'climate.setpoint':
+                    if action == 'climate.setpoint' and 'single' in values:
                         self._affected(targets)
                 self.condition.notify()
             self._finish(job)
@@ -780,6 +820,8 @@ class SmartDeviceService:
                 self.changed_entities, self.refresh_all = set(), False
                 now = self.clock()
                 expired = any(not t['jobs'] and now >= t['until'] for t in self.power_targets.values())
+                expired |= any(now >= edit.until for edit in self.acknowledged_setpoints.values())
+                expired |= any(now >= until for _, _, until in self.changing_modes.values())
                 # A confirmation that comes due ends its targets' requested-state
                 # display; the refresh below then publishes the actual state once.
                 released = set()

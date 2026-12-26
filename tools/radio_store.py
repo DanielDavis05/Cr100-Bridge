@@ -26,6 +26,8 @@ _BOOLS = {key for key, value in DEFAULT_SETTINGS.items() if type(value) is bool}
 
 
 def _http_url(value, allow_empty=False):
+    if value is not None and not isinstance(value, str):
+        raise ValueError('A Radio URL must be text')
     value = str(value or '').strip()
     if not value and allow_empty:
         return ''
@@ -55,8 +57,9 @@ def _settings(patch, previous=None):
             if not isinstance(value, dict):
                 raise ValueError('Location must be an object or null')
             value = copy.deepcopy(value)
-            if not isinstance(value.get('label', value.get('name', '')), str):
-                raise ValueError('Location label must be text')
+            for field in ('label', 'name', 'city', 'region_id', '_native_wire'):
+                if field in value and not isinstance(value[field], str):
+                    raise ValueError('Location %s must be text' % field)
             coordinates = value.get('latlon')
             if coordinates:
                 try:
@@ -81,9 +84,12 @@ def _item(value):
     if not isinstance(value, dict):
         raise ValueError('Radio item must be an object')
     result = copy.deepcopy(value)
+    for key in ('id', 'kind', 'name', 'url', 'image', 'description', 'artist', 'album', 'guide_id'):
+        if key in result and not isinstance(result[key], str):
+            raise ValueError('Radio item %s must be text' % key)
     identity = result.get('id') or result.get('guide_id')
     kind = result.get('kind', result.get('type', ''))
-    if identity and re.fullmatch(r'[spt]\d+', str(identity)):
+    if isinstance(identity, str) and re.fullmatch(r'[spt]\d+', identity):
         kind = {'s': 'station', 'p': 'show', 't': 'episode'}[identity[0]]
         identity = kind + ':' + identity
     if not isinstance(identity, str) or not re.fullmatch(r'(?:station:s\d+|show:p\d+|episode:t\d+|custom:[\w-]+)', identity):
@@ -96,6 +102,25 @@ def _item(value):
     if not isinstance(title, str) or not title.strip() or len(title) > 1000:
         raise ValueError('A Radio item name is required')
     result['title'] = title.strip()
+    if result.get('url'):
+        urlsplit(result['url'])  # Reject malformed navigation URLs at import.
+    for key in ('duration', 'played_at'):
+        number = result.get(key)
+        if number is not None and (type(number) not in (int, float) or not 0 <= number < float('inf')):
+            raise ValueError('Radio item %s must be a nonnegative number' % key)
+    metadata = result.get('metadata', {})
+    if not isinstance(metadata, dict):
+        raise ValueError('Radio item metadata must be an object')
+    for key in ('guide_id', 'logo', 'image', 'playing', 'playing_image', 'current_song',
+                'current_artist', 'current_album', 'current_album_art', 'current_track',
+                'song_image', 'song_title', 'song_artist', 'song_album', 'program',
+                'station_image', 'station_name', 'artwork', 'host', 'current_host',
+                'current_show', '_native_show_res'):
+        if metadata.get(key) is not None and not isinstance(metadata[key], str):
+            raise ValueError('Radio metadata %s must be text' % key)
+    for key in ('unavailable', 'profile_stale'):
+        if key in metadata and type(metadata[key]) is not bool:
+            raise ValueError('Radio metadata %s must be true or false' % key)
     # Persistence is a data boundary; reject non-JSON values before touching disk.
     json.dumps(result, allow_nan=False)
     return result
@@ -103,7 +128,7 @@ def _item(value):
 
 def _empty():
     return dict(version=1, revision=0, radio_favorites_update_id=0, radio_location_update_id=0,
-                radio_directory_update_id=0,
+                radio_directory_update_id=0, radio_cache_update_id=0,
                 settings=copy.deepcopy(DEFAULT_SETTINGS), favorites=[], custom_stations=[],
                 history=[], searches=[], bookmarks={})
 
@@ -150,8 +175,9 @@ class RadioStore:
             raise ValueError('Unsupported Radio data format (expected version 1)')
         state = _empty()
         state['settings'] = _settings(data.get('settings', {}))
-        for key in ('revision', 'radio_favorites_update_id', 'radio_location_update_id', 'radio_directory_update_id'):
-            value = data.get(key, 0)
+        for key in ('revision', 'radio_favorites_update_id', 'radio_location_update_id',
+                    'radio_directory_update_id', 'radio_cache_update_id'):
+            value = data.get(key, state['radio_directory_update_id'] if key == 'radio_cache_update_id' else 0)
             if type(value) is not int or value < 0:
                 raise ValueError('%s must be a nonnegative integer' % key)
             state[key] = value
@@ -173,9 +199,18 @@ class RadioStore:
                 if key == 'favorites' and item['kind'] == 'episode':
                     raise ValueError('Save a show as a favorite rather than an individual episode')
                 state[key].append(item)
-        custom_ids = {row['id'] for row in state['custom_stations']}
-        if any(row['kind'] == 'custom' and row['id'] not in custom_ids for row in state['favorites']):
-            raise ValueError('A custom-station favorite has no corresponding station')
+        # Resolve references from the canonical row, including older v1 files
+        # which copied a then-current URL into every favorite and history row.
+        custom = {row['id']: row for row in state['custom_stations']}
+        for key in ('favorites', 'history'):
+            for index, row in enumerate(state[key]):
+                if row['kind'] != 'custom': continue
+                if row['id'] not in custom:
+                    raise ValueError('A custom-station reference has no corresponding station')
+                current = copy.deepcopy(custom[row['id']])
+                if key == 'favorites': current['title'] = row['title']
+                elif 'played_at' in row: current['played_at'] = row['played_at']
+                state[key][index] = current
         searches = data.get('searches', [])
         if not isinstance(searches, list) or any(not isinstance(q, str) or len(q) > 500 for q in searches):
             raise ValueError('Invalid recent Radio searches')
@@ -185,10 +220,14 @@ class RadioStore:
         if not isinstance(bookmarks, dict):
             raise ValueError('Bookmarks must be an object')
         for identity, mark in bookmarks.items():
-            if not re.fullmatch(r'episode:t\d+', identity) or not isinstance(mark, dict):
+            if (not isinstance(identity, str) or not re.fullmatch(r'episode:t\d+', identity)
+                    or not isinstance(mark, dict)):
                 raise ValueError('Bookmark must refer to an episode')
             position = mark.get('position')
             duration = mark.get('duration')
+            updated = mark.get('updated_at', 0)
+            if type(updated) not in (int, float) or not 0 <= updated < float('inf'):
+                raise ValueError('Bookmark update time is invalid')
             if type(position) not in (int, float) or not math.isfinite(position) or position < 0:
                 raise ValueError('Bookmark position is invalid')
             if duration is not None and (type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0 or position > duration):
@@ -202,10 +241,17 @@ class RadioStore:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         mode = self.path.stat().st_mode & 0o777 if self.path.exists() else 0o644
+        # Keep the v1 public snapshot complete, but persist custom stream
+        # details once. A favorite owns its local name, history its timestamp.
+        data = dict(state)
+        for key in ('favorites', 'history'):
+            data[key] = [row if row['kind'] != 'custom' else
+                         {k: row[k] for k in ('id', 'kind', 'title', 'played_at') if k in row}
+                         for row in state[key]]
         fd, name = tempfile.mkstemp(prefix='.%s.' % self.path.name, dir=self.path.parent)
         try:
             with os.fdopen(fd, 'w') as stream:
-                json.dump(state, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
                 stream.write('\n')
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -227,6 +273,12 @@ class RadioStore:
             if location:
                 candidate['radio_location_update_id'] += 1
             candidate = self._validated(candidate)
+            if candidate['radio_directory_update_id'] != self._state['radio_directory_update_id']:
+                candidate['radio_cache_update_id'] += 1
+            elif any(candidate[key] != self._state[key] for key in ('history', 'searches', 'bookmarks')):
+                # Local rows have a visible revision too, but moving a bookmark
+                # must not invalidate the directory's upstream response TTLs.
+                candidate['radio_directory_update_id'] += 1
             self._persist(candidate)
             self._state = candidate
             notification = dict(event=event, revision=candidate['revision'],
@@ -355,11 +407,12 @@ class RadioStore:
             item = next((row for row in state['custom_stations'] if row['id'] == identity), None)
             if item is None:
                 raise KeyError(identity)
+            previous_title = item['title']
             item.update(patch)
             item.update(_item(item))
             for favorite in state['favorites']:
-                if favorite['id'] == identity:
-                    favorite.update(item)
+                if favorite['id'] == identity and favorite['title'] == previous_title:
+                    favorite['title'] = item['title']
             return item
         return self._change(change, 'radio-favorites-changed', favorites=True)
 

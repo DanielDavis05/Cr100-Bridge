@@ -13,6 +13,22 @@ import distribution
 
 
 class Distribution(unittest.TestCase):
+    def test_config_manifest_contains_only_the_example_even_in_a_used_tree(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for source in distribution.files():
+                target = root / source.relative_to(distribution.ROOT)
+                target.parent.mkdir(exist_ok=True, parents=True)
+                target.touch()
+            for name in ('bridge-config.json', 'bridge-state.json', 'bridge-config.json.lock',
+                         'controller-updates/bridge.json', 'local.example.json'):
+                target = root / 'config' / name
+                target.parent.mkdir(exist_ok=True, parents=True)
+                target.write_text('local state')
+            selected = [p.relative_to(root) for p in distribution.files(root)
+                        if root / 'config' in p.parents]
+            self.assertEqual(selected, [Path('config/bridge-config.example.json')])
+
     def test_payload_excludes_runtime_data_and_has_standalone_player(self):
         selected = {str(p.relative_to(distribution.ROOT)) for p in distribution.files()}
         self.assertFalse(any('cr100-emulator' in p or '__pycache__' in p or p.endswith('.pcap') for p in selected))
@@ -28,6 +44,8 @@ class Distribution(unittest.TestCase):
         self.assertIn('tools/spotify_connect.py', selected)
         self.assertIn('tools/spotify_autoplay.py', selected)
         self.assertIn('tools/queue_policy.py', selected)
+        self.assertIn('tools/nexmon_lease.py', selected)
+        self.assertIn('tools/stream_workers.py', selected)
         self.assertIn('tools/nexmon_power.py', selected)
         self.assertIn('tools/nexmon_clock.py', selected)
         self.assertIn('tools/radio_platform.py', selected)
@@ -100,7 +118,7 @@ assert packet[16:] == b'NEX\\0' + struct.pack('<III', 0, 262, 0) + b'mpc\\0'.lju
             # Import the shipped player, including its fixtures, in a clean interpreter.
             subprocess.run([sys.executable, '-I', '-c',
                             f'import sys; sys.path.insert(0, {str(root / "tools")!r}); '
-                            'import zoneplayers, online_updates, update_transport, update_service, nexmon_clock; '
+                            'import zoneplayers, online_updates, update_transport, update_service, nexmon_clock, stream_workers; '
                             'zp=zoneplayers.load_peer_module(zoneplayers.DEFAULT_PEER_DIR); '
                             'state=zp.PeerState(zp.Config()); assert state.services'], check=True)
             with socket.socket() as listener:

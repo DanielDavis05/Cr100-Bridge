@@ -112,30 +112,54 @@ class MusicServices:
     def owns(self, uri, metadata=''):
         return any(service.owns(uri, metadata) for service in self.services)
 
+    def _owner(self, uri, metadata):
+        if self._closed:
+            raise ValueError('Music services are closed')
+        owners = [service for service in self.services if service.owns(uri, metadata)]
+        if len(owners) != 1:
+            raise ValueError('Playback must identify one music service')
+        return owners[0]
+
     def playback_policy_for(self, uri, metadata=''):
         """The single owning provider's optional runtime playback policy.
 
         Policy selection follows the same identity boundary as resolution; it
         must not select a policy from only an unvalidated URI scheme.
         """
-        owners = [service for service in self.services if service.owns(uri, metadata)]
-        if len(owners) != 1:
-            raise ValueError('Playback must identify one music service')
-        owner = owners[0]
+        owner = self._owner(uri, metadata)
         selector = getattr(owner, 'playback_policy_for', None)
         return selector(uri, metadata) if callable(selector) else getattr(owner, 'playback_policy', None)
 
     def resolve_playback(self, uri, metadata='', controller_ip=None):
-        owners = [service for service in self.services if service.owns(uri, metadata)]
-        if len(owners) != 1:
-            raise ValueError('Playback must identify one music service')
-        owner = owners[0]
+        return self._resolve(self._owner(uri, metadata), uri, metadata, controller_ip)
+
+    @staticmethod
+    def _resolve(owner, uri, metadata, controller_ip):
         resolver = getattr(owner, 'resolve_playback', None)
         if not callable(resolver):
             raise ValueError('This music service item cannot be played')
         if controller_ip is not None and hasattr(owner, 'controller_resolver'):
             return resolver(uri, metadata, controller_ip=controller_ip)
         return resolver(uri, metadata)
+
+    def prepare_playback(self, uri, metadata='', controller_ip=None):
+        """Keep the exact provider selected at preflight through dispatch."""
+        owner = self._owner(uri, metadata)
+        prepare = getattr(owner, 'prepare_playback', None)
+        if callable(prepare):
+            result, check = prepare(uri, metadata, controller_ip=controller_ip)
+        else:
+            result = self._resolve(owner, uri, metadata, controller_ip)
+            check = None
+
+        def revalidate():
+            if (self._owner(uri, metadata) is not owner or getattr(owner, '_closed', False) is True
+                    or getattr(owner, 'closed', False) is True):
+                raise ValueError('Music service changed. Browse again.')
+            if check is not None:
+                check()
+
+        return result, revalidate
 
     def start(self):
         with self._lock:

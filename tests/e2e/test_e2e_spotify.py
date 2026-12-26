@@ -3,9 +3,7 @@ Per-Controller Menu Locks & ControllerNotices, Playback URI Validation, and Spot
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
-import time
 
 import pytest
 
@@ -170,7 +168,7 @@ def test_spotify_autoplay_live_toggle_and_status():
             return room
 
     class FakeRoom:
-        id = 'sonos:RINCON_AP01'
+        key = 'RINCON_AP01'
         name = 'Living Room'
         available = True
         binding = FakeBinding()
@@ -180,7 +178,7 @@ def test_spotify_autoplay_live_toggle_and_status():
             return {'state': 'PLAYING', 'track_uri': 'spotify:track:track00000000000000001'}
 
         def group_members(self):
-            return [self.id]
+            return [self.key]
 
     class FakeConnect:
         def available(self):

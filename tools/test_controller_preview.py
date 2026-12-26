@@ -319,6 +319,76 @@ class Store(unittest.TestCase):
         self.assertFalse((self.root / 'preview' / key).exists())
         self.assertEqual(json.loads((self.root / 'preview/index.json').read_text()), {})
 
+    def test_transient_storage_error_is_retried_then_throttled_until_recovery(self):
+        path = self.package('own', build_rootfs(self.movie))
+        self.packages = [(CR1, 'a' * 64, path)]
+        with (patch.object(online_updates, '_read_upload',
+                           side_effect=[OSError('first'), OSError('second'), path.read_bytes()]) as read,
+              patch.object(preview.time, 'monotonic', return_value=100) as clock):
+            for _ in range(3): self.assertFalse(self.store.status(CR1)['available'])
+            self.assertEqual(read.call_count, 2)
+            clock.return_value += 3
+            self.assertTrue(self.store.status(CR1)['available'])
+            self.assertEqual(read.call_count, 3)
+
+    def test_build_format_invalidates_both_positive_and_negative_entries(self):
+        self.packages = [(CR1, 'a' * 64, self.package('own', build_rootfs(self.movie)))]
+        old = self.store.status(CR1)['key']
+        with patch.object(preview, 'BUILD_FORMAT', preview.BUILD_FORMAT + 1):
+            self.assertNotEqual(self.store.status(CR1)['key'], old)
+        self.packages = [(CR1, 'b' * 64, self.package('other', build_rootfs(build_movie(b'other'))))]
+        with patch.object(preview, 'build', wraps=preview.build) as build:
+            self.assertFalse(self.store.status(CR1)['available'])
+            with patch.object(preview, 'BUILD_FORMAT', preview.BUILD_FORMAT + 1):
+                self.assertFalse(self.store.status(CR1)['available'])
+            self.assertEqual(build.call_count, 2)
+
+    def test_downloaded_preview_distinguishes_local_storage_failure_and_can_retry(self):
+        data, modulus = build_test_package(rootfs=build_rootfs(self.movie))
+        self.store.downloader = lambda: data
+        with patch.object(online_updates, 'VENDOR_MODULUS', modulus):
+            with patch.object(self.store, '_store', side_effect=OSError('private path')):
+                with self.assertRaisesRegex(preview.PreviewError, 'local preview') as failed:
+                    self.store.fetch(CR1)
+            self.assertNotIn('private path', str(failed.exception))
+            self.assertTrue(self.store.fetch(CR1)['available'])
+
+    def test_host_change_during_conversion_does_not_label_old_movie_as_new(self):
+        self.packages = [(CR1, 'a' * 64, self.package('own', build_rootfs(self.movie)))]
+        host = self.root / 'host.json'
+        data = json.loads(Path(self.store.host_file).read_text())
+        host.write_text(json.dumps(data))
+        self.store.host_file = host
+        build = preview.build
+        def replace_host(rootfs, captured):
+            result = build(rootfs, captured)
+            data['sources_sha256'] = 'a' * 64
+            replacement = self.root / 'replacement.json'
+            replacement.write_text(json.dumps(data))
+            replacement.replace(host)
+            result['movie'] = b'outdated'
+            return result
+        with patch.object(preview, 'build', side_effect=replace_host):
+            self.assertFalse(self.store.status(CR1)['available'])
+        current = self.store.status(CR1)
+        self.assertTrue(current['available'])
+        self.assertEqual(self.store.path(current['key'], 'MainUI.swf').read_bytes()[:3], b'FWS')
+
+    def test_corrupt_receipt_or_missing_asset_rebuilds_in_place(self):
+        self.packages = [(CR1, 'a' * 64, self.package('own', build_rootfs(self.movie)))]
+        original = self.store.status(CR1)
+        folder = self.root / 'preview' / original['key']
+        receipt = folder / 'receipt.json'
+        receipt.write_text(json.dumps({**json.loads(receipt.read_text()), 'fonts': []}))
+        self.assertEqual(self.store.status(CR1), original)
+        for path in (folder / 'MainUI.swf', folder / 'fonts' / original['fonts'][0], folder / 'receipt.json'):
+            with self.subTest(path=path):
+                expected = path.read_bytes()
+                if path.name == 'receipt.json': path.write_bytes(b'{')
+                else: path.unlink()
+                self.assertEqual(self.store.status(CR1), original)
+                self.assertEqual(path.read_bytes(), expected)
+
     def test_update_manager_lists_stored_uploads_newest_first_without_tokens(self):
         rootfs = build_rootfs(self.movie)
         package, modulus = build_test_package(rootfs=rootfs)

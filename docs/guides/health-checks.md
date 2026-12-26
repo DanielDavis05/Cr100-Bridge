@@ -4,7 +4,7 @@ A quick top-to-bottom check of a running bridge: Pi, radio, controller link,
 speakers, then the controller itself. Every command here is read-only.
 
 ```sh
-PI=kali@<pi-address>
+PI=kali@192.168.1.20  # replace with your Pi's address
 CR=192.168.69.52     # controller address on the bridge network (see leases below)
 ```
 
@@ -15,13 +15,19 @@ The CR100 network is `192.168.69.0/24` on interface `sonos0`. The bridge is
 
 ```sh
 ssh $PI 'readlink -f /opt/cr100-bridge/current
-  systemctl is-active cr100-webui cr100-radio cr100-bridge
-  sudo systemctl show cr100-bridge cr100-radio cr100-webui -p Id -p ActiveState -p NRestarts'
+  systemctl is-active cr100-webui cr100-bridge
+  sudo systemctl show cr100-bridge cr100-webui -p Id -p ActiveState -p NRestarts
+  curl -fsS -m 3 http://127.0.0.1:8080/api/session'
 ```
 
-Healthy: all three `active`, and `NRestarts` not climbing between checks.
-`cr100-pair` is normally inactive. `sudo cr100-bridge status` shows the same in
-long form.
+On a normal install, `cr100-webui` and `cr100-bridge` should both be `active`.
+Check that `NRestarts` stays steady and the web session request returns JSON.
+An unauthenticated session is fine.
+
+The `cr100-bridge` supervisor prepares the radio itself. The standalone
+`cr100-radio` helper and `cr100-pair` are normally inactive. Check for recent
+link statistics, the `sonos0` address and a ready player process below to
+confirm that the supervisor finished starting.
 
 ## 2. Radio and Nexmon firmware
 
@@ -46,16 +52,18 @@ Healthy:
 
 ```sh
 ssh $PI 'sudo tail -n 3 /run/cr100-bridge/link.jsonl
-  cat /var/lib/misc/dnsmasq.leases
+  sudo cat /run/cr100-bridge/leases
+  ip -4 addr show dev sonos0
   ip -s link show sonos0 | tail -4'
 ```
 
-`link.jsonl` is the bounded radio status log. Look for each controller's
-association state and recent events (`link-*`, `associated`, `helper-exited`,
-`helper-restarted`). The live journal shows periodic `"event": "stats"` lines:
+Expect `192.168.69.1/24` on `sonos0`. The bounded radio log `link.jsonl`
+should show fresh `stats` records even with no paired controllers. Look for
+association events when a controller wakes. Repeated helper exits and restarts
+in the supervisor journal indicate trouble.
 
 ```sh
-ssh $PI 'sudo journalctl -u cr100-bridge --since "5 min ago" -o cat | grep "\"event\": \"stats\"" | tail -1'
+ssh $PI 'sudo journalctl -u cr100-bridge --since "5 min ago" -o cat | tail -20'
 ```
 
 ## 4. Controller reachability (from the Pi)
@@ -86,11 +94,13 @@ new drops, compare the latest entry's timestamp between readings, not the count.
 ## 5. Speakers
 
 ```sh
-ssh $PI 'sudo cat /run/cr100-bridge/players-status.json | head -c 1500'
+ssh $PI 'sudo cat /run/cr100-bridge/players.pid
+  sudo cat /run/cr100-bridge/players-status.json | head -c 1500'
 ssh $PI 'curl -sS -m 8 -o /dev/null -w "%{http_code} %{time_total}s\n" http://<speaker-ip>:1400/xml/device_description.xml'
 ```
 
-`players-status.json` shows each virtual room and whether its backend is
+The `pid` in `players-status.json` should match `players.pid` after startup.
+The status file shows each virtual room and whether its backend is
 reachable. Old S1 players can take around 5 s to answer some reads; the backend
 allows 8 s.
 

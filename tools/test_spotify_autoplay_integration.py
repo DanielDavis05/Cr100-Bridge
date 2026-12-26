@@ -6,6 +6,7 @@ code and loopback Sonos SOAP fixtures. No credentials or Spotify SDK are used.
 """
 import copy
 import html
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -15,9 +16,11 @@ import zoneplayers
 from music_services import MusicServices
 from spotify_autoplay import SpotifyAutoplay
 from spotify_service import SpotifyService
+from spotify_up_next import SpotifyUpNext
 from test_ha_backend import AVT, field, wait_for
 from test_sonos_backend import KITCHEN, browse, calls
 from test_spotify_autoplay import FakeClient, SEED, NEXT
+from test_spotify_up_next import DEVICE, track
 from test_zoneplayers import HOUSEHOLD, soap, zp
 
 
@@ -31,7 +34,9 @@ class Connect:
     def prepare(self):
         self.calls.append(('prepare',))
 
-    def play_track(self, base, uri, *, before_play=None):
+    def play_track(self, base, uri, *, before_activate=None, before_play=None):
+        if before_activate and not self.player.uri.startswith('x-sonos-vli:'):
+            before_activate()
         if before_play:
             before_play()
         self.calls.append(('play_track', base, uri))
@@ -119,6 +124,69 @@ class AutoplayRouting(unittest.TestCase):
         self.tick(run, '0:00:00', 'PAUSED_PLAYBACK')
         self.tick(run, '0:00:00', 'PAUSED_PLAYBACK')
 
+    def test_stop_during_native_add_protects_the_old_queue_and_vetoes_play(self):
+        self.speaker.queue = [(LIBRARY, '')]
+        add = self.speaker.do_AddURIToQueue
+
+        def add_then_stop(args):
+            reply = add(args)
+            # The speaker committed Add, but the selection thread is still
+            # waiting on its reply when the newer controller action arrives.
+            self.policy.before_action(self.backend.room(KITCHEN), 'AVTransport', 'Stop', {})
+            return reply
+
+        with patch.object(self.speaker, 'do_AddURIToQueue', side_effect=add_then_stop):
+            self.play()
+        self.assertEqual([uri for uri, _ in self.speaker.queue], [LIBRARY, SEED.replace(':', '%3a')])
+        self.assertEqual(len(calls(self.speaker, 'AddURIToQueue')), 1)
+        for action in ('RemoveTrackRangeFromQueue', 'RemoveAllTracksFromQueue', 'SetAVTransportURI', 'Seek', 'Play'):
+            self.assertEqual(calls(self.speaker, action), [], action)
+        self.assertEqual((self.policy.runs, self.policy.pending), ({}, {}))
+        self.assertEqual(self.connection.calls, [])
+
+    def test_up_next_soap_update_is_the_revision_that_authorized_the_displayed_rows(self):
+        self.speaker.uri, self.speaker.transport = 'x-sonos-vli:external', 'PLAYING'
+        self.speaker.play_track_metadata('Track 0', 'Artist', duration='0:01:40')
+        self.speaker.notify('AVTransport')
+        room = self.backend.room(KITCHEN)
+        self.assertTrue(wait_for(lambda: room.avt.get('AVTransportURI') == self.speaker.uri))
+        up_next = SpotifyUpNext(self.client, None, self.policy)
+        self.addCleanup(up_next.close)
+        up_next.connect, up_next.thread = Mock(), Mock()
+        state = SimpleNamespace(track=track(0), next_tracks=[track(1, 'queue')], prev_tracks=[],
+                                queue_revision='first', session_id='session', playback_id='play', context_uri='album')
+        up_next.connect.receiver_info.return_value = {'deviceID': DEVICE}
+        up_next.connect.queue_state.return_value = SimpleNamespace(active_device_id=DEVICE, player_state=state)
+        self.backend.spotify_up_next = up_next
+
+        def page(count):
+            status, body = browse(self.player, 'Q:0', count=count)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(field(body, 'NumberReturned'), str(count))
+            return field(body, 'UpdateID')
+
+        def remove(update):
+            return soap(self.player, AVT, 'AVTransport', 'RemoveTrackFromQueue',
+                        '<InstanceID>0</InstanceID><ObjectID>Q:0/2</ObjectID><UpdateID>%s</UpdateID>' % update)
+
+        # Only the endpoint validation is substituted. GetMediaInfo goes to
+        # the loopback Sonos fixture and the CR100 calls use actual HTTP.
+        with patch('spotify_up_next._base', return_value=self.speaker.base):
+            first = page(2)
+            state.queue_revision, state.next_tracks = 'second', [track(2, 'queue')]
+            up_next.snapshots.clear()
+            second = page(1)
+            self.assertNotEqual(first, second)
+            self.assertEqual(remove(second)[0], 500)
+            self.assertEqual(page(2), second)
+            self.assertEqual(remove(first)[0], 500)
+            up_next.connect.queue_command.assert_not_called()
+            status, body = remove(second)
+            self.assertEqual(status, 200, body)
+        up_next.connect.queue_command.assert_called_once_with(
+            DEVICE, 'set_queue', next_tracks=[], prev_tracks=[], queue_revision='second')
+        self.assertEqual(calls(self.speaker, 'RemoveTrackFromQueue'), [])
+
     def test_repeat_one_blocks_continuation_and_remains_available_on_recommendations(self):
         self.play()
         run = next(iter(self.policy.runs.values()))
@@ -127,10 +195,16 @@ class AutoplayRouting(unittest.TestCase):
             self.assertEqual(status, 200, body)
             return body
         avt('SetPlayMode', '<NewPlayMode>REPEAT_ONE</NewPlayMode>')
+        # The fixture's SetPlayMode stores the mode without publishing an
+        # event. Deliver it before advancing the deterministic policy ticks.
+        self.speaker.notify('AVTransport')
+        self.assertTrue(wait_for(lambda: run.room.shuffle_repeat() == (False, 'one')))
         self.finish(run)
         self.assertEqual(self.speaker.play_mode, 'REPEAT_ONE')
         self.assertFalse(any(c[0] == 'play_track' for c in self.connection.calls))
         avt('SetPlayMode', '<NewPlayMode>NORMAL</NewPlayMode>')
+        self.speaker.notify('AVTransport')
+        self.assertTrue(wait_for(lambda: run.room.shuffle_repeat() == (False, 'off')))
         self.finish(run)
         self.assertEqual(run.mode, 'native')
         avt('SetPlayMode', '<NewPlayMode>REPEAT_ONE</NewPlayMode>')
@@ -176,6 +250,42 @@ class AutoplayRouting(unittest.TestCase):
         self.assertEqual(self.speaker.uri, 'x-sonos-vli:finite-test-session')
         self.assertEqual(self.speaker.transport, 'PLAYING')
         self.assertEqual([c[2] for c in self.connection.calls if c[0] == 'play_track'], [NEXT])
+
+    def test_play_next_round_trips_native_receipt_and_retains_add_on_a_revision_conflict(self):
+        self.play()
+        run = next(iter(self.policy.runs.values()))
+        self.finish(run)
+        self.enqueue(self.wire(NEXT))
+        seed, other = (uri.replace(':', '%3a') for uri in (SEED, NEXT))
+        self.assertEqual(run.queue, [seed, other])
+        conflict = False
+        def reorder(args):
+            if conflict:
+                # Simulate a second controller editing after the policy's
+                # fresh Browse, immediately before the speaker accepts a move.
+                self.speaker.queue.insert(0, (LIBRARY, ''))
+                self.speaker.queue_update += 1
+            if int(args['UpdateID']) != self.speaker.queue_update:
+                raise fake_sonos.UPnPError(800)
+            source, destination = int(args['StartingIndex']) - 1, int(args['InsertBefore']) - 1
+            self.speaker.queue.insert(destination, self.speaker.queue.pop(source))
+            self.speaker.queue_update += 1
+        self.speaker.do_ReorderTracksInQueue = reorder
+        post_add_revision = self.speaker.queue_update + 1
+        self.enqueue(self.wire(SEED), as_next=True)
+        self.assertEqual(run.queue, [seed, seed, other])
+        self.assertEqual(calls(self.speaker, 'ReorderTracksInQueue'), [
+            {'InstanceID': '0', 'StartingIndex': '3', 'NumberOfTracks': '1',
+             'InsertBefore': '2', 'UpdateID': str(post_add_revision)}])
+        conflict = True
+        post_add_revision = self.speaker.queue_update + 1
+        reply = self.enqueue(self.wire(NEXT), as_next=True)
+        self.assertEqual(field(reply, 'NumTracksAdded'), '1')
+        moves = calls(self.speaker, 'ReorderTracksInQueue')
+        self.assertEqual(len(moves), 2)
+        self.assertEqual(moves[-1]['UpdateID'], str(post_add_revision))
+        self.assertEqual([row[0] for row in self.speaker.queue], [LIBRARY, seed, seed, other, other])
+        self.assertTrue(run.cancelled.is_set())
 
     def test_native_library_add_has_priority_at_actual_policy_boundary_and_foreign_tail_stops(self):
         self.play()

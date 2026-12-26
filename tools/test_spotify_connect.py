@@ -11,6 +11,7 @@ import urllib.error
 import urllib.parse
 
 import spotify_connect as connect
+from provider_playback import guard_writes
 
 SEED = 'spotify:track:' + 'a' * 22
 NEXT = 'spotify:track:' + 'b' * 22
@@ -155,6 +156,72 @@ class Adapter(unittest.TestCase):
         self.assertNotIn(OAUTH, activation.data.decode())
         self.assertNotIn(TOKEN, activation.data.decode())
         self.assertNotIn('SECRET', repr(self.logs))
+
+    def test_cancellation_during_preparation_is_checked_before_each_receiver_write(self):
+        self.source = 'x-rincon-queue:room#0'
+        exchange = 'https://accounts.spotify.com/api/token'
+        activate = BASE + '/spotifyzc'
+        resolve = 'https://apresolve.spotify.com/?type=spclient'
+        self.opener.responses[exchange] = {'access_token': 'RECEIVER_CODE_SECRET'}
+        self.opener.responses[activate] = {'status': 101}
+        original = self.opener.open
+        for during in (BASE + '/spotifyzc?action=getInfo', exchange, activate, resolve):
+            with self.subTest(during=during):
+                cancelled = threading.Event()
+                self.opener.calls.clear()
+                self.adapter._origin = None
+                def request(request, timeout):
+                    response = original(request, timeout)
+                    if request.full_url == during:
+                        cancelled.set()
+                    return response
+                def guard():
+                    if cancelled.is_set():
+                        raise RuntimeError('Playback superseded')
+                with mock.patch.object(self.opener, 'open', side_effect=request), \
+                        self.assertRaisesRegex(RuntimeError, 'superseded'):
+                    self.adapter.play_track(BASE, SEED, before_activate=guard, before_play=guard)
+                sent = [request.full_url for request, _ in self.opener.calls]
+                self.assertEqual(activate in sent, during == activate)
+                self.assertNotIn(self.command, sent)
+
+    def test_closing_in_final_callback_does_not_send_a_play(self):
+        with self.assertRaisesRegex(connect.SpotifyConnectError, 'stopped'):
+            self.adapter.play_track(BASE, SEED, before_play=self.adapter.close)
+        self.assertNotIn(self.command, [request.full_url for request, _ in self.opener.calls])
+
+    def test_controller_guard_only_runs_for_writes_and_can_read_receiver_state(self):
+        url = BASE + '/spotifyzc'
+        self.opener.responses['https://accounts.spotify.com/api/token'] = {'access_token': 'receiver-code'}
+        self.opener.responses[url] = {'status': 101}
+        def withdrawn():
+            self.assertEqual(self.adapter.receiver_info(url), self.info)
+            raise connect.BackendError('Selection withdrawn')
+        for operation in ('activation', 'finite', 'queue', 'list', 'transport'):
+            with self.subTest(operation=operation):
+                self.opener.calls.clear()
+                self.info['activeUser'] = ACCOUNT
+                self.source = 'x-rincon-queue:room#0' if operation == 'activation' else 'x-sonos-vli:session'
+                with guard_writes(withdrawn), self.assertRaisesRegex(connect.BackendError, 'withdrawn'):
+                    if operation == 'queue':
+                        self.adapter.queue_command(RECEIVER, 'skip_next', track={'uri': NEXT})
+                    elif operation == 'list':
+                        self.adapter.play_list(url, [SEED, NEXT])
+                    elif operation == 'transport':
+                        self.adapter.command(RECEIVER, 'pause')
+                    else:
+                        self.adapter.play_track(BASE, SEED)
+                writes = [r.full_url for r, _ in self.opener.calls if r.full_url in (url, self.command)]
+                self.assertEqual(writes, [])
+
+        def after_play():
+            if any(r.full_url == self.command for r, _ in self.opener.calls):
+                raise connect.BackendError('Selection withdrawn')
+        self.opener.calls.clear()
+        with guard_writes(after_play), self.assertRaisesRegex(connect.BackendError, 'withdrawn'):
+            self.adapter.play_list(url, [SEED, NEXT])
+        self.assertEqual([json.loads(r.data)['command']['endpoint'] for r, _ in self.opener.calls
+                          if r.full_url == self.command], ['play'])
 
     def test_invalid_inputs_and_untrusted_receiver_do_not_send_credentials(self):
         for base in ('http://127.0.0.1:1400', 'http://10.0.0.130:80', 'http://user:secret@10.0.0.130:1400',

@@ -85,6 +85,46 @@ class BridgeQueueTests(unittest.TestCase):
         self.assertIsNone(queue.advance())
         self.assertEqual(sorted(queue.order), list(range(6)))
 
+    def test_remove_preserves_played_and_unplayed_shuffle_order(self):
+        for explicit in (False, True):
+            for slot in range(5):
+                with self.subTest(explicit=explicit, slot=slot):
+                    queue = BridgeQueue(rng=random.Random(4))
+                    queue.replace(entries(*'12345'))
+                    queue.set_mode(True, 'off')
+                    self.assertEqual([queue.current.title, queue.advance().title, queue.advance().title],
+                                     ['1', '4', '2'])
+                    if explicit: queue.add(entries('X'), as_next=True)
+                    order = [queue.entries[i] for i in queue.order]
+                    removed = order[slot]
+                    remaining = [row for row in order[2:] if row is not removed]
+                    version = queue.version
+                    queue.remove(queue.order[slot] + 1)
+                    self.assertEqual(queue.version, version + 1)
+                    self.assertEqual(queue.explicit_order, explicit)
+                    self.assertEqual([queue.entries[i] for i in queue.order],
+                                     [row for row in order if row is not removed])
+                    restored = BridgeQueue()
+                    self.assertTrue(restored.restore(queue.export()))
+                    for viewed in (queue, restored):
+                        tail = [viewed.current]
+                        while (entry := viewed.advance()) is not None: tail.append(entry)
+                        self.assertEqual(tail, remaining)
+
+    def test_staging_does_not_change_shuffle_or_random_generator(self):
+        queue = BridgeQueue(rng=random.Random(7))
+        queue.replace(entries(*'1234'))
+        queue.set_mode(True, 'all')
+        queue.add(entries('X'), as_next=True)
+        before, rng = queue.export(), queue.rng.getstate()
+        candidate = queue.copy()
+        candidate.add(entries(*'abc'))
+        candidate.advance()
+        candidate.remove(1)
+        self.assertEqual(queue.export(), before)
+        self.assertEqual(queue.rng.getstate(), rng)
+        self.assertEqual(candidate.version, queue.version + 2)
+
     def test_invalid_replace_preserves_queue(self):
         queue = BridgeQueue()
         queue.replace(entries('a'))

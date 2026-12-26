@@ -25,6 +25,13 @@ Scenes and scripts live in **Scenes**. Press **OK** to start one. **Started**
 appears briefly after Home Assistant accepts the call; it does not mean a script
 has finished. Browsing, opening folders and scrolling never run a device action.
 
+Controllers that advertise climate support can open a thermostat and adjust
+**Mode**, **Heat to**, **Cool to** and **Fan** where available. The active
+mode determines which targets the bridge can set. When you change both limits
+in quick succession, the bridge remembers the accepted limit while it waits
+for Home Assistant to report the new range. It drops an unconfirmed value
+after a minute or when the mode or device changes.
+
 The list uses bulb icons for on/off state. Unavailable devices are inert. If
 Home Assistant disconnects, an open list shows **Home Assistant unavailable**.
 It restores the devices when the connection returns. Devices disappears and
@@ -104,8 +111,9 @@ For example, these invented room settings choose a particular area:
 ```
 
 Use the area's ID rather than its display name. Keep the rest of the existing
-configuration when editing a room. Removing `devices_area` restores automatic
-resolution. A non-existent area ID resolves to no area.
+configuration when editing a room. Hiding and restoring a Home Assistant room
+preserves its override, including the empty string. Removing `devices_area`
+restores automatic resolution. A non-existent area ID resolves to no area.
 
 Home Assistant credentials remain configured when switching the music source to
 native Sonos. The player service uses one shared Home Assistant connection for
@@ -118,10 +126,10 @@ Only entities assigned to an area, present in Home Assistant's state list, and
 not disabled, hidden or marked as configuration/diagnostic entities are shown.
 This keeps Sonos loudness and crossfade configuration switches out of Devices.
 
-Supported types are `light`, `switch`, `input_boolean`, `fan`, `scene` and
-`script`. This version has no light-colour controls, covers, climate controls,
-locks, alarms, buttons, sirens, valves or sensors. It does not change the selected
-music backend.
+Supported types are `light`, `switch`, `input_boolean`, `fan`, `scene`,
+`script` and, on compatible controllers, `climate`. This version has no
+light-colour controls, covers, locks, alarms, buttons, sirens, valves or
+sensors. It does not change the selected music backend.
 
 ## Troubleshooting
 

@@ -291,6 +291,9 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.manager.status(MAC)['status'], 'downloading')
         self.manager.report_controller(MAC, '24.1-75101')
         self.assertEqual(self.manager.status(MAC)['status'], 'downloading')
+        delivered = self.manager.controller_delivered(selected['token'], MAC, size=len(self.package))
+        self.assertEqual(delivered['status'], 'downloading')
+        self.assertEqual(delivered['download_completed_at'], self.now)
         self.manager.report_controller(MAC, '25.2-50130')
         self.assertEqual(self.manager.status(MAC)['status'], 'completed')
         self.assertIsNone(self.manager.selection(MAC))
@@ -325,6 +328,7 @@ class Lifecycle(unittest.TestCase):
         for attempt in range(2):
             self.assertEqual(self.manager.authorize_download(token, MAC).read_bytes(), self.package)
             self.manager.controller_started(token, MAC)
+            self.manager.controller_delivered(token, MAC)
             # Ordinary reports, including a temporarily different version,
             # cannot change the pre-attempt baseline into installation proof.
             for version in ('25.2-50130', '24.1-75101', '25.2-50130'):
@@ -338,6 +342,7 @@ class Lifecycle(unittest.TestCase):
             self.stage(current_version=None)
             token = self.manager.selection(MAC)['token']
             self.manager.controller_started(token, MAC)
+            self.manager.controller_delivered(token, MAC)
             if legacy:
                 with self.manager._state() as state:
                     state['controllers'][MAC].pop('install_from_version', None)
@@ -351,6 +356,7 @@ class Lifecycle(unittest.TestCase):
         self.manager.report_controller(MAC, '25.2-50130')
         self.assertEqual(self.manager.status(MAC)['status'], 'armed')
         self.manager.controller_started(token, MAC)
+        self.manager.controller_delivered(token, MAC)
         self.manager.report_controller(MAC, '25.2-50130')
         self.assertEqual(self.manager.status(MAC)['status'], 'downloading')
 
@@ -359,10 +365,11 @@ class Lifecycle(unittest.TestCase):
         package, _ = build_test_package(rootfs=build_test_cramfs(build_test_movie(marker)))
         staged = self.manager.stage_controller(MAC, package, current_version='25.2-50130')
         self.assertEqual(staged['cfw_build_id'], marker)
-        self.manager.report_build(MAC, marker, '25.2-50130')
+        self.manager.report_build(MAC, next(iter(updates.KNOWN_CFW_BUILDS)), '25.2-50130')
         self.assertEqual(self.manager.status(MAC)['status'], 'armed')
         token = self.manager.selection(MAC)['token']
         self.manager.controller_started(token, MAC)
+        self.manager.controller_delivered(token, MAC)
         for proof, version in (('v3', '25.2-50130'), ('cfw3:' + 'cd' * 32, '25.2-50130'),
                                (marker, '24.1-75101')):
             with self.assertRaises(updates.UpdateError):
@@ -386,6 +393,84 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaises(updates.UpdateError):
             self.manager.report_build(MAC, marker, '25.2-50130')
         self.assertEqual(self.manager.status(MAC)['status'], 'downloading')
+
+    def test_repeated_build_heartbeats_do_not_prove_a_reinstall_or_hide_a_failed_transfer(self):
+        marker = 'cfw3:' + 'ab' * 32
+        version = '25.2-50130'
+        package, _ = build_test_package(rootfs=build_test_cramfs(build_test_movie(marker)))
+        for interrupted in (True, False):
+            with self.subTest(interrupted=interrupted):
+                self.manager.stage_controller(MAC, package, current_version=version)
+                self.manager.report_build(MAC, marker, version)
+                token = self.manager.selection(MAC)['token']
+                self.manager.controller_started(token, MAC)
+                self.now += 60
+                self.manager.report_build(MAC, marker, version)
+                self.assertEqual(self.manager.status(MAC)['status'], 'downloading')
+                if interrupted:
+                    self.manager.fail_controller(token, MAC, 'Dropped connection')
+                    self.assertEqual(self.manager.status(MAC)['status'], 'failed')
+                    continue
+                self.manager.controller_delivered(token, MAC)
+                self.now += 60
+                reopened = updates.UpdateManager(self.directory / 'bridge-config.json', clock=lambda: self.now)
+                result = reopened.report_build(MAC, marker, version)
+                self.assertEqual(result['status'], 'downloading')
+                self.assertTrue(result['reinstall_unconfirmed'])
+                self.assertNotIn('completion_evidence', result)
+                self.assertEqual(reopened.firmware_identity(MAC)['build_id'], marker)
+                self.assertEqual(reopened.selection(MAC)['token'], token)
+
+    def test_early_target_and_overlapping_or_short_streams_cannot_create_installation_proof(self):
+        self.stage(current_version='24.1-75101')
+        token = self.manager.selection(MAC)['token']
+        self.manager.controller_started(token, MAC)
+        self.manager.controller_started(token, MAC)
+        first = self.manager.controller_delivered(token, MAC)
+        self.assertNotIn('download_completed_at', first)
+        self.manager.report_controller(MAC, '25.2-50130')
+        self.assertEqual(self.manager.status(MAC)['status'], 'downloading')
+        self.manager.controller_delivered(token, MAC)
+        self.manager.report_controller(MAC, '25.2-50130')
+        self.assertEqual(self.manager.status(MAC)['status'], 'downloading')
+        with self.assertRaises(updates.UpdateError):
+            self.manager.controller_delivered(token, MAC)
+        self.manager.controller_started(token, MAC)
+        result = self.manager.controller_delivered(token, MAC, size=len(self.package) - 1)
+        self.assertEqual(result['status'], 'failed')
+        self.assertNotIn('download_completed_at', result)
+
+    def test_signed_release_seen_during_delivery_is_still_only_a_heartbeat(self):
+        marker = 'cfw3:' + 'ab' * 32
+        version = '25.2-50130'
+        descriptor, modulus = build_test_descriptor(marker, 'R117')
+        package, _ = build_test_package(rootfs=build_test_cramfs(build_test_movie(marker + '\0' + descriptor)))
+        with patch.object(updates, '_CFW_MODULUS', modulus):
+            self.manager.stage_controller(MAC, package, current_version=version)
+            token = self.manager.selection(MAC)['token']
+            self.manager.controller_started(token, MAC)
+            self.manager.report_build(MAC, marker, version)
+            self.manager.report_release(MAC, descriptor, version)
+            self.assertEqual(self.manager.status(MAC)['status'], 'downloading')
+            self.manager.controller_delivered(token, MAC)
+            self.now += 60
+            result = self.manager.report_release(MAC, descriptor, version)
+            self.assertTrue(result['reinstall_unconfirmed'])
+            self.assertEqual(result['status'], 'downloading')
+            self.assertEqual(self.manager.firmware_identity(MAC)['release'], 'R117')
+
+    def test_marked_package_requires_the_exact_build_after_a_version_change(self):
+        marker = 'cfw3:' + 'ab' * 32
+        package, _ = build_test_package(rootfs=build_test_cramfs(build_test_movie(marker)))
+        self.manager.stage_controller(MAC, package, current_version='24.1-75101')
+        token = self.manager.selection(MAC)['token']
+        self.manager.controller_started(token, MAC)
+        self.manager.controller_delivered(token, MAC)
+        self.assertEqual(self.manager.report_controller(MAC, '25.2-50130')['status'], 'downloading')
+        with self.assertRaises(updates.UpdateError):
+            self.manager.report_build(MAC, next(iter(updates.KNOWN_CFW_BUILDS)), '25.2-50130')
+        self.assertEqual(self.manager.status(MAC)['status'], 'downloading')
+        self.assertEqual(self.manager.report_build(MAC, marker, '25.2-50130')['status'], 'completed')
 
     def test_cfw_identity_preserves_last_verified_report_after_freshness_expires(self):
         self.assertEqual(self.manager.firmware_identity(MAC)['classification'], 'stock')
@@ -447,6 +532,7 @@ class Lifecycle(unittest.TestCase):
         original = self.manager.selection(MAC)
         self.now = original['expires_at'] - 5
         self.manager.controller_started(original['token'], MAC)
+        self.manager.controller_delivered(original['token'], MAC)
         self.manager.report_controller(MAC, '25.2-50130')
         self.assertIsNone(self.manager.selection(MAC))
         self.assertEqual(self.manager.compatibility_selection(MAC, original['token'])['kind'],
@@ -458,11 +544,28 @@ class Lifecycle(unittest.TestCase):
         self.now = original['expires_at'] + 1
         self.assertIsNone(self.manager.compatibility_selection(MAC, original['token']))
 
+    def test_late_browser_cancel_preserves_the_completed_receipt_and_player_lease(self):
+        self.stage(current_version='24.1-75101')
+        token = self.manager.selection(MAC)['token']
+        self.manager.controller_started(token, MAC)
+        pending = self.manager.status(MAC)
+        self.manager.controller_delivered(token, MAC)
+        self.manager.report_controller(MAC, '25.2-50130')
+        completed = self.manager.status(MAC)
+        with self.assertRaises(updates.UpdateError) as error:
+            self.manager.cancel_controller(MAC, expected_selection_id=pending['selection_id'],
+                                           expected_sha256=pending['sha256'])
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(self.manager.status(MAC), completed)
+        self.assertEqual(completed['status'], 'completed')
+        self.assertIsNotNone(self.manager.compatibility_selection(MAC, token))
+
     def test_completed_player_lease_rejects_false_legacy_completion_and_record_replacement(self):
         for action in ('cancel', 'rearm', 'stage', 'false-completion'):
             self.stage(current_version='24.1-75101')
             token = self.manager.selection(MAC)['token']
             self.manager.controller_started(token, MAC)
+            self.manager.controller_delivered(token, MAC)
             self.manager.report_controller(MAC, '25.2-50130')
             self.assertIsNotNone(self.manager.compatibility_selection(MAC, token))
             if action == 'cancel':
@@ -515,6 +618,73 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(error.exception.status, 409)
         self.assertEqual(self.manager.status(MAC)['sha256'], replaced['sha256'])
         self.assertEqual(self.manager.floor(MAC), '1.0-00000')
+
+    def test_old_reviews_cannot_change_an_armed_replacement_even_with_identical_bytes(self):
+        reviewed = self.stage(arm=False, current_version='24.1-75101')
+        other = updates.UpdateManager(self.directory / 'bridge-config.json', clock=lambda: self.now)
+        self.assertEqual(other.status(MAC)['selection_id'], reviewed['selection_id'])
+        replacement = self.stage(arm=False, current_version='24.1-75101')
+        self.assertNotEqual(reviewed['selection_id'], replacement['selection_id'])
+        armed = other.arm_controller(MAC, expected_selection_id=replacement['selection_id'],
+            expected_sha256=replacement['sha256'], current_version='24.1-75101', force_prompt=True)
+        self.assertNotEqual(armed['selection_id'], replacement['selection_id'])
+        current = other.selection(MAC)
+        self.assertNotIn(current['token'], json.dumps(armed))
+        snapshot = self.manager.state_path.read_bytes()
+        for operation in (self.manager.arm_controller, self.manager.cancel_controller):
+            for guard in (dict(expected_selection_id=reviewed['selection_id'], expected_sha256=armed['sha256']),
+                          dict(expected_selection_id=replacement['selection_id']),
+                          dict(expected_generation=reviewed['generation']), dict(expected_token='stale'),
+                          dict(expected_sha256='0' * 64, expected_selection_id=armed['selection_id'])):
+                with self.subTest(operation=operation.__name__, guard=guard):
+                    with self.assertRaises(updates.UpdateError) as error:
+                        operation(MAC, **guard)
+                    self.assertEqual(error.exception.status, 409)
+                    self.assertEqual(self.manager.state_path.read_bytes(), snapshot)
+                    self.assertEqual(self.manager.floor(MAC), '24.1-75102')
+        cancelled = self.manager.cancel_controller(MAC, expected_selection_id=armed['selection_id'],
+            expected_sha256=armed['sha256'], expected_generation=armed['generation'], expected_token=current['token'])
+        self.assertEqual(cancelled['status'], 'cancelled')
+        with self.assertRaises(updates.UpdateError):
+            self.manager.arm_controller(MAC, expected_selection_id=armed['selection_id'])
+        self.assertEqual(self.manager.status(MAC)['status'], 'cancelled')
+
+    def test_legacy_selection_id_is_persisted_without_changing_the_download_token(self):
+        self.stage()
+        original = self.manager.selection(MAC)
+        with self.manager._state() as state:
+            for key in ('selection_id', 'generation'):
+                del state['controllers'][MAC][key]
+        migrated = self.manager.status(MAC)
+        self.assertTrue(migrated['selection_id'])
+        self.assertNotIn('token', migrated)
+        other = updates.UpdateManager(self.directory / 'bridge-config.json', clock=lambda: self.now)
+        self.assertEqual(other.status(MAC), migrated)
+        self.assertEqual(other.selection(MAC)['token'], original['token'])
+
+    def test_withdrawal_blocks_retries_but_keeps_tracking_existing_transfer(self):
+        for source in ('latest', 'bridge-package', 'catalog'):
+            with self.subTest(source=source):
+                self.stage(source=source, current_version='24.1-75101')
+                token = self.manager.selection(MAC)['token']
+                self.manager.authorize_download(token, MAC)
+                tracking = self.manager.controller_started(token, MAC)
+                with patch.object(updates, 'withdrawal_warning', return_value='Publisher withdrawal.'):
+                    self.assertIsNone(self.manager.selection(MAC))
+                    self.assertIsNone(self.manager.compatibility_selection(MAC, token))
+                    for start in (self.manager.authorize_download, self.manager.controller_started):
+                        with self.assertRaises(updates.UpdateError) as error:
+                            start(token, MAC)
+                        self.assertEqual(error.exception.status, 409)
+                    status = self.manager.status(MAC)
+                    self.assertEqual(status['status'], 'downloading')
+                    self.assertEqual(status['expires_at'], tracking['expires_at'])
+                    self.manager.fail_controller(token, MAC, 'Interrupted')
+                    self.assertEqual(self.manager.status(MAC)['status'], 'failed')
+        with patch.object(updates, 'withdrawal_warning', return_value='Publisher withdrawal.'):
+            self.stage(source='upload')
+            token = self.manager.selection(MAC)['token']
+            self.assertEqual(self.manager.authorize_download(token, MAC).read_bytes(), self.package)
 
     def test_file_mutation_fails_receipt_and_clears_floor_even_when_delivery_raises(self):
         self.stage(force_prompt=True, current_version='24.1-75101')

@@ -8,7 +8,6 @@ Only the wlan0 MPC iovar is read here, and the only write sets it to zero.
 from __future__ import annotations
 
 import errno
-import fcntl
 import importlib.util
 import math
 import os
@@ -21,6 +20,8 @@ import subprocess
 import sys
 import threading
 import time
+
+from nexmon_lease import LeasedHelper, acquire_lease
 
 
 MPC_TIMEOUT = 4.0
@@ -79,7 +80,7 @@ def _disable_mpc_inline(*, getter=None, socket_factory=None):
     return previous
 
 
-class _MpcQuery:
+class _MpcQuery(LeasedHelper):
     """Bound startup IPC even if a driver callback pins its one child in the kernel.
 
     The child inherits the locked open-file description. Closing the parent's
@@ -91,9 +92,8 @@ class _MpcQuery:
             raise ValueError('MPC helper timeout must be finite and positive')
         self.timeout, self.lock_path = timeout, Path(lock_path)
         self._popen = popen or subprocess.Popen
-        self._operation_lock, self._state_lock, self._pipe_lock = (threading.Lock() for _ in range(3))
-        self._process = self._lease_fd = None
-        self._retiring = self._closed = False
+        super().__init__()
+        self._operation_lock = threading.Lock()
 
     def _lease(self):
         # The radio oneshot runs before the bridge unit creates RuntimeDirectory
@@ -103,46 +103,7 @@ class _MpcQuery:
         if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
                 or stat.S_IMODE(parent.st_mode) & 0o022):
             raise OSError(errno.EPERM, 'Unsafe MPC helper lease directory')
-        descriptor = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-                             | getattr(os, 'O_CLOEXEC', 0), 0o600)
-        try:
-            info = os.fstat(descriptor)
-            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
-                    or info.st_uid != os.geteuid()):
-                raise OSError(errno.EPERM, 'Unsafe MPC helper lease file')
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise OSError(errno.EBUSY, 'Another MPC helper still owns the radio lease') from error
-            return descriptor
-        except BaseException:
-            os.close(descriptor)
-            raise
-
-    def _close_pipes(self, process):
-        with self._pipe_lock:
-            if process.stdout:
-                try: process.stdout.close()
-                except OSError: pass
-
-    def _release_lease(self):
-        with self._state_lock:
-            descriptor, self._lease_fd = self._lease_fd, None
-        if descriptor is not None:
-            # No LOCK_UN or unlink: the inherited child descriptor owns the
-            # same lease until the child really exits, even after SIGKILL.
-            os.close(descriptor)
-
-    def _retire(self):
-        with self._state_lock:
-            process = self._process
-            self._retiring = True
-        if process is not None:
-            try: process.kill()
-            except OSError: pass
-            self._close_pipes(process)
-            process.poll()  # WNOHANG only. Never wait() for a kernel-stuck PID.
-        self._release_lease()
+        return acquire_lease(self.lock_path, 'MPC helper')
 
     def _spawn(self):
         with self._state_lock:

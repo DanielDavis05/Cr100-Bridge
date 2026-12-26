@@ -32,7 +32,14 @@ class FirmwareHttp(unittest.TestCase):
         self.bridge = webui.Bridge(self.config, state, None, self.root / 'pid',
             webui.DataFile(self.root / 'webui.json'), log=lambda _: None)
         self.addCleanup(self.bridge.close)
-        self.bridge.details = {CR1: {'firmware': '24.1-75101'}, CR2: {'firmware': '25.2-50130'}}
+        self.bridge._firmware_catalog._auto_refresh = False
+        self.bridge.sonos_known = lambda: {'error': None, 'zones': []}
+        self.ips = {CR1: '192.168.69.50', CR2: '192.168.69.51'}
+        self.bridge.leases = lambda: self.ips
+        self.bridge.link_status = lambda: {'running': True, 'events': [], 'stations': {
+            mac: {'last_heard_s': 0} for mac in self.ips}}
+        with patch('webui.read_cr100_status', side_effect=[{'firmware': '24.1-75101'}, {'firmware': '25.2-50130'}]):
+            self.bridge.refresh_details()
         self.auth = webui.Auth(self.bridge.data)
         self.cookie = webui.SESSION_COOKIE + '=' + self.auth.new_session()
         self.server = webui.Server(('127.0.0.1', 0), webui.make_handler(self.bridge, self.auth, lambda _: None))
@@ -70,6 +77,11 @@ class FirmwareHttp(unittest.TestCase):
         return self.call('POST', path or self.path, self.firmware() if data is None else data,
             headers={'Content-Type': 'application/octet-stream', 'X-Firmware-Name': 'misleading-99.9.upd'}, **options)
 
+    @staticmethod
+    def review(response):
+        """Use exactly the selection returned to this viewer, never a fresh server-side lookup."""
+        return {key: response['firmware'][key] for key in ('selection_id', 'sha256')}
+
     def test_bridge_update_checks_and_installs_only_the_reviewed_target(self):
         target = 'b' * 40
         current = 'a' * 40
@@ -78,6 +90,7 @@ class FirmwareHttp(unittest.TestCase):
         updater.channel_status.return_value = {'repo': 'Sample/Bridge', 'branch': 'main',
                                                'channel': 'release', 'return_to_release': False}
         updater.check_for_update.return_value = {'available': True, 'target_commit': target}
+        updater.activation_status.return_value = None
         self.bridge._bridge_release_updater = updater
         started, proceed, restart = (threading.Event() for _ in range(3))
         self.addCleanup(proceed.set)
@@ -107,6 +120,65 @@ class FirmwareHttp(unittest.TestCase):
         self.assertTrue(restart.wait(2))
         self.assertEqual(self.call('GET', '/api/bridge')[1]['update']['status'], 'restarting')
         updater.install.assert_called_once()
+        token = updater.install.call_args.args[0]
+        updater.activation_status.assert_called_with(token)
+        receipt = {'token': token, 'origin': 'web', 'target_commit': target, 'percent': 100, 'status': 'failed'}
+        # Ignore a different activation even when it has the same commit.
+        for mismatch in ({'token': 'other'}, {'origin': 'controller'}, {'target_commit': current}):
+            updater.activation_status.return_value = {**receipt, **mismatch}
+            self.assertEqual(self.call('GET', '/api/bridge')[1]['update']['status'], 'restarting')
+        updater.activation_status.return_value = {**receipt, 'error': 'Restart failed'}
+        # Retry without an intervening read. The busy check must see the failure.
+        restart.clear()
+        self.assertEqual(self.call('POST', install_url, {'target_commit': target})[0], 200)
+        self.assertTrue(restart.wait(2))
+        second = updater.install.call_args.args[0]
+        self.assertNotEqual(second, token)
+        updater.activation_status.return_value = {**receipt, 'token': second, 'status': 'completed'}
+        status, result = self.call('GET', '/api/bridge')
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result['update'], {'status': 'completed', 'percent': 100, 'target_commit': target})
+        updater.activation_status.assert_called_with(second)
+        self.assertNotIn(second, json.dumps(result))
+
+    def test_managed_startup_initializes_recovery_before_the_first_http_request(self):
+        self.bridge.managed = True
+        with (patch('bridge_updater.BridgeReleaseUpdater') as make_updater,
+              patch('webui.threading.Thread'), patch.object(self.bridge.remote, 'start')):
+            self.bridge.start()
+            make_updater.assert_called_once_with(self.config)
+            self.assertIs(self.bridge.bridge_release_updater(), make_updater.return_value)
+            make_updater.assert_called_once()
+
+    def test_restarted_web_process_follows_only_its_web_activation_and_reports_failure(self):
+        updater = Mock(current_root=self.root)
+        updater.channel_status.return_value = {}
+        updater.check_for_update.return_value = {'available': False}
+        self.bridge._bridge_release_updater = updater
+        self.bridge.managed = True
+        token, target = 'private-job-token', 'c' * 40
+        receipt = {'token': token, 'origin': 'web', 'target_commit': target,
+                   'status': 'restarting', 'percent': 100, 'private': 'not-for-http'}
+        updater.activation_status.return_value = {**receipt, 'origin': 'controller'}
+        self.assertEqual(self.call('GET', '/api/bridge')[1]['update'], {})
+        updater.activation_status.return_value = receipt
+        url = '/api/bridge/update-channel'
+        self.assertEqual(self.call('PUT', url, {'channel': 'dev'})[0], 409)
+        updater.activation_status.assert_called_with()
+        updater.set_channel.assert_not_called()
+        status, result = self.call('GET', '/api/bridge')
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result['update'], {'status': 'restarting', 'percent': 100, 'target_commit': target})
+        updater.activation_status.assert_called_with(token)
+        updater.activation_status.return_value = {**receipt, 'status': 'failed', 'error': 'Rollback for ' + token}
+        self.assertEqual(self.call('PUT', url, {'channel': 'dev'})[0], 200)
+        updater.set_channel.assert_called_once_with('dev', after_merge=False)
+        status, result = self.call('GET', '/api/bridge')
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result['update']['status'], 'failed')
+        self.assertIn('Rollback', result['update']['error'])
+        self.assertNotIn(token, json.dumps(result))
+        self.assertNotIn('not-for-http', json.dumps(result))
 
     def test_update_channel_requires_admin_and_checks_the_new_source(self):
         from bridge_updater import BridgeReleaseUpdater
@@ -178,12 +250,14 @@ class FirmwareHttp(unittest.TestCase):
             fetcher=lambda url, *_: responses[url.rsplit('/', 1)[1]],
             now=lambda: dt.datetime(2026, 12, 21, tzinfo=dt.timezone.utc), auto_refresh=False)
         publish(10, False)
-        self.assertEqual(self.call('POST', self.path + '/latest', {})[0], 200)
-        self.assertTrue(self.call('POST', self.path + '/install', {})[1]['firmware']['armed'])
+        code, latest = self.call('POST', self.path + '/latest', {})
+        self.assertEqual(code, 200)
+        code, armed = self.call('POST', self.path + '/install', self.review(latest))
+        self.assertTrue(armed['firmware']['armed'])
         publish(11, True)
         self.assertEqual(self.call('POST', self.path + '/latest', {})[0], 404)
         self.assertIsNone(self.bridge.updates().selection(CR1))
-        self.assertEqual(self.call('POST', self.path + '/install', {})[0], 409)
+        self.assertEqual(self.call('POST', self.path + '/install', self.review(armed))[0], 409)
         file = self.bridge.bridge_firmware_path()
         file.parent.mkdir()
         file.write_bytes(data)
@@ -192,7 +266,7 @@ class FirmwareHttp(unittest.TestCase):
         self.assertEqual(code, 200, result)
         self.assertIn('R30 was withdrawn', result['firmware']['withdrawal_warning'])
         self.assertIn('withdrawal_warning', self.call('GET', '/api/updates')[1]['controllers'][CR1])
-        self.assertTrue(self.call('POST', self.path + '/install', {})[1]['firmware']['armed'])
+        self.assertTrue(self.call('POST', self.path + '/install', self.review(result))[1]['firmware']['armed'])
         self.assertIsNotNone(self.bridge.updates().selection(CR1))
         self.assertNotIn('withdrawal_warning', self.upload(self.firmware((24, 1, 75101)))[1]['firmware'])
 
@@ -226,7 +300,7 @@ class FirmwareHttp(unittest.TestCase):
         self.assertFalse(result['firmware']['force_prompt'])
         manager = self.bridge.updates()
         self.assertIsNone(manager.selection(CR1, '24.1-75101'))
-        code, result = self.call('POST', self.path + '/install', {})
+        code, result = self.call('POST', self.path + '/install', self.review(result))
         self.assertEqual(code, 200, result)
         self.assertTrue(result['firmware']['armed'])
         self.assertFalse(result['firmware']['force_prompt'])
@@ -235,13 +309,14 @@ class FirmwareHttp(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), before)
 
     def test_forced_prompt_and_cancel_clear_stage_selection_and_temporary_floor(self):
-        self.assertEqual(self.upload()[0], 200)
-        code, result = self.call('POST', self.path + '/install', {'force': True})
+        code, staged = self.upload()
+        self.assertEqual(code, 200)
+        code, result = self.call('POST', self.path + '/install', {**self.review(staged), 'force': True})
         self.assertEqual(code, 200, result)
         self.assertTrue(result['firmware']['force_prompt'])
         manager = self.bridge.updates()
         self.assertNotEqual(manager.compatibility_floor(CR1), '1.0-00000')
-        code, result = self.call('POST', self.path + '/cancel', {})
+        code, result = self.call('POST', self.path + '/cancel', self.review(result))
         self.assertEqual(code, 200, result)
         self.assertEqual(result['firmware']['status'], 'cancelled')
         self.assertFalse(result['firmware']['armed'])
@@ -253,8 +328,9 @@ class FirmwareHttp(unittest.TestCase):
         manager = self.bridge.updates()
         now = 1_800_000_000
         manager.clock = lambda: now
-        self.assertEqual(self.upload()[0], 200)
-        code, result = self.call('POST', self.path + '/install', {})
+        code, staged = self.upload()
+        self.assertEqual(code, 200)
+        code, result = self.call('POST', self.path + '/install', self.review(staged))
         self.assertEqual(code, 200, result)
         self.assertEqual(result['firmware']['expires_at'], now + 24 * 60 * 60)
 
@@ -262,7 +338,7 @@ class FirmwareHttp(unittest.TestCase):
         token = manager.selection(CR1)['token']
         tracking = manager.controller_started(token, CR1)
         self.assertEqual(tracking['expires_at'], now + 30 * 60)
-        code, result = self.call('POST', self.path + '/cancel', {})
+        code, result = self.call('POST', self.path + '/cancel', self.review(result))
         self.assertEqual(code, 200, result)
         self.assertEqual(result['firmware']['status'], 'cancelled')
         self.assertIsNone(manager.selection(CR1))
@@ -306,7 +382,7 @@ class FirmwareHttp(unittest.TestCase):
                         ('yes', firmware['sha256'], 400), (True, None, 409),
                         (True, '0' * 64, 409), (True, firmware['sha256'], 200)]:
                     code, result = self.call('POST', self.path + '/install',
-                        {'allow_unverified': consent, 'sha256': identity})
+                        {**self.review(uploaded), 'allow_unverified': consent, 'sha256': identity})
                     self.assertEqual(code, expected, result)
                 manager = self.bridge.updates()
                 selection = manager.selection(CR1)
@@ -380,12 +456,13 @@ class FirmwareHttp(unittest.TestCase):
             connection.close()
 
     def test_install_rejects_nonboolean_force_but_allows_same_version(self):
-        self.assertEqual(self.upload()[0], 200)
-        code, result = self.call('POST', self.path + '/install', {'force': 'yes'})
+        code, staged = self.upload()
+        self.assertEqual(code, 200)
+        code, result = self.call('POST', self.path + '/install', {**self.review(staged), 'force': 'yes'})
         self.assertEqual(code, 400)
         self.assertIn('true or false', result['error'])
         self.bridge.details[CR1]['firmware'] = '25.2-50130'
-        code, result = self.call('POST', self.path + '/install', {})
+        code, result = self.call('POST', self.path + '/install', self.review(staged))
         self.assertEqual(code, 200, result)
         self.assertTrue(result['firmware']['armed'])
         self.assertIsNotNone(self.bridge.updates().selection(CR1, '25.2-50130'))
@@ -393,18 +470,24 @@ class FirmwareHttp(unittest.TestCase):
     def test_show_prompt_dispatches_only_for_the_armed_reviewed_package(self):
         code, uploaded = self.upload()
         self.assertEqual(code, 200, uploaded)
-        review = {'sha256': uploaded['firmware']['sha256']}
+        review = self.review(uploaded)
         with patch.object(self.bridge.remote, 'show_update_prompt') as show:
             self.assertEqual(self.call('POST', self.path + '/prompt', review)[0], 409)
-            self.assertEqual(self.call('POST', self.path + '/install', review)[0], 200)
-            self.assertEqual(self.call('POST', self.path + '/prompt', {'sha256': '0' * 64})[0], 409)
-            self.assertEqual(self.call('POST', self.path + '/prompt', review)[0], 200)
+            code, armed = self.call('POST', self.path + '/install', review)
+            self.assertEqual(code, 200)
+            self.assertNotEqual(self.review(armed)['selection_id'], review['selection_id'])
+            self.assertEqual(self.call('POST', self.path + '/prompt', review)[0], 409)
+            self.assertEqual(self.call('POST', self.path + '/prompt', {**self.review(armed), 'sha256': '0' * 64})[0], 409)
+            self.assertEqual(self.call('POST', self.path + '/prompt', self.review(armed))[0], 200)
             show.assert_called_once_with(CR1)
         self.assertEqual(self.bridge.updates().floor(CR1), '1.0-00000')
         self.assertTrue(self.bridge.updates().status(CR1)['armed'])
 
     def test_global_status_is_read_only_and_does_not_expose_package_paths_or_tokens(self):
-        self.assertEqual(self.upload()[0], 200)
+        empty = self.call('GET', self.path)[1]['firmware']
+        self.assertEqual((empty['status'], empty['selection_id']), ('none', None))
+        code, staged = self.upload()
+        self.assertEqual(code, 200)
         code, result = self.call('GET', '/api/updates')
         self.assertEqual(code, 200)
         self.assertEqual(result['bridge']['mode'], 'stub')
@@ -413,25 +496,92 @@ class FirmwareHttp(unittest.TestCase):
         self.assertNotIn('token', result['controllers'][CR1])
         self.assertNotIn('stored_name', result['controllers'][CR1])
         self.assertFalse(result['controllers'][CR1]['armed'])
+        self.assertEqual(result['controllers'][CR1]['selection_id'], staged['firmware']['selection_id'])
+        self.assertEqual(self.review(self.call('GET', self.path)[1]), self.review(staged))
+
+    def test_old_or_missing_selection_cannot_change_an_identical_armed_replacement(self):
+        package = self.firmware()
+        _, first = self.upload(package)
+        _, replacement = self.upload(package)
+        self.assertEqual(first['firmware']['sha256'], replacement['firmware']['sha256'])
+        self.assertNotEqual(self.review(first), self.review(replacement))
+        code, armed = self.call('POST', self.path + '/install', {**self.review(replacement), 'force': True})
+        self.assertEqual(code, 200, armed)
+        manager = self.bridge.updates()
+        token = manager.selection(CR1)['token']
+        self.assertTrue(armed['firmware']['force_active'])
+        self.assertNotIn(token, json.dumps(armed))
+        self.assertEqual(self.review(armed), self.review(self.call('GET', self.path)[1]))
+        active = self.call('GET', '/api/updates')[1]['controllers'][CR1]
+        self.assertEqual(active, armed['firmware'])
+        self.assertNotIn(token, json.dumps(active))
+        with patch.object(self.bridge.remote, 'show_update_prompt') as prompt:
+            for action in ('install', 'cancel', 'prompt'):
+                for stale in (self.review(first), self.review(replacement), {},
+                              {'sha256': armed['firmware']['sha256']},
+                              {**self.review(armed), 'sha256': '0' * 64}):
+                    with self.subTest(action=action, stale=stale):
+                        code, error = self.call('POST', self.path + '/' + action, stale)
+                        self.assertEqual(code, 409, error)
+                        self.assertEqual(manager.selection(CR1)['token'], token)
+                        self.assertEqual(manager.status(CR1), armed['firmware'])
+            prompt.assert_not_called()
+        code, cancelled = self.call('POST', self.path + '/cancel', self.review(armed))
+        self.assertEqual((code, cancelled['firmware']['status']), (200, 'cancelled'))
+        self.assertNotEqual(self.review(armed), self.review(cancelled))
+
+    def test_reassigned_or_expired_status_cannot_enable_forced_prompt(self):
+        for reason in ('expired', 'reassigned'):
+            with self.subTest(reason=reason):
+                self.ips[CR1] = '192.168.69.50'
+                with patch('webui.read_cr100_status', return_value={'firmware': '24.1-75101'}):
+                    self.bridge.refresh_details()
+                _, uploaded = self.upload()
+                self.assertEqual(uploaded['current_version'], '24.1-75101')
+                if reason == 'expired': self.bridge.details[CR1]['details_at'] -= webui.DETAILS_TTL
+                else: self.ips.pop(CR1)
+                code, error = self.call('POST', self.path + '/install', {**self.review(uploaded), 'force': True})
+                self.assertEqual(code, 400, error)
+                self.assertFalse(self.bridge.updates().status(CR1)['armed'])
+                self.assertIsNone(self.call('GET', self.path)[1]['current_version'])
+
+    def test_upload_workflows_decode_and_validate_the_same_display_name(self):
+        self.bridge._stock_bootstrap_management = Mock()
+        bootstrap = self.bridge._stock_bootstrap_management
+        bootstrap.stage.side_effect = lambda mac, path, name, **kwargs: {'filename': name}
+        package = self.firmware()
+        for workflow in ('firmware', 'bootstrap'):
+            path = '/api/controllers/' + CR1 + '/' + workflow
+            for name, expected in (('C%3A%5Cfakepath%5C%C3%89t%C3%A9.UPD', 'Été.UPD'),
+                                   ('path%2Ffile.upd', 'file.upd'), ('bad.txt', None),
+                                   ('%0Aname.upd', None), ('%7Fname.upd', None), ('%FFname.upd', None),
+                                   ('a' * 252 + '.upd', None)):
+                with self.subTest(workflow=workflow, name=name):
+                    code, result = self.call('POST', path, package, headers={
+                        'Content-Type': 'application/octet-stream', 'X-Firmware-Name': name})
+                    self.assertEqual(code, 200 if expected else 400, result)
+                    if expected: self.assertEqual(result[workflow]['filename'], expected)
+        self.assertEqual(bootstrap.stage.call_count, 2)
 
     def test_stale_review_cannot_arm_a_different_administrators_replacement(self):
         _, first = self.upload()
         _, replacement = self.upload(self.firmware(version=(25, 2, 50131)))
         code, result = self.call('POST', self.path + '/install',
-            {'force': True, 'sha256': first['firmware']['sha256']})
+            {**self.review(first), 'force': True})
         self.assertEqual(code, 409, result)
         current = self.bridge.updates().status(CR1)
         self.assertEqual(current['sha256'], replacement['firmware']['sha256'])
         self.assertFalse(current['armed'])
         self.assertFalse(current['force_active'])
         code, result = self.call('POST', self.path + '/install',
-            {'force': False, 'sha256': replacement['firmware']['sha256']})
+            {**self.review(replacement), 'force': False})
         self.assertEqual(code, 200, result)
         self.assertTrue(result['firmware']['armed'])
 
     def test_status_records_acknowledged_prompt_without_losing_manual_retry(self):
-        self.assertEqual(self.upload()[0], 200)
-        self.assertEqual(self.call('POST', self.path + '/install', {'force': True})[0], 200)
+        code, staged = self.upload()
+        self.assertEqual(code, 200)
+        self.assertEqual(self.call('POST', self.path + '/install', {**self.review(staged), 'force': True})[0], 200)
         manager = self.bridge.updates()
         manager.acknowledge_prompt(CR1)
         code, result = self.call('GET', self.path)
@@ -444,11 +594,11 @@ class FirmwareHttp(unittest.TestCase):
     def test_force_prompt_rejects_432_later_and_unknown_while_manual_install_works(self):
         for current in ('25.2-50130', '4.3.2', '25.3-60000', None):
             with self.subTest(current=current):
-                self.bridge.details[CR1] = {'firmware': current} if current else {}
+                self.bridge.details[CR1]['firmware'] = current
                 target = (24, 1, 75101) if current else (25, 2, 50130)
                 code, uploaded = self.upload(self.firmware(version=target))
                 self.assertEqual(code, 200, uploaded)
-                code, result = self.call('POST', self.path + '/install', {'force': True})
+                code, result = self.call('POST', self.path + '/install', {**self.review(uploaded), 'force': True})
                 self.assertEqual(code, 400, result)
                 self.assertIn('Online Updates', result['error'])
                 manager = self.bridge.updates()
@@ -457,7 +607,7 @@ class FirmwareHttp(unittest.TestCase):
                 self.assertFalse(status['force_active'])
                 self.assertEqual(manager.compatibility_floor(CR1), '1.0-00000')
                 code, result = self.call('POST', self.path + '/install',
-                    {'force': False, 'sha256': uploaded['firmware']['sha256']})
+                    {**self.review(uploaded), 'force': False})
                 self.assertEqual(code, 200, result)
                 self.assertTrue(result['firmware']['armed'])
                 self.assertFalse(result['firmware']['force_active'])

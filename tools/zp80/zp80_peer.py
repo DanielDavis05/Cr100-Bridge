@@ -621,11 +621,22 @@ class ZP80Peer:
                 if self.state.subscriptions.get(sid) is not subscription: return
             if body_override is None:
                 if retry is not None and subscription.get('retry_token') is not retry: return
+                # Build and compare the actual subscriber's view, including its
+                # initial NOTIFY. A global value can hide both scoped changes and
+                # a reversion immediately after a new subscription.
+                generation = self.notification_generation(subscription)
+                body = self.notification_body(subscription)
+                event = (generation, body)
+                if retry is None and subscription.get('retry_event') == event:
+                    return  # An unchanged broadcast must not reset retry backoff.
                 subscription.pop('retry_token', None)
+                subscription.pop('retry_event', None)
                 pending = subscription.pop('retry_timer', None)
                 if pending: pending.cancel()
                 if retry is None: subscription.pop('retries', None)
-            body = self.notification_body(subscription) if body_override is None else body_override
+                if subscription.get('delivered') == event: return
+            else:
+                body = body_override
             destination = urlsplit(subscription['callback'])
             headers = {'Content-Type': 'text/xml; charset="utf-8"', 'NT': 'upnp:event',
                        'NTS': 'upnp:propchange', 'SID': sid, 'SEQ': str(subscription['sequence'])}
@@ -636,11 +647,16 @@ class ZP80Peer:
                     self.notification_connection = connection
             transient = True
             try:
+                # A lost response is ambiguous. The controller may already have
+                # seen this sequence and the previous body is no longer certain.
+                subscription['sequence'] = subscription['sequence'] % 0xffffffff + 1
+                subscription.pop('delivered', None)
                 connection.request('NOTIFY', destination.path or '/', body, headers)
                 if self.config.browser_workers and self.stop_event.is_set():return
                 response = connection.getresponse(); response.read(4096)
                 transient = response.status >= 500 or response.status in (408, 429)
-                subscription['sequence'] = (subscription['sequence'] + 1) % 4294967296
+                if body_override is None and 200 <= response.status < 300:
+                    subscription['delivered'] = event
                 print(json.dumps({'time': time.time(), 'notify': subscription['service'], 'status': response.status}), flush=True)
             except (OSError, http.client.HTTPException) as exc:
                 print(json.dumps({'time': time.time(), 'notify': subscription['service'], 'error': str(exc)}), flush=True)
@@ -657,8 +673,13 @@ class ZP80Peer:
                     token = object()
                     timer = threading.Timer(0.5 * 2 ** attempt, self.notify, (sid,), {'retry': token})
                     timer.daemon = True
-                    subscription.update(retry_timer=timer, retry_token=token, retries=attempt + 1)
+                    subscription.update(retry_timer=timer, retry_token=token, retry_event=event,
+                                        retries=attempt + 1)
                     timer.start()
+
+    def notification_generation(self, subscription):
+        """Optional invalidation for a change outside the visible event fields."""
+        return None
 
     def notification_body(self, subscription):
         """Build a subscription's event under its ordinary notification lock."""
@@ -692,10 +713,31 @@ class ZP80Peer:
 
     def publish(self, service):
         with self.state.lock:
-            ids = [sid for sid, sub in self.state.subscriptions.items() if sub['service'] == service]
-        for sid in ids:
-            if self.config.browser_workers:self.queue_notification(sid)
-            else:threading.Thread(target=self.notify, args=(sid,), daemon=True).start()
+            subscriptions = [(sid, sub) for sid, sub in self.state.subscriptions.items()
+                             if sub['service'] == service]
+        for sid, sub in subscriptions:
+            if self.config.browser_workers:
+                self.queue_notification(sid)
+                continue
+            # At most one worker per subscriber, even if its socket is slow.
+            with self.state.lock:
+                if sub.get('publishing'):
+                    sub['pending'] = True
+                    continue
+                sub['publishing'] = True
+            threading.Thread(target=self._publish_latest, args=(sid, sub), daemon=True).start()
+
+    def _publish_latest(self, sid, sub):
+        while True:
+            try:
+                self.notify(sid)
+            except Exception:
+                with self.state.lock: sub.pop('publishing', None)
+                raise
+            with self.state.lock:
+                if not sub.pop('pending', False) or self.stop_event.is_set():
+                    sub.pop('publishing', None)
+                    return
 
     def ssdp_targets(self):
         return ('upnp:rootdevice', 'uuid:' + self.config.udn, ZONE_PLAYER)

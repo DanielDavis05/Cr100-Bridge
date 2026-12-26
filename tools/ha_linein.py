@@ -51,6 +51,8 @@ class SonosLineIn:
         self.registry_changed = threading.Event()
         self._registry_listener = self.registry_changed.set
         if self.hub: self.hub.listeners.append(self._registry_listener)
+        self._published_sources = None
+        if hasattr(ha, 'listeners'): ha.listeners.append(self.on_state)
 
     def start(self):
         self.thread = threading.Thread(target=self.run, name='ha-sonos-inputs', daemon=True)
@@ -64,6 +66,8 @@ class SonosLineIn:
         self.registry_changed.set()
         if self.hub and self._registry_listener in self.hub.listeners:
             self.hub.listeners.remove(self._registry_listener)
+        if self.on_state in getattr(self.ha, 'listeners', ()):
+            self.ha.listeners.remove(self.on_state)
         # Registry, input, and identity reads may still be in flight.
         # The worker owns listener shutdown until that in-flight operation ends.
         if self.thread: self.thread.join(NETWORK_TIMEOUT * 3 + sonos_upnp.SOAP_TIMEOUT + 1)
@@ -76,7 +80,7 @@ class SonosLineIn:
         if self.listener: self.listener.close()
 
     def run(self):
-        next_registry, next_identity, previous = 0, 0, None
+        next_registry, next_identity = 0, 0
         try:
             while not self.stop.is_set():
                 now = time.monotonic()
@@ -88,11 +92,8 @@ class SonosLineIn:
                     elif now >= next_identity:
                         self.refresh_identities()
                         next_identity = time.monotonic() + RETRY_INTERVAL
-                    current = self.sources()
                     # A failed renewal/expired subscription must withdraw stale inputs.
-                    if current != previous:
-                        previous = current
-                        self.changed()
+                    self.publish_sources()
                 except Exception:
                     next_registry = now + RETRY_INTERVAL
                     self.log({'event': 'line-in-discovery-unavailable'})
@@ -196,8 +197,8 @@ class SonosLineIn:
         # requests only access the cached snapshot through the methods below.
         identity_changes = self.inventory.refresh(seeds)
         if self.stop.is_set(): return False
-        if players != previous or identities != previous_identities or identity_changes or bindings != previous_bindings:
-            self.changed()
+        self.publish_sources(force=players != previous or identities != previous_identities
+                             or identity_changes or bindings != previous_bindings)
         return True
 
     def refresh_identities(self):
@@ -217,7 +218,23 @@ class SonosLineIn:
             if 'AudioInputName' in values: updated['name'] = values['AudioInputName'] or 'Line-In'
             if 'Icon' in values: updated['icon'] = values['Icon']
             self.inputs[uuid] = updated
-        if current != updated: self.changed()
+        if current != updated: self.publish_sources(force=True)
+
+    def on_state(self, entity, state):
+        # HA removes a deleted entity from its state cache before notifying us.
+        # Keep the registry binding until the registry itself changes so a
+        # returning entity can be published without another discovery pass.
+        with self.lock:
+            if entity not in self.players: return
+        self.publish_sources()
+
+    def publish_sources(self, force=False):
+        with self.lock:
+            if self.stop.is_set(): return
+            current = self.sources()
+            if not force and current == self._published_sources: return
+            self._published_sources = current
+        self.changed()
 
     def uuid(self, entity):
         with self.lock: return (self.players.get(entity) or {}).get('uuid')
@@ -252,7 +269,8 @@ class SonosLineIn:
                 if not info.get('connected'): continue
                 subscription = self.subscriptions.get(player['uuid'])
                 if not subscription or not subscription[1].healthy: continue
-                if self.ha.state(entity).get('state') in ('unavailable', 'unknown'): continue
+                state = self.ha.state(entity)
+                if not state or state.get('state') in (None, 'unavailable', 'unknown'): continue
                 found.append({'id': entity, 'name': info.get('name') or 'Line-In',
                               'room_name': player['room_name'], 'icon': info.get('icon') or '',
                               'uri': STREAM_PREFIX + player['uuid']})

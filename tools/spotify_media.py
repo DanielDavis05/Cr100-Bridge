@@ -23,9 +23,67 @@ from media_sources import AudioInput
 URI = re.compile(r'spotify:(track|album|playlist):([A-Za-z0-9]{22})\Z')
 TRACK = re.compile(r'spotify:track:[A-Za-z0-9]{22}\Z')
 PAGE = 50
+_UNOBSERVED = object()
 AUDIO_DEVICE_ID = hashlib.sha1(b'cr100-bridge-relay-audio').hexdigest()
 IMAGE_HOSTS = frozenset(('i.scdn.co', 'mosaic.scdn.co', 'image-cdn-ak.spotifycdn.com',
                          'image-cdn-fa.spotifycdn.com'))
+
+
+class CollectionError(BackendError):
+    """A safe, actionable error shared by ordinary playback and controller actions."""
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def playlist_snapshot(fetch, ident):
+    value = fetch('/playlists/' + ident, {'fields': 'snapshot_id'}).get('snapshot_id')
+    if not isinstance(value, str) or not value.strip() or len(value) > 256:
+        raise CollectionError('unverifiable_collection', 'Spotify could not verify this playlist. Reopen it and try again.')
+    return value
+
+
+def collection_items(fetch, kind, ident, *, first_page=None, expected_snapshot=_UNOBSERVED):
+    """Read every raw slot, including unavailable tracks, from one finite collection.
+
+    An occurrence action must still match its displayed revision. Ordinary
+    playback can retry the entire read if a playlist changes between pages.
+    """
+    playlist = kind == 'playlist'
+    snapshot = playlist_snapshot(fetch, ident) if playlist else None
+    if playlist and expected_snapshot is not _UNOBSERVED and expected_snapshot != snapshot:
+        raise CollectionError('collection_changed', 'This playlist changed or could not be verified. Reopen it.')
+    path = '/%ss/%s/%s' % (kind, ident, 'items' if playlist else 'tracks')
+    items, total = [], None
+    while total is None or len(items) < total:
+        offset = len(items)
+        embedded = not offset and first_page is not None
+        page = first_page if embedded else fetch(path, {'offset': offset, 'limit': PAGE})
+        if not isinstance(page, dict) or not isinstance(page.get('items'), list):
+            raise CollectionError('unsupported_collection', 'Spotify returned an unreadable track list.')
+        rows, page_total = page['items'], page.get('total')
+        if type(page_total) is not int or not 0 <= page_total <= MAX_ENTRIES:
+            raise CollectionError('unsupported_collection', 'Choose a complete collection of up to %s tracks.'
+                                  % format(MAX_ENTRIES, ','))
+        if total is None:
+            total = page_total
+        # The album object can embed a smaller first page. Subsequent calls
+        # explicitly request PAGE slots, independently of playable row count.
+        limit = page.get('limit', len(rows) if embedded and rows else PAGE)
+        start = page.get('offset', offset)
+        if (type(limit) is not int or not 0 < limit <= PAGE or len(rows) > limit
+                or type(start) is not int or start != offset or total != page_total
+                or len(rows) != min(limit if embedded else PAGE, total - offset)
+                or (playlist and page.get('snapshot_id', snapshot) != snapshot)
+                or ('next' in page and bool(page['next']) != (offset + len(rows) < total))):
+            raise CollectionError('collection_changed', 'This collection changed or is incomplete. Reopen the track list.')
+        if playlist:
+            items.extend((row.get('item') or row.get('track')) if isinstance(row, dict) else None for row in rows)
+        else:
+            items.extend(rows)
+    if playlist and playlist_snapshot(fetch, ident) != snapshot:
+        raise CollectionError('collection_changed', 'This playlist changed while loading. Try again.')
+    return items
 
 
 def _image(images):
@@ -95,31 +153,20 @@ class SpotifySource:
             entry = _entry(self._get('/tracks/' + ident))
             if entry is None: raise BackendError('This Spotify track cannot be played')
             return [entry]
-        if what == 'album':
-            album = self._get('/albums/' + ident)
-            page = album.get('tracks') or {}
-            entries = self._collect(page, '/albums/%s/tracks' % ident, lambda row: _entry(row, album))
-        else:
-            page = self._get('/playlists/%s/items' % ident, {'offset': 0, 'limit': PAGE})
-            entries = self._collect(page, '/playlists/%s/items' % ident,
-                                    lambda row: _entry((row.get('item') or row.get('track'))
-                                                       if isinstance(row, dict) else None))
+        album = self._get('/albums/' + ident) if what == 'album' else {}
+        try:
+            items = collection_items(self._get, what, ident, first_page=album.get('tracks'))
+        except CollectionError as error:
+            if what != 'playlist' or error.code != 'collection_changed':
+                raise
+            # Retry once from offset zero, discarding every slot of the old
+            # revision. Provider and authorization failures are not retried.
+            items = collection_items(self._get, what, ident)
+        # Ordinary playback skips local/unavailable tracks. Occurrence actions
+        # instead reject them to preserve every displayed index.
+        entries = [entry for item in items if (entry := _entry(item, album)) is not None]
         if not entries: raise BackendError('This Spotify selection has no playable tracks')
         return entries
-
-    def _collect(self, page, path, convert):
-        entries, offset = [], 0
-        total = page.get('total') if type(page.get('total')) is int else None
-        while True:
-            rows = page.get('items')
-            if not isinstance(rows, list): raise BackendError('Spotify returned an unreadable track list')
-            for row in rows:
-                entry = convert(row)
-                if entry is not None: entries.append(entry)
-            offset += len(rows)
-            if not rows or len(entries) >= MAX_ENTRIES or total is None or offset >= total: break
-            page = self._get(path, {'offset': offset, 'limit': PAGE})
-        return entries[:MAX_ENTRIES]
 
     # --- relay audio --------------------------------------------------------------
     def open_audio(self, entry):

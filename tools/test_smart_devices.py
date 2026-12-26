@@ -68,6 +68,9 @@ class Catalogue(unittest.TestCase):
         self.assertEqual({entry['domain'] for entry in model.entities.values()},
                          {'light', 'switch', 'input_boolean', 'fan', 'scene', 'script'})
         self.assertNotIn('switch.plug', model.entities)
+        self.assertIn('switch.plug', model.watched_entities)
+        self.assertIn('climate.excluded', model.watched_entities)  # A valid climate state can add the row.
+        self.assertNotIn('cover.excluded', model.watched_entities)
         self.assertNotIn('media_player.lab', model.entities)
         self.assertFalse(any(entity.endswith('.excluded') for entity in model.entities))
 
@@ -78,6 +81,7 @@ class Catalogue(unittest.TestCase):
         model = self.model()
         self.assertFalse(any(row.name == 'Invalid' for row in model.rows('SD:', [self.room])))
         self.assertTrue(all(entity.isascii() for entity in model.entities))
+        self.assertTrue(all(entity.isascii() for entity in model.watched_entities))
 
     def test_hidden_disabled_category_and_missing_area_filtered(self):
         for entity, field, value in [('light.ceiling', 'hidden_by', 'user'),
@@ -89,6 +93,7 @@ class Catalogue(unittest.TestCase):
         model = self.model()
         for entity in ('light.ceiling', 'light.counter_a', 'switch.plug', 'input_boolean.helper', 'light.counter_b'):
             self.assertNotIn(entity, model.entities)
+        self.assertFalse({'light.ceiling', 'switch.plug', 'input_boolean.helper'} & model.watched_entities)
 
     def test_sonos_configuration_switches_never_appear(self):
         self.entry('switch.plug').update(platform='sonos', entity_category='config')
@@ -442,6 +447,7 @@ class Catalogue(unittest.TestCase):
                 self.assertNotIn('light.inner', first.entities)
                 self.assertEqual(before.member_closure, ('light.inner', 'light.study'))
                 self.assertIn('light.inner', first.referenced_entities)
+                self.assertIn('light.inner', first.watched_entities)
                 self.assertNotIn('light.unrelated_group', first.referenced_entities)
                 self.assertNotIn('light.unrelated_leaf', first.referenced_entities)
                 states['light.inner']['attributes']['entity_id'] = ['light.study_second']
@@ -645,6 +651,54 @@ class Catalogue(unittest.TestCase):
         self.assertNotIn(folder, cool_model.containers([self.room], climate=False))
         with self.assertRaises(KeyError):
             cool_model.rows(folder, [self.room], climate=False)
+
+    def test_auto_setpoint_rows_and_writes_share_one_target_policy(self):
+        self.add_climate(state='auto', supported_features=1, target_temp_low=None,
+                         target_temp_high=None, temperature=71)
+        attrs = self.states['climate.hallway']['attributes']
+        for features, single, low, high, expected in (
+                (1, 71, None, None, ('single',)),
+                (0, 71, None, None, ('single',)),
+                (3, 71, 68, 74, ('low', 'high')),
+                (0, None, 68, 74, ('low', 'high')),
+                (0, None, None, None, ())):
+            with self.subTest(features=features, temperature=single):
+                attrs.update(supported_features=features, temperature=single,
+                             target_temp_low=low, target_temp_high=high)
+                model = self.model()
+                rows = model.rows('SD:t:climate.hallway', [self.room])
+                entity = model.entities['climate.hallway']
+                spec = entity['target_spec']
+                self.assertEqual(spec.fields, expected)
+                self.assertEqual(tuple(r.row_id.rsplit(':', 1)[-1] for r in rows
+                                       if r.level_kind == 'setpoint'), expected)
+                for invalid in {'single', 'low', 'high'} - set(expected):
+                    edits = {field: 700 for field in expected}
+                    edits[invalid] = 710
+                    with self.assertRaises(ValueError):
+                        spec.resolve(entity['setpoints'], edits)
+
+    def test_setpoint_defaults_deadband_and_clamps_use_the_device_step(self):
+        self.add_climate(state='heat_cool', target_temp_low=18, target_temp_high=None,
+                         temperature_unit='°C', min_temp=10, max_temp=31.8, target_temp_step=.5)
+        def targets():
+            model = SmartCatalogue(self.snapshot, self.states, config={'climate_min_gap_c': 1.2})
+            entity = model.entities['climate.hallway']
+            rows = model.rows('SD:t:climate.hallway', [self.room])
+            return entity['target_spec'], entity['setpoints'], rows
+        spec, points, rows = targets()
+        self.assertEqual([r.level for r in rows if r.level_kind == 'setpoint'], [180, 195])
+        self.assertEqual(spec.resolve(points, {'high': 181}), {'low': 180, 'high': 195})
+        self.assertEqual(spec.resolve(points, {'high': 400, 'low': 399}), {'low': 300, 'high': 315})
+        attrs = self.states['climate.hallway']['attributes']
+        attrs['target_temp_gap'] = 2.5
+        updated, points, rows = targets()
+        self.assertNotEqual(spec, updated)
+        self.assertEqual(updated.resolve(points, {'high': 180}), {'low': 180, 'high': 205})
+        attrs['target_temp_gap'] = 25
+        impossible, _, rows = targets()
+        self.assertEqual(impossible.fields, ())
+        self.assertFalse(any(r.level_kind == 'setpoint' for r in rows))
 
 
 if __name__ == '__main__': unittest.main()

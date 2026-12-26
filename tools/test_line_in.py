@@ -3,6 +3,7 @@
 import html
 import sys
 import unittest
+from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -129,6 +130,27 @@ class LineInHousehold(unittest.TestCase):
         status, _ = self.select(self.source, 'x-rincon-stream:' + self.source.config.udn)
         self.assertEqual(status, 200)
         self.assertIn(('source', 'play_line_in', 'source'), self.backend.calls)
+
+    def test_transmission_displaces_destination_owners_only_after_success(self):
+        destination = self.destination.config.udn
+        room = self.destination.state.backend
+        self.house.alarm_runtime = alarm = Mock()
+        self.house.radio_playback = radio = Mock()
+        self.house.cast_playback = cast = Mock()
+        radio.transport_action.return_value = cast.transport_action.return_value = None
+        args = {'CoordinatorID': destination}
+        with patch.object(room, 'play_line_in', side_effect=backends.BackendError('unavailable')):
+            with self.assertRaises(zp.UPnPError):
+                self.source.state.action('AudioIn', 'StartTransmissionToGroup', args)
+        alarm.before_action.assert_not_called()
+        radio.after_transport_action.assert_not_called()
+        cast.after_transport_action.assert_not_called()
+        self.source.state.action('AudioIn', 'StartTransmissionToGroup', args)
+        committed = (destination, 'AVTransport', 'SetAVTransportURI',
+                     {'CurrentURI': backends.LINE_IN_PREFIX + self.source.config.udn})
+        alarm.before_action.assert_called_once_with(*committed, coordinator=False)
+        radio.after_transport_action.assert_called_once_with(*committed)
+        cast.after_transport_action.assert_called_once_with(*committed)
 
     def test_selection_uses_requested_room_when_virtual_group_cache_is_stale(self):
         # A real ungroup has happened, while the batched virtual topology still

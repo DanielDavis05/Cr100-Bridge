@@ -110,16 +110,19 @@ registry; it does not need another database or scheduler.
 Alarm records store canonical provider/content references and optional account
 references. OAuth tokens and temporary resolved stream URLs are excluded.
 Definitions survive provider outages. Native/web operations edit the same
-SQLite database; web Stop/Snooze requests enter a durable command queue consumed
-by the player process.
+SQLite database. Web Stop and Snooze requests name the exact ringing occurrence
+and enter a durable command queue consumed by the player process. If the alarm
+changed or another alarm took its place, refresh the page before acting again.
 
 The scheduler handles local time/IANA timezone, recurrence, a five-minute
 missed-occurrence grace window, DST, duration, cancellation, and nine-minute
 snooze. Spring-forward nonexistent local times are skipped; fall-back repeated
 times fire once. A durable occurrence journal prevents repeat dispatch after
-restart. Uncertain renderer acknowledgments are reconciled rather than replayed
-blindly. A timer only stops playback still owned by its alarm, including when
-the user manually selects the same source again.
+restart. The player checks ownership after an uncertain renderer reply before
+showing an alarm as active. A timer follows an automatic Radio reconnect.
+A manual selection ends the old alarm's control, even if you select the same
+station again. Re-enabling a consumed one-time alarm schedules its next
+occurrence.
 
 Radio references resolve current streams at firing time. Source failure uses
 the actual native Sonos buzzer or a locally served WAV on a compatible reachable

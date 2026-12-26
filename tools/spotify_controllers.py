@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -19,6 +20,47 @@ import xml.etree.ElementTree as ET
 MAC = re.compile(r'[0-9a-f]{2}(?::[0-9a-f]{2}){5}\Z')
 
 
+def controller_addresses(known, leases, neighbours, now):
+    """Return unambiguous IPv4 owners and the first time a lease can change that result.
+
+    Reconcile all owners before filtering for paired controllers. A different
+    neighbour, including an unpaired one, can invalidate a remembered lease.
+    """
+    leased, observed = {}, {}
+    expires = float('inf')
+    for line in leases.splitlines():
+        fields = line.split()
+        if len(fields) < 3: continue
+        try:
+            expiry, mac, address = int(fields[0]), fields[1].lower(), str(ipaddress.IPv4Address(fields[2]))
+        except ValueError:
+            continue
+        if not MAC.fullmatch(mac) or (expiry and expiry <= now): continue
+        if expiry: expires = min(expires, expiry)
+        leased.setdefault(address, set()).add(mac)
+    for line in neighbours.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or 'lladdr' not in fields or fields[-1] in ('FAILED', 'INCOMPLETE', 'STALE'):
+            continue
+        try:
+            address = str(ipaddress.IPv4Address(fields[0]))
+            mac = fields[fields.index('lladdr') + 1].lower()
+        except (ValueError, IndexError):
+            continue
+        if MAC.fullmatch(mac): observed.setdefault(address, set()).add(mac)
+    # A live neighbour supersedes both the old owner of its address and any
+    # lease for that MAC at another address. Fail closed on ambiguous claims.
+    observed_macs = {mac for owners in observed.values() for mac in owners}
+    mapping = {}
+    for address, owners in {**leased, **observed}.items():
+        if len(owners) != 1: continue
+        mac, = owners
+        if mac in known and (address in observed or mac not in observed_macs):
+            mapping[address] = mac
+    counts = Counter(mapping.values())
+    return {ip: mac for ip, mac in mapping.items() if counts[mac] == 1}, expires
+
+
 class ControllerRegistry:
     def __init__(self, state_path, leases_file=None, iface='sonos0', neighbours=None):
         self.state_path = Path(state_path)
@@ -26,7 +68,9 @@ class ControllerRegistry:
         self.iface = iface
         self.neighbours = neighbours or self._neighbours
         self.lock = threading.Lock()
-        self.cached = (0.0, {})
+        self.cached = (float('-inf'), {})
+        self.expires = 0
+        self._revision = None
 
     def _neighbours(self):
         try:
@@ -35,47 +79,43 @@ class ControllerRegistry:
         except (OSError, subprocess.SubprocessError):
             return ''
 
+    @staticmethod
+    def _file_revision(path):
+        if path is None: return None
+        try: stat = path.stat()
+        except OSError: return None
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
     def _mapping(self):
+        self.expires = float('inf')
+        leases = ''
         try:
             state = json.loads(self.state_path.read_text())
         except (OSError, ValueError):
             return {}
-        known = {str(x.get('mac', '')).lower() for x in state.get('controllers', []) if isinstance(x, dict)}
-        known = {x for x in known if MAC.fullmatch(x)}
-        mapping = {}
+        if not isinstance(state, dict) or not isinstance(state.get('controllers'), list): return {}
+        known = {str(x.get('mac', '')).lower() for x in state['controllers'] if isinstance(x, dict)}
+        if not known: return {}
+        # Read leases after the potentially slow neighbour lookup, so a DHCP
+        # reassignment during that lookup is visible to this request.
+        neighbours = self.neighbours()
         if self.leases_file:
             try:
-                for line in self.leases_file.read_text().splitlines():
-                    fields = line.split()
-                    if len(fields) < 3: continue
-                    expiry, mac, address = fields[:3]
-                    if mac.lower() not in known: continue
-                    try:
-                        if int(expiry) != 0 and int(expiry) <= time.time(): continue
-                        address = str(ipaddress.IPv4Address(address))
-                    except ValueError: continue
-                    mapping[address] = mac.lower()
-            except OSError:
+                leases = self.leases_file.read_text()
+            except (OSError, UnicodeError):
                 pass
-        # A current neighbour overrides a lease whose IP has changed owners.
-        for line in self.neighbours().splitlines():
-            fields = line.split()
-            if len(fields) < 4 or 'lladdr' not in fields or fields[-1] in ('FAILED', 'INCOMPLETE'): continue
-            try:
-                address = str(ipaddress.IPv4Address(fields[0]))
-                mac = fields[fields.index('lladdr') + 1].lower()
-            except (ValueError, IndexError): continue
-            mapping.pop(address, None)
-            if mac in known: mapping[address] = mac
+        mapping, self.expires = controller_addresses(known, leases, neighbours, time.time())
         return mapping
 
-    def addresses(self):
+    def addresses(self, *, fresh=False):
         """Current known controller addresses, shared with discovery recipients."""
         with self.lock:
             when, mapping = self.cached
-            if time.monotonic() - when >= 1:
+            revision = self._file_revision(self.state_path), self._file_revision(self.leases_file)
+            if fresh or revision != self._revision or time.monotonic() - when >= 1 or time.time() >= self.expires:
                 mapping = self._mapping()
                 self.cached = (time.monotonic(), mapping)
+                self._revision = revision
             return dict(mapping)
 
     def __call__(self, address):

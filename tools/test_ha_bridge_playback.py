@@ -10,10 +10,11 @@ import fake_ha
 import bridge_player
 from unittest import mock
 import ha_backend
+from backends import BackendError
 from bridge_player import BridgePlayback
 from ha_client import HomeAssistant
 from media_sources import MediaSources
-from test_bridge_player import URL, FakeConnect, FakeSource, FakeStreamer
+from test_bridge_player import URL, FakeConnect, FakeSource, FakeStreamer, track
 
 BOSE = 'media_player.bose'
 ALBUM = 'spotify:album:' + 'A' * 22
@@ -54,6 +55,61 @@ class HABridgePlayback(unittest.TestCase):
     def test_without_bridge_playback_the_queue_is_unavailable(self):
         self.assertNotIn('provider_enqueue', self.room.operation_capabilities())
         self.assertNotIn('queue_browse', self.room.operation_capabilities())
+
+    def test_relay_only_offers_pause_while_the_renderer_supports_it(self):
+        features = ha_backend.PLAY_MEDIA | ha_backend.PLAY | ha_backend.STOP
+        self.fake.set(BOSE, 'idle', supported_features=features)
+        self.assertTrue(wait_for(lambda: self.room.features() == features))
+        self.playback.connect_urls[BOSE] = False
+        self.backend.attach_bridge_playback(self.playback)
+        self.room.play_provider(ALBUM, 'album')
+        route = self.room.bridge.route
+        self.assertIsInstance(route, bridge_player.RelayRoute)
+        self.assertNotIn('pause', self.room.operation_capabilities())
+        self.assertNotIn('Pause', self.room.transport_actions().split(','))
+        with self.assertRaises(BackendError): self.room.action('AVTransport', 'Pause', {})
+        with self.assertRaises(BackendError): self.room.pause()
+        self.assertEqual(route.state, 'PLAYING')
+        self.assertNotIn('media_pause', [call[0] for call in self.fake.calls])
+        self.fake.set(BOSE, supported_features=features | ha_backend.PAUSE)
+        self.assertTrue(wait_for(lambda: 'Pause' in self.room.transport_actions().split(',')))
+        self.room.action('AVTransport', 'Pause', {})
+        self.assertEqual(route.state, 'PAUSED_PLAYBACK')
+        self.assertEqual(self.fake.calls[-1][:2], ('media_pause', BOSE))
+
+    def test_remove_uses_the_revision_of_the_displayed_page_even_with_duplicate_rows(self):
+        self.backend.attach_bridge_playback(self.playback)
+        self.room.enqueue_provider(ALBUM, 'album')
+        player = self.room.bridge
+        player.queue.select(1)
+        rows, total, revision = self.backend.content.queue_page(BOSE, 1, 1)
+        self.assertEqual((rows[0].title, total), ('Track 2', 3))
+        player.enqueue_entries([track(2)], as_next=True)
+        with self.assertRaises(BackendError): self.room.remove_track(2, revision)
+        self.assertEqual([row.title for row in player.queue.snapshot()], ['Track 1', 'Track 2', 'Track 2', 'Track 3'])
+        _, _, current = self.backend.content.queue_page(BOSE, 1, 1, fresh=True)
+        self.room.remove_track(2, current)
+        self.assertEqual([row.title for row in player.queue.snapshot()], ['Track 1', 'Track 2', 'Track 3'])
+
+    def test_restored_player_rejects_prior_instance_revision_and_accepts_new_browse(self):
+        self.backend.attach_bridge_playback(self.playback)
+        self.room.enqueue_provider(ALBUM, 'album')
+        original = self.room.bridge
+        _, _, revision = self.backend.content.queue_page(BOSE, 0, 3)
+        update = self.room.queue_version()
+        restored = BridgePlayback(MediaSources([FakeSource()]), connect=FakeConnect(), connect_urls={BOSE: URL})
+        self.addCleanup(restored.close)
+        restored.saved[BOSE] = original.export()
+        self.backend.attach_bridge_playback(restored)
+        self.assertEqual(self.room.bridge.queue.version, original.queue.version)
+        self.assertNotEqual(self.room.queue_version(), update)
+        with self.assertRaises(BackendError): self.room.remove_track(2, revision)
+        with self.assertRaises(BackendError): self.room.remove_track(2)
+        self.assertEqual(self.room.bridge.queue.snapshot(), original.queue.snapshot())
+        _, _, current = self.backend.content.queue_page(BOSE, 1, 1)
+        self.room.remove_track(2, current)
+        self.assertEqual([row.title for row in self.room.bridge.queue.snapshot()], ['Track 1', 'Track 3'])
+        self.assertEqual(len(original.queue), 3)
 
     def test_spotify_album_queues_and_plays_through_connect(self):
         self.backend.attach_bridge_playback(self.playback)

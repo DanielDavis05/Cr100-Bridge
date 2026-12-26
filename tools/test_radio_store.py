@@ -1,4 +1,5 @@
 import concurrent.futures
+import json
 import multiprocessing
 from pathlib import Path
 import tempfile
@@ -87,11 +88,78 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(store.favorites(), [])
         self.assertEqual(store.custom_stations(), [])
 
+    def test_custom_station_edits_keep_alias_history_and_current_playback_across_restart(self):
+        from radio_catalog import RadioCatalog
+        store = RadioStore(self.path, clock=lambda: 123)
+        item = store.add_custom('Jazz', 'https://station.test/old.mp3')
+        store.update_favorite(item['id'], title='Breakfast')
+        store.record_history(item)
+        url = 'https://station.test/new.mp3'
+        store.update_custom(item['id'], {'url': url})
+        self.assertEqual(store.favorites()[0]['title'], 'Breakfast')
+        store.update_custom(item['id'], {'name': 'New Jazz'})
+        self.assertEqual(self.path.read_text().count(url), 1)
+        for source in (store, RadioStore(self.path)):
+            self.assertEqual((source.favorites()[0]['title'], source.favorites()[0]['url']), ('Breakfast', url))
+            recent = source.history()[0]
+            self.assertEqual((recent['title'], recent['url'], recent['played_at']), ('New Jazz', url, 123))
+            catalog = RadioCatalog(store=source)
+            self.assertEqual(catalog.browse('favorites:stations').items[0].title, 'Breakfast')
+            self.assertEqual(catalog.browse('recent').items[0].title, 'New Jazz')
+            self.assertEqual(catalog.resolve(item['id'])[0].url, url)
+        legacy = store.export_data()
+        legacy['history'][0]['url'] = legacy['favorites'][0]['url'] = 'https://station.test/stale.mp3'
+        self.path.write_text(json.dumps(legacy))
+        restarted = RadioStore(self.path)
+        self.assertEqual(restarted.favorites()[0]['url'], url)
+        self.assertEqual(restarted.history()[0]['url'], url)
+
+    def test_invalid_import_types_leave_saved_rows_browsable_on_repeated_reads(self):
+        from radio_catalog import RadioCatalog
+        store = RadioStore(self.path)
+        store.add_favorite(station())
+        catalog = RadioCatalog(store=store)
+        original = self.path.read_bytes()
+        for merge in (True, False):
+            for key, invalid in [('metadata', 'bad'), ('metadata', {'playing_image': []}),
+                                 ('metadata', {'current_song': {}}), ('metadata', {'host': 1}),
+                                 ('metadata', {'unavailable': 'false'}), ('kind', []),
+                                 ('duration', 'unknown'),
+                                 ('duration', True), ('artist', ['bad']), ('image', 1), ('url', {})]:
+                with self.subTest(key=key, invalid=invalid, merge=merge):
+                    item = dict(station(2), **{key: invalid})
+                    with self.assertRaises(ValueError):
+                        store.import_data({'version': 1, 'favorites': [item]}, merge=merge)
+                    self.assertEqual(self.path.read_bytes(), original)
+                    for _ in range(2):
+                        self.assertEqual([row.id for row in catalog.browse('favorites:stations')], ['station:s1'])
+
+    def test_history_revisions_do_not_evict_provider_cache(self):
+        from radiotime import RadioTimeClient
+        from radio_catalog import RadioCatalog
+        calls = []
+        def fetch(url, **kwargs):
+            calls.append(url)
+            return {'body': []}
+        store = RadioStore(self.path)
+        catalog = RadioCatalog(RadioTimeClient(fetch, min_request_interval=0), store)
+        catalog.children('music')
+        other = RadioStore(self.path)
+        other.record_history(station())
+        other.set_bookmark('episode:t1', 12, 30)
+        other.add_search('Jazz')
+        catalog.children('music')
+        self.assertEqual(len(calls), 1)
+        other.refresh()
+        catalog.children('music')
+        self.assertEqual(len(calls), 2)
+
     def test_invalid_settings_and_import_leave_existing_file_untouched(self):
         store = RadioStore(self.path)
         store.add_favorite(station())
         original = self.path.read_bytes()
-        for data in ({'automatic_reconnect': 'false'}, {'unknown': True}, {'location': {'latlon': '91,0'}}):
+        for data in ({'automatic_reconnect': 'false'}, {'unknown': True}, {'location': {'latlon': '91,0'}},
+                     {'location': {'region_id': 'r1', '_native_wire': []}}):
             with self.assertRaises(ValueError):
                 store.update_settings(data)
         invalid = store.export_data()

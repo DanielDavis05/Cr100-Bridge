@@ -70,10 +70,15 @@ class Ownership(unittest.TestCase):
         # A backend borrows the hub client, and releases only its own workers.
         backend = ha_backend.HABackend.__new__(ha_backend.HABackend)
         backend.ha, backend.line_in, backend.settings = hub.client, Mock(), Mock()
+        backend.content = Mock()
         backend._ha_listener = lambda *_: None
         hub.client.listeners.append(backend._ha_listener)
         backend.close()
+        backend.content.close.assert_called_once_with()
+        backend.line_in.close.assert_called_once_with()
+        backend.settings.close.assert_called_once_with()
         self.assertEqual(hub.client.closed, 0)
+        self.assertTrue(hub.client.connected.is_set())
         self.assertNotIn(backend._ha_listener, hub.client.listeners)
 
     def test_token_or_url_replacement_and_removal_close_previous_client(self):

@@ -1,14 +1,15 @@
 """Private CR100 online-update HTTP/TLS and native player-update transport.
 
-The coordinator runs the native progress/reconnection flow with a stub provider.
-It never installs software. Firmware selection and package authorization belong
-to the caller; every network request is identified by its real socket source.
+The coordinator runs the native progress and reconnection flow for simulated
+players and supervised bridge releases. Firmware selection and package
+authorization belong to the caller. Socket sources identify network requests.
 """
 from __future__ import annotations
 
 import copy
 import datetime
 import fcntl
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler
 import json
 import math
@@ -49,13 +50,16 @@ class BridgeUpdateCoordinator:
     """Serialize one household operation while retaining controller-scoped offers.
 
     ``players`` contains logical UDNs, including those sharing an address. Each
-    accepted UDN claims its own TCP session. Completion runs once after every
-    required UDN has sent REBOOT, then persists the resulting common version.
+    accepted UDN claims its own TCP session. After every required UDN sends
+    REBOOT, a supervised release waits for the worker's readiness receipt
+    before the coordinator publishes the resulting common version.
     """
     def __init__(self, on_complete, state_path=None, offer_ttl=900, cooldown=30, clock=time.time,
                  compatibility_valid=lambda mac, token, player=None: False,
-                 activate=None, discard=None):
+                 activate=None, discard=None, activation_status=None, compatibility_completed=None):
         self.activate, self.discard = activate, discard
+        self.activation_status = activation_status
+        self.compatibility_completed = compatibility_completed
         self.on_complete, self.state_path = on_complete, Path(state_path) if state_path else None
         self.offer_ttl, self.cooldown, self.clock = offer_ttl, cooldown, clock
         self.compatibility_valid = compatibility_valid
@@ -83,7 +87,7 @@ class BridgeUpdateCoordinator:
             if installed is not None:
                 next_version(installed)
             statuses = {'offered', 'accepted', 'downloading', 'installing', 'restarting',
-                        'completing', 'completed', 'cancelled', 'failed'}
+                        'completing', 'completed', 'cancelled', 'expired', 'failed'}
             states = {'accepted', 'connected', 'downloading', 'downloaded', 'installing', 'written', 'rebooted'}
             for mac, offer in value['controllers'].items():
                 if (normalize_mac(mac) != mac or not isinstance(offer, dict) or offer.get('mac') != mac
@@ -94,6 +98,8 @@ class BridgeUpdateCoordinator:
                     raise ValueError('Invalid bridge update offer')
                 next_version(offer.get('current_version'))
                 next_version(offer.get('target_version'))
+                if offer.get('previous_installed_version') is not None:
+                    next_version(offer['previous_installed_version'])
                 if (offer['kind'] == 'controller-compatibility'
                         and (not isinstance(offer.get('controller_token'), str)
                              or not re.fullmatch(r'[A-Za-z0-9_-]{24,128}', offer['controller_token']))):
@@ -117,17 +123,20 @@ class BridgeUpdateCoordinator:
                 for key in ('target_commit', 'current_commit', 'summary', 'repo', 'branch'):
                     if key in offer and not isinstance(offer[key], str):
                         raise ValueError('Invalid bridge update metadata')
-                if 'stub' in offer and type(offer['stub']) is not bool:
-                    raise ValueError('Invalid bridge update stub flag')
+                for flag in ('stub', 'activated', 'verify_restart', 'expired'):
+                    if flag in offer and type(offer[flag]) is not bool:
+                        raise ValueError('Invalid bridge update flag')
             self.installed_version = installed
             self.offers = value['controllers']
             for offer in self.offers.values():
-                if offer['status'] in ('accepted', 'downloading', 'installing', 'restarting', 'completing'):
-                    self._interrupted(offer)
+                self._restore_offer(offer, installed)
+            # The owning service reads installed_version during construction.
+            # It is too early to call back into the household here.
+            self._refresh_receipts()
         except FileNotFoundError:
             return
         except (OSError, ValueError, TypeError, RecursionError, OverflowError):
-            self.installed_version, self.offers = None, {}
+            self.installed_version, self.offers, self.active = None, {}, None
             try:
                 if self.state_path.is_file() or self.state_path.is_symlink():
                     self.state_path.replace(self.state_path.with_name(
@@ -141,21 +150,119 @@ class BridgeUpdateCoordinator:
             # persona and player service must still be able to start.
             pass
 
+    def _restore_offer(self, offer, installed):
+        if offer['status'] == 'offered' and offer.pop('expired', False):
+            offer['status'] = 'expired'
+        status = offer['status']
+        if status in ('completed', 'failed') and offer.get('verify_restart') and not offer.get('stub', True):
+            # Older services rewrite a pending handoff as failed, or even
+            # completed if they saw activated=True. Undo only that promotion,
+            # never a later installation by a different controller.
+            previous = offer.get('previous_installed_version', offer['current_version'])
+            if status == 'completed':
+                if installed != offer['target_version']:
+                    return
+                self.installed_version = previous
+            elif installed not in (None, previous):
+                return
+        elif status not in ('accepted', 'downloading', 'installing', 'restarting', 'completing'):
+            return
+        if not self._awaiting_activation(offer):
+            self._interrupted(offer)
+            return
+        offer.pop('activated', None)
+        offer.pop('completed_at', None)
+        offer.pop('error', None)
+        offer.update(status='restarting', verify_restart=True)
+        self.active = offer['token']
+
     def _save(self):
         if self.state_path:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            write_json(self.state_path, self.status(), mode=0o600)
+            snapshot = self._snapshot()
+            # Older readers quarantine the entire receipt on an unknown
+            # status. They already enforce expires_at when accepting offers.
+            for offer in snapshot['controllers'].values():
+                if offer['status'] == 'expired':
+                    offer.update(status='offered', expired=True)
+            write_json(self.state_path, snapshot, mode=0o600)
+
+    def _snapshot(self):
+        return dict(updated_at=self.clock(), active=self.active,
+                    installed_version=self.installed_version, controllers=copy.deepcopy(self.offers))
+
+    def _awaiting_activation(self, offer):
+        return (not offer.get('stub', True) and (offer.get('verify_restart') is True
+                or (offer.get('activated') is True and self.activation_status is not None)))
+
+    def _activation_result(self, offer):
+        """Only the external worker can attest to a real service restart."""
+        try:
+            result = self.activation_status(offer['token']) if self.activation_status else None
+        except (OSError, ValueError, RuntimeError):
+            result = None
+        if (not isinstance(result, dict) or result.get('origin') != 'controller'
+                or result.get('token') != offer['token'] or not offer.get('target_commit')
+                or result.get('target_commit') != offer['target_commit']
+                or result.get('status') not in ('restarting', 'completed', 'failed')):
+            return 'failed', 'Could not verify the bridge restart for this update.'
+        error = str(result.get('error') or 'The bridge restart failed.')
+        return result['status'], error.replace(offer['token'], '[redacted]')[:256]
+
+    def _refresh_receipts(self):
+        """Advance inactive offers and supervised restarts under the lock."""
+        changed, completed = False, None
+        now = self.clock()
+        for offer in self.offers.values():
+            if offer['status'] == 'offered' and offer['expires_at'] <= now:
+                offer['status'] = 'expired'
+                changed = True
+            if offer['status'] != 'restarting' or not self._awaiting_activation(offer):
+                continue
+            status, error = self._activation_result(offer)
+            if status == 'restarting':
+                continue
+            # Consume the handoff marker once. A verified result remains
+            # durable after the worker rotates its bounded receipt history.
+            offer.pop('verify_restart', None)
+            offer.pop('previous_installed_version', None)
+            if status == 'completed':
+                self.installed_version = offer['target_version']
+                offer.update(status='completed', completed_at=now, percent=100)
+                completed = copy.deepcopy(offer)
+            else:
+                offer.update(status='failed', error=error)
+            if self.active == offer['token']:
+                self.active = None
+            changed = True
+        return changed, completed
+
+    def _reconcile(self):
+        with self.condition:
+            if self.closed:
+                return False
+            changed, completed = self._refresh_receipts()
+            if changed:
+                self.condition.notify_all()
+                self._save()
+        if completed:
+            self.on_complete(completed)
+        return changed
 
     def status(self, mac=None):
+        self._reconcile()
         with self.condition:
             if mac is not None:
                 return copy.deepcopy(self.offers.get(normalize_mac(mac)))
-            return dict(updated_at=self.clock(), active=self.active,
-                        installed_version=self.installed_version, controllers=copy.deepcopy(self.offers))
+            return self._snapshot()
 
     def _expire(self):
         if self.active:
             offer = next((x for x in self.offers.values() if x['token'] == self.active), None)
+            if offer and self._awaiting_activation(offer):
+                # The worker owns the readiness timeout and rollback. A stale
+                # controller offer deadline cannot decide that outcome.
+                return False
             if offer and (offer['expires_at'] <= self.clock() or not self._valid_compatibility(offer)
                           or any(not self._valid_compatibility(offer, p) for p in offer['accepted'])):
                 self._fail(offer, 'The update session expired or its selection changed.')
@@ -164,8 +271,9 @@ class BridgeUpdateCoordinator:
 
     def tick(self):
         """Expire abandoned work without needing another controller request."""
+        changed = self._reconcile()
         with self.condition:
-            return self._expire()
+            return self._expire() or changed
 
     expire = tick
 
@@ -189,11 +297,12 @@ class BridgeUpdateCoordinator:
                 or len(players) > 128 or any(not isinstance(p, str) or not p for p in players)):
             raise UpdateTransportError('Invalid controller compatibility selection')
         next_version(current_version)
+        self._reconcile()
         with self.condition:
             self._expire()
             old = self.offers.get(mac)
             if (old and old.get('controller_token') == token
-                    and old['status'] not in ('failed', 'cancelled')
+                    and old['status'] not in ('failed', 'cancelled', 'expired')
                     and old['expires_at'] > self.clock()):
                 old['players'] = list(dict.fromkeys(old['players'] + players))
                 return copy.deepcopy(old)
@@ -220,12 +329,20 @@ class BridgeUpdateCoordinator:
                 offer['status'] = 'cancelled'
                 self._save()
 
+    def withdraw_unaccepted_bridge(self, mac):
+        """A different manifest was selected. Leave accepted work alone."""
+        with self.condition:
+            offer = self.offers.get(normalize_mac(mac))
+            if offer and offer['kind'] == 'bridge' and offer['status'] == 'offered':
+                self.cancel(mac, offer['token'])
+
     def offer(self, mac, player_ids, current_version, *, release=None):
         mac = normalize_mac(mac)
         players = list(dict.fromkeys(player_ids))
         if not players or len(players) > 128 or any(not isinstance(x, str) or not x for x in players):
             raise UpdateTransportError('Choose valid virtual players for the update')
         release_commit = release.get('target_commit') if isinstance(release, dict) else None
+        self._reconcile()
         with self.condition:
             if self.closed:
                 raise UpdateTransportError('The update service is stopped')
@@ -239,11 +356,13 @@ class BridgeUpdateCoordinator:
                 (release is None and old.get('stub', True))
                 or (release is not None and not old.get('stub', True)
                     and old.get('target_commit') == release_commit
-                    and all(old.get(key) == release.get(key) for key in ('repo', 'branch')))
+                    and all((old.get(key) or '') == (release.get(key) or '')
+                            for key in ('repo', 'branch', 'current_commit')))
             )
             if old and same_mode and ((old.get('status') == 'completed' and
                          self.clock() - old.get('completed_at', 0) < self.cooldown) or
                         (old['expires_at'] > self.clock() and old['players'] == players and
+                         old['current_version'] == (self.installed_version or current_version) and
                          old['status'] in ('offered', 'accepted', 'downloading', 'installing', 'restarting'))):
                 return copy.deepcopy(old)
             # Replacing a controller's candidate cannot abandon its active job.
@@ -274,11 +393,12 @@ class BridgeUpdateCoordinator:
         if not self._valid_compatibility(offer, player):
             self._fail(offer, 'The controller selection or player visibility changed.')
             raise UpdateTransportError('The controller selection is no longer active')
-        if offer['status'] in ('failed', 'cancelled') or (offer['status'] == 'completed' and not allow_completed):
+        if offer['status'] in ('failed', 'cancelled', 'expired') or (offer['status'] == 'completed' and not allow_completed):
             raise UpdateTransportError('The update session has ended')
         return offer
 
     def begin(self, mac, player_id, token):
+        self._reconcile()
         with self.condition:
             while (self.offers.get(normalize_mac(mac), {}).get('status') == 'completing'
                    and not self.closed):
@@ -299,13 +419,16 @@ class BridgeUpdateCoordinator:
             self.condition.notify_all()
             return copy.deepcopy(offer)
 
-    def claim(self, mac, player_ids, timeout=10):
+    def claim(self, mac, player_ids, timeout=10, *, expected_token=None):
         """Claim the next accepted UDN on an IP; never infer it from client text."""
         deadline = time.monotonic() + timeout
         with self.condition:
             while not self.closed:
-                self._expire()
                 offer = self.offers.get(normalize_mac(mac))
+                if expected_token is not None and (not offer or offer['token'] != expected_token
+                        or offer['status'] in ('failed', 'cancelled', 'expired')):
+                    raise UpdateTransportError('The update selection changed')
+                self._expire()
                 if offer and offer['token'] == self.active:
                     self._get(mac, offer['token'])
                     for player in player_ids:
@@ -351,18 +474,29 @@ class BridgeUpdateCoordinator:
             if all(offer['states'].get(p) == 'rebooted' for p in required):
                 if self.activate and not offer.get('stub', True):
                     try:
+                        if self.activation_status is not None:
+                            # The service may stop between handing off to the
+                            # worker and recording the return from activate().
+                            # On startup resolve that gap via the exact receipt.
+                            offer.update(status='restarting', verify_restart=True,
+                                         previous_installed_version=self.installed_version)
+                            self._save()
                         self.activate(offer, max(0, offer['restart_at'] - self.clock()) + 5)
                     except Exception as error:
                         self._fail(offer, str(error))
                         raise UpdateTransportError(str(error)) from error
-                    self._discard(offer)
-                    offer['activated'] = True
+                    # A legacy reader interprets activated=True as success.
+                    # Reserve it for providers without a readiness worker.
+                    if self.activation_status is None:
+                        offer['activated'] = True
                     offer['expires_at'] = max(offer['expires_at'], offer['restart_at'] + 5)
+                    self._discard(offer)
                 offer['status'] = 'restarting'
-                self.timer = threading.Timer(max(0, offer['restart_at'] - self.clock()),
-                                             self._complete, args=(mac, token))
-                self.timer.daemon = True
-                self.timer.start()
+                if not self._awaiting_activation(offer):
+                    self.timer = threading.Timer(max(0, offer['restart_at'] - self.clock()),
+                                                 self._complete, args=(mac, token))
+                    self.timer.daemon = True
+                    self.timer.start()
             self._save()
 
     def _complete(self, mac, token):
@@ -370,7 +504,7 @@ class BridgeUpdateCoordinator:
         with self.condition:
             try:
                 offer = self._get(mac, token)
-                if offer['status'] != 'restarting':
+                if offer['status'] != 'restarting' or self._awaiting_activation(offer):
                     return
                 if not all(self._valid_compatibility(offer, p) for p in offer['accepted']):
                     self._fail(offer, 'The controller selection or player visibility changed.')
@@ -391,6 +525,10 @@ class BridgeUpdateCoordinator:
                     self.installed_version = offer['target_version']
                 else:
                     offer['restarted'] = list(offer['accepted'])
+                    # Finish this batch without retiring a bounded recovery
+                    # lease needed by a later BEGIN on the same address.
+                    if self.compatibility_completed and set(offer['restarted']) == set(offer['players']):
+                        self.compatibility_completed(mac, offer['controller_token'])
                 offer.update(status='completed', completed_at=self.clock(), percent=100)
                 self.active = None
                 self._save()
@@ -406,26 +544,34 @@ class BridgeUpdateCoordinator:
             self.discard(offer['token'])
 
     def _interrupted(self, offer, message='The update was interrupted by a bridge restart.'):
-        if offer.get('activated') is True and not offer.get('stub', True):
-            # Activation and restart handoff already committed. A player
-            # reload can only interrupt the simulated discovery notification.
+        if (offer.get('activated') is True and not offer.get('stub', True)
+                and not self._awaiting_activation(offer)):
+            # Only legacy callback-based providers finish on timer handoff.
             self.installed_version = offer['target_version']
             offer.update(status='completed', completed_at=self.clock(), percent=100)
         else:
             offer.update(status='failed', error=str(message)[:256])
 
-    def _fail(self, offer, message):
-        self._discard(offer)
-        self._interrupted(offer, message)
+    def _release(self, offer):
+        """Do not pin the household if provider cleanup itself fails."""
         if self.active == offer['token']:
             self.active = None
-        self._save()
-        self.condition.notify_all()
+        try:
+            self._discard(offer)
+        finally:
+            self.condition.notify_all()
+            self._save()
 
-    def fail(self, mac, token, message):
+    def _fail(self, offer, message):
+        self._interrupted(offer, message)
+        self._release(offer)
+
+    def fail(self, mac, token, message, *, active_only=False):
         with self.condition:
             offer = self.offers.get(normalize_mac(mac))
-            if offer and offer['token'] == token and offer['status'] not in ('completed', 'cancelled', 'failed'):
+            if (offer and offer['token'] == token and not self._awaiting_activation(offer)
+                    and (not active_only or token == self.active)
+                    and offer['status'] not in ('completed', 'cancelled', 'expired', 'failed')):
                 self._fail(offer, message)
 
     def cancel(self, mac, token=None):
@@ -433,14 +579,11 @@ class BridgeUpdateCoordinator:
             offer = self.offers.get(normalize_mac(mac))
             if not offer or (token is not None and offer['token'] != token):
                 return
-            if offer.get('activated') or offer['status'] in ('completed', 'failed', 'cancelled', 'completing'):
+            if (offer.get('activated') or self._awaiting_activation(offer)
+                    or offer['status'] in ('completed', 'failed', 'cancelled', 'expired', 'completing')):
                 return
             offer['status'] = 'cancelled'
-            self._discard(offer)
-            if self.active == offer['token']:
-                self.active = None
-            self._save()
-            self.condition.notify_all()
+            self._release(offer)
 
     def close(self):
         with self.condition:
@@ -448,7 +591,7 @@ class BridgeUpdateCoordinator:
             if self.timer:
                 self.timer.cancel()
             for offer in self.offers.values():
-                if offer['token'] == self.active:
+                if offer['token'] == self.active and not self._awaiting_activation(offer):
                     self._fail(offer, 'The update service stopped before completion.')
             self.condition.notify_all()
 
@@ -576,7 +719,7 @@ class _HTTP(BaseHTTPRequestHandler):
             except OSError as error:
                 if stream:
                     stream.close()
-                self.delivery_failed(status, content, error)
+                self.delivery_result(status, content, error=error)
                 return self.reply(404, b'Not found', 'text/plain')
         else:
             if isinstance(content, str):
@@ -595,11 +738,15 @@ class _HTTP(BaseHTTPRequestHandler):
             if self.command != 'HEAD':
                 if stream:
                     shutil.copyfileobj(stream, self.wfile, 65536)
+                    self.wfile.flush()
+                    if stream.tell() != length:
+                        raise OSError('Incomplete firmware transfer')
+                    self.delivery_result(status, content, size=length)
                 else:
                     self.wfile.write(content)
-        except OSError as error:
+        except (OSError, EOFError, HTTPException) as error:
             if self.command == 'GET' and isinstance(content, Path):
-                self.delivery_failed(status, content, error)
+                self.delivery_result(status, content, error=error)
                 self.close_connection = True
                 return
             raise
@@ -607,13 +754,13 @@ class _HTTP(BaseHTTPRequestHandler):
             if stream:
                 stream.close()
 
-    def delivery_failed(self, status, content, error):
+    def delivery_result(self, status, content, *, error=None, size=None):
         transport = self.server.transport
-        if (self.command != 'GET' or status != 200 or not isinstance(content, Path)
-                or not callable(transport.delivery_failed)):
+        callback = transport.delivery_failed if error is not None else transport.delivery_complete
+        if self.command != 'GET' or status != 200 or not isinstance(content, Path) or not callable(callback):
             return
         try:
-            transport.delivery_failed(self.client_address[0], self.path, error)
+            callback(self.client_address[0], self.path, error if error is not None else size)
         except Exception as callback_error:
             # A recovery-receipt failure must not attempt another HTTP reply
             # after the response's headers/body have already been sent.
@@ -658,14 +805,19 @@ class _Upgrade(socketserver.StreamRequestHandler):
         if not mac:
             return
         self.connection.settimeout(180)
-        token = player = None
-        hello, written = False, False
+        # The native commands carry no token. Bind even pre-claim errors and
+        # CANCEL to the offer present when this connection opened. A pending
+        # BEGIN may arrive later, but never adopt another generation.
+        offer = coordinator.status(mac)
+        token = offer.get('token') if offer else None
+        player = None
+        hello = False
         phase = 'HELLO'
         try:
             while True:
                 raw = self.rfile.readline(4097)
                 if not raw:
-                    if token and not written:
+                    if player is not None:
                         coordinator.fail(mac, token, 'The controller disconnected during the update.')
                     return
                 if len(raw) > 4096 or not raw.endswith(b'\n') or b'\r' in raw:
@@ -686,12 +838,14 @@ class _Upgrade(socketserver.StreamRequestHandler):
                     if not hello:
                         raise UpdateTransportError('HELLO is required')
                     if command == 'DOWNLOAD':
-                        if token is not None:
+                        if not token:
+                            raise UpdateTransportError('No update was selected')
+                        if player is not None:
                             raise UpdateTransportError('DOWNLOAD already completed')
-                        token, player = coordinator.claim(mac, self.server.players, transport.accept_timeout)
-                    elif token is None:
+                        _, player = coordinator.claim(mac, self.server.players, transport.accept_timeout,
+                                                      expected_token=token)
+                    elif player is None:
                         raise UpdateTransportError('DOWNLOAD is required')
-                    offer = coordinator.status(mac)
                     if transport.phase_runner is not None and offer and offer.get('stub') is False:
                         def report_progress(percent):
                             if transport.stop.is_set():
@@ -704,31 +858,29 @@ class _Upgrade(socketserver.StreamRequestHandler):
                             coordinator.progress(mac, token, player, command, percent)
                             self.event('STATUS', ('phase', command), ('percent-complete', percent))
                             if transport.stop.wait(transport.phase_delay / 4):
-                                return
+                                raise UpdateTransportError('The update transport stopped')
                     coordinator.phase_complete(mac, token, player, command)
                     self.event('COMPLETE', ('phase', command))
                 elif command == 'REBOOT':
                     phase = command
-                    if token is None:
+                    if player is None:
                         raise UpdateTransportError('No accepted update')
                     delay = int(parse_qs(query).get('Delay', ['0'])[0])
                     coordinator.reboot(mac, token, player, delay)
-                    written = True
                     return
                 elif command in ('CANCEL', 'QUIT'):
-                    coordinator.cancel(mac, token)
+                    if token:
+                        coordinator.cancel(mac, token)
                     return
                 elif command == 'PING':
                     continue
                 else:
                     raise UpdateTransportError('Unknown update command')
-        except (OSError, ValueError) as error:
+        except Exception as error:
+            # The provider may fail outside the usual socket/command error
+            # classes. Release its job before attempting a final wire reply.
             if token:
-                coordinator.fail(mac, token, str(error))
-            else:
-                offer = coordinator.status(mac)
-                if offer and offer.get('token') == coordinator.active:
-                    coordinator.fail(mac, offer['token'], str(error))
+                coordinator.fail(mac, token, str(error) or 'Bridge update failed', active_only=True)
             try:
                 self.event('ERROR', ('phase', phase), ('error-code', '13'), ('internal-data', '0'))
             except OSError:
@@ -738,10 +890,12 @@ class _Upgrade(socketserver.StreamRequestHandler):
 class UpdateTransport:
     def __init__(self, bind, controller_resolver, message_for_mac, coordinator, cert_dir,
                  request=None, log=lambda _: None, tls_port=443, http_port=80, tcp_port=4444,
-                 phase_delay=2, accept_timeout=10, delivery_failed=None, phase_runner=None):
+                 phase_delay=2, accept_timeout=10, delivery_failed=None, phase_runner=None,
+                 delivery_complete=None):
         self.bind, self.controller_resolver, self.message_for_mac = bind, controller_resolver, message_for_mac
         self.coordinator, self.cert_dir, self.request, self.log = coordinator, cert_dir, request, log
         self.delivery_failed = delivery_failed
+        self.delivery_complete = delivery_complete
         self.phase_runner = phase_runner
         self.tls_port, self.http_port, self.tcp_port = tls_port, http_port, tcp_port
         self.phase_delay, self.accept_timeout = phase_delay, accept_timeout

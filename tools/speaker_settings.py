@@ -367,7 +367,13 @@ class SpeakerSettingsService(SmapiService):
             calls = [('RenderingControl', 'SetLoudness', dict(args, Channel='Master', DesiredLoudness=desired))]
         elif setting == 'led': calls = [('DeviceProperties', 'SetLEDState', {'DesiredLEDState': desired})]
         elif setting == 'output_fixed': calls = [('RenderingControl', 'SetOutputFixed', dict(args, DesiredFixed=desired))]
-        elif setting == 'sleep_timer': calls = [('AVTransport', 'ConfigureSleepTimer', dict(args, NewSleepTimerDuration=desired))]
+        elif setting == 'sleep_timer':
+            target, (_, _, native_id, native_url, _) = view.coordinator
+            # The provider checks these preconditions just before the native
+            # write. Only InstanceID and the duration go out over SOAP.
+            calls = [('AVTransport', 'ConfigureSleepTimer', dict(args, NewSleepTimerDuration=desired,
+                      ExpectedSleepTimerGeneration=view.values['CurrentSleepTimerGeneration'],
+                      ExpectedSleepTimerTarget=(target, native_id, native_url.rstrip('/'))))]
         else:
             calls = [('RenderingControl', 'SetVolume', dict(args, Channel=side, DesiredVolume=str(value)))
                      for side, value in zip(('LF', 'RF'), desired)]
@@ -378,7 +384,8 @@ class SpeakerSettingsService(SmapiService):
             if (fresh is None or fresh.binding != view.binding or fresh.ref != view.ref
                     or fresh.values.get('OutputFixed') != view.values.get('OutputFixed')
                     or operation not in fresh.capabilities
-                    or (setting == 'sleep_timer' and fresh.coordinator != view.coordinator)):
+                    or (setting == 'sleep_timer' and (fresh.coordinator != view.coordinator
+                        or fresh.values.get('CurrentSleepTimerGeneration') != view.values['CurrentSleepTimerGeneration']))):
                 raise BackendError('Native setting target or capability changed')
             room.require(operation)
             if room.settings_action(service, method, arguments) is None:

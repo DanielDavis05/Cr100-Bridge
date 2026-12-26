@@ -26,12 +26,13 @@ import shutil
 import struct
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
 import patch_controller_settings_ui as avm1
-from online_updates import CramFS, UpdateError, upd_rootfs, validate_firmware
+from online_updates import CramFS, upd_rootfs, validate_firmware
 
 HOST_FILE = Path(__file__).resolve().parent / 'controller_preview_host' / 'host-actions.json'
 BUILD_FORMAT = 1
@@ -252,14 +253,20 @@ class PreviewStore:
         self.downloader = downloader or _download_firmware
         self.lock = threading.Lock()
         self._host = None
+        self._host_stamp = None
+        self._read_failures = {}
 
     def host(self):
-        if self._host is None:
+        info = Path(self.host_file).stat()
+        stamp = (info.st_ino, info.st_size, info.st_mtime_ns)
+        if self._host_stamp != stamp:
             self._host = host_actions(self.host_file)
+            self._host_stamp = stamp
         return self._host
 
-    def _key(self, mainui_sha256):
-        material = '%s:%s:%d' % (mainui_sha256, self.host()['sources_sha256'], BUILD_FORMAT)
+    @staticmethod
+    def _key(mainui_sha256, host):
+        material = '%s:%s:%d' % (mainui_sha256, host['sources_sha256'], BUILD_FORMAT)
         return hashlib.sha256(material.encode()).hexdigest()[:24]
 
     def _index(self):
@@ -281,10 +288,30 @@ class PreviewStore:
             except OSError: pass
             raise
 
-    def _store(self, built):
-        key = self._key(built['mainui_sha256'])
+    def _receipt(self, key):
+        """Verify build identity and all declared assets before reusing a directory."""
+        if not isinstance(key, str) or not KEY.fullmatch(key): return None
+        try:
+            receipt = json.loads((self.directory / key / 'receipt.json').read_text())
+            if not isinstance(receipt, dict) or receipt.get('format') != BUILD_FORMAT: return None
+            if self._key(receipt.get('mainui_sha256'), self.host()) != key: return None
+            fonts = receipt.get('fonts')
+            if fonts != sorted(font_file_name(name, bold) for _, name, bold in FONT_FACES): return None
+            for name in ['MainUI.swf', *('fonts/' + name for name in fonts)]:
+                path = self.path(key, name)
+                if path is None or not path.stat().st_size: return None
+            return receipt
+        except (ValueError, OSError):
+            return None
+
+    def _store(self, built, host):
+        # A reload can replace the host while a package is being decoded.
+        # Never cache a movie built with the old host under the new key.
+        if self.host()['sources_sha256'] != host['sources_sha256']:
+            raise OSError('The preview host changed during the build')
+        key = self._key(built['mainui_sha256'], host)
         target = self.directory / key
-        if (target / 'receipt.json').is_file():
+        if self._receipt(key):
             return key
         staging = Path(tempfile.mkdtemp(prefix='.build-', dir=self.directory))
         try:
@@ -304,25 +331,39 @@ class PreviewStore:
 
     def _entry(self, index, sha256, path):
         entry = index.get(sha256)
-        if isinstance(entry, dict) and entry.get('host') == self.host()['sources_sha256']:
-            if entry.get('key') is None or (self.directory / entry['key'] / 'receipt.json').is_file():
+        host = self.host()
+        if (isinstance(entry, dict) and entry.get('host') == host['sources_sha256']
+                and entry.get('format') == BUILD_FORMAT):
+            if entry.get('key') is None and entry.get('reason'):
                 return entry
+            if entry.get('firmware') and self._receipt(entry.get('key')):
+                return entry
+        failures, retry_at = self._read_failures.get(sha256, (0, 0))
+        unavailable = 'The uploaded firmware could not be read for a preview.'
+        if time.monotonic() < retry_at:
+            return {'key': None, 'reason': unavailable}
         try:
             from online_updates import _read_upload
-            built = build(upd_rootfs(_read_upload(path)), self.host())
-            entry = {'key': self._store(built), 'firmware': built['firmware']}
-        except (PreviewError, ValueError, OSError) as error:
-            entry = {'key': None, 'reason': str(error) if isinstance(error, PreviewError)
-                     else 'The uploaded firmware could not be read for a preview.'}
+            built = build(upd_rootfs(_read_upload(path)), host)
+            entry = {'key': self._store(built, host), 'firmware': built['firmware']}
+        except (ValueError, OSError) as error:
+            entry = {'key': None, 'reason': str(error) if isinstance(error, PreviewError) else unavailable}
             self.log({'event': 'controller-preview-unavailable', 'upload': sha256[:12], 'error': str(error)[:200]})
-        entry['host'] = self.host()['sources_sha256']
+            if isinstance(error, OSError):
+                # Retry a one-off error on the next request, then back off.
+                # Never record a storage outage as an unsupported upload.
+                delay = min(60, 2 ** min(failures, 6)) if failures else 0
+                self._read_failures[sha256] = failures + 1, time.monotonic() + delay
+                return entry
+        self._read_failures.pop(sha256, None)
+        entry.update(host=host['sources_sha256'], format=BUILD_FORMAT)
         index[sha256] = entry
         return entry
 
     def _cached_fetched(self, index):
         entry = index.get(FETCH_KEY)
         if (isinstance(entry, dict) and entry.get('host') == self.host()['sources_sha256']
-                and entry.get('key') and (self.directory / entry['key'] / 'receipt.json').is_file()):
+                and entry.get('firmware') and self._receipt(entry.get('key'))):
             return entry
         return None
 
@@ -353,44 +394,50 @@ class PreviewStore:
                 found = fetched
             # Forget uploads that are gone, and previews nothing points to any more.
             current = {sha256 for _, sha256, _ in packages}
+            for sha256 in self._read_failures.keys() - current:
+                del self._read_failures[sha256]
             for sha256 in [s for s in index if s not in current and s != FETCH_KEY]:
                 del index[sha256]
             if FETCH_KEY in index and fetched is None:
                 del index[FETCH_KEY]
             if json.dumps(index, sort_keys=True) != before:
                 self._write(self.directory / 'index.json', (json.dumps(index, indent=1, sort_keys=True) + '\n').encode())
-            keep = {entry.get('key') for entry in index.values()}
+            keep = {entry['key'] for entry in index.values()
+                    if isinstance(entry, dict) and isinstance(entry.get('key'), str)}
             for child in self.directory.iterdir():
                 if child.is_dir() and KEY.fullmatch(child.name) and child.name not in keep:
                     shutil.rmtree(child, ignore_errors=True)
-        if found is None:
+            if found: return self._result_from_entry(found)
             return {'available': False, 'can_fetch': True, 'reason': reason or (
                 'Upload controller firmware %s on a controller\'s Firmware panel to preview its own '
                 'interface here.' % SUPPORTED_LABEL)}
-        return self._result_from_entry(found)
 
     def fetch(self, mac=None):
         """Download and verify Sonos 4.3.2 firmware on demand when no staged upload is usable."""
-        existing = self.status(mac)
-        if existing['available']:
-            return existing
-        data = self.downloader()
         try:
+            existing = self.status(mac)
+            if existing['available']:
+                return existing
+            data = self.downloader()
             validated, _ = validate_firmware(data, allow_unverified=False)
-            built = build(upd_rootfs(validated), self.host())
-        except (PreviewError, UpdateError, ValueError, OSError) as error:
+            rootfs = upd_rootfs(validated)
+            with self.lock:
+                host = self.host()
+                built = build(rootfs, host)
+                self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                index = self._index()
+                key = self._store(built, host)
+                entry = {'key': key, 'firmware': built['firmware'], 'host': host['sources_sha256'],
+                         'source': 'sonos', 'format': BUILD_FORMAT}
+                index[FETCH_KEY] = entry
+                self._write(self.directory / 'index.json', (json.dumps(index, indent=1, sort_keys=True) + '\n').encode())
+                return self._result_from_entry(entry)
+        except (ValueError, OSError) as error:
             self.log({'event': 'controller-preview-fetch-failed', 'error': str(error)[:200]})
-            raise PreviewError(str(error) if isinstance(error, PreviewError)
-                               else 'The firmware downloaded from Sonos could not be verified for preview.') from None
-        with self.lock:
-            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            index = self._index()
-            key = self._store(built)
-            entry = {'key': key, 'firmware': built['firmware'], 'host': self.host()['sources_sha256'],
-                     'source': 'sonos'}
-            index[FETCH_KEY] = entry
-            self._write(self.directory / 'index.json', (json.dumps(index, indent=1, sort_keys=True) + '\n').encode())
-            return self._result_from_entry(entry)
+            if isinstance(error, PreviewError): raise
+            if isinstance(error, OSError):
+                raise PreviewError('The bridge could not read or save the local preview. Try again.') from None
+            raise PreviewError('The firmware downloaded from Sonos could not be verified for preview.') from None
 
     def path(self, key, name):
         """A built preview file, or None."""

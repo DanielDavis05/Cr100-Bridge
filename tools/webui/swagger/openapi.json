@@ -138,7 +138,7 @@
       "ControllerIdentity": {
         "type": "object",
         "required": ["mac", "name"],
-        "properties": {"mac": {"$ref": "#/components/schemas/MAC"}, "name": {"type": "string"}}
+        "properties": {"mac": {"$ref": "#/components/schemas/MAC"}, "name": {"type": "string", "minLength": 1, "maxLength": 30}}
       },
       "Controller": {
         "allOf": [

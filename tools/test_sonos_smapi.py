@@ -27,13 +27,14 @@ import sonos_backend
 from sonos_smapi import (
     NativeSmapiPlan,
     SPOTIFY_UPSTREAM_ID,
+    SPOTIFY_UPSTREAM_IDS,
     SonosSmapiService,
     build_forwarded_services,
     resolve_sonos_speaker,
 )
 import sonos_upnp
 from test_backends import MemoryBackend
-from test_smapi_stub import HOUSEHOLD, IV, decode_accounts
+from test_smapi_stub import HOUSEHOLD
 from test_zoneplayers import soap, zoneplayers, zp
 import webui
 
@@ -206,6 +207,86 @@ class SonosSmapiServiceTests(unittest.TestCase):
         self.track.album_art_uri = 'https://example.org:bad/cover'
         self.assertNotIn('albumArtURI', self.service.entry(self.track))
 
+    def test_forwarded_catalog_version_tracks_token_eviction_and_restart(self):
+        def revision(service):
+            root = ET.fromstring(service.dispatch('getLastUpdate', {}))
+            catalog = root.findtext('catalog')
+            self.assertEqual(catalog, root.findtext('favorites'))
+            self.assertTrue(0 < int(catalog) <= 2147483647)
+            return catalog
+
+        descriptor, warm = self.service.descriptor(), revision(self.service)
+        token = self.service._token_for(self.track)
+        uri = 'x-sonos-http:%s.mp3?sid=260' % token
+        self.service.resolve_playback(uri)
+        self.assertEqual(warm, revision(self.service))
+        self.assertEqual(token, self.service._token_for(self.track))
+        self.service.close()
+
+        rebuilt = SonosSmapiService('127.0.0.1', self.service.port, 260, 'Plex', 212, 'Plex',
+                                    lambda: self.browser, log=quiet, playback_builder=fake_playback_builder)
+        self.addCleanup(rebuilt.close)
+        self.assertEqual(rebuilt.descriptor(), descriptor)
+        cold = revision(rebuilt)
+        self.assertNotEqual(warm, cold)
+        with self.assertRaisesRegex(ValueError, 'browse again'):
+            rebuilt.resolve_playback(uri)
+        with patch('sonos_smapi.TOKEN_LIMIT', 1):
+            current = rebuilt._token_for(self.track)
+            self.assertNotEqual(current, token)
+            self.assertEqual(revision(rebuilt), cold)
+            rebuilt._token_for(self.program)
+            self.assertNotEqual(revision(rebuilt), cold)
+            with self.assertRaisesRegex(ValueError, 'browse again'):
+                rebuilt.resolve_playback('x-sonos-http:%s.mp3?sid=260' % current)
+
+    def test_prepared_plan_rechecks_provider_token_account_and_capability_without_rebuilding(self):
+        services = MusicServices([self.service])
+        self.addCleanup(services.close)
+        self.browser.account.username = 'original'
+        self.browser.account.token = 'active'
+        builder = self.service._playback_builder = Mock(wraps=fake_playback_builder)
+        token = self.service._token_for(self.track)
+        uri = 'x-sonos-http:%s.mp3?sid=260' % token
+        (native, plan), check = services.prepare_playback(uri, controller_ip='192.0.2.1')
+        self.assertEqual(native, plan.candidates[0].uri)
+        check()
+        self.browser.account.token = 'refreshed'
+        check()
+        for inactive in ('', 'needs_reauth'):
+            with patch.object(self.browser.account, 'token', inactive), self.assertRaises(ValueError):
+                check()
+        with patch.object(self.browser.account, 'username', 'other'), self.assertRaises(ValueError):
+            check()
+        with patch.object(self.browser.account, 'serial_number', 99), self.assertRaises(ValueError):
+            check()
+        with patch.object(self.browser.account, 'udn', 'different-account'), self.assertRaises(ValueError):
+            check()
+        with patch.object(self.track, 'item_id', 'another-track'), self.assertRaises(ValueError):
+            check()
+        with patch.dict(self.track.raw, canPlay=False), self.assertRaises(ValueError):
+            check()
+        other = SimpleNamespace(owns=lambda *args: True)
+        with patch.object(services, 'services', [other]), self.assertRaises(ValueError):
+            check()
+        check()
+        replacement = FakeItem(self.track.item_id, 'Changed item')
+        self.assertEqual(self.service._token_for(replacement), token)
+        with self.assertRaises(ValueError):
+            check()
+        builder.assert_called_once_with(self.browser, self.track)
+
+    def test_inflight_plan_is_discarded_if_token_expires_during_resolution(self):
+        token = self.service._token_for(self.track)
+
+        def delayed(browser, item):
+            self.service.tokens.clear()
+            return fake_playback_builder(browser, item)
+
+        self.service._playback_builder = delayed
+        with self.assertRaisesRegex(ValueError, 'Browse again'):
+            self.service.prepare_playback('x-sonos-http:%s.mp3?sid=260' % token)
+
     def test_artwork_accepts_private_networks_without_configuration(self):
         for host in ('10.1.2.3', '172.16.1.2', '192.168.1.20', '[fd00::1]', '[::ffff:192.168.1.20]'):
             with self.subTest(host=host), patch('sonos_smapi.socket.socket') as sock:
@@ -260,20 +341,41 @@ class SonosSmapiServiceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Could not load all tracks'):
                     self.service._expand_container_tracks(self.album)
 
+    def test_modern_playback_flags_apply_to_tracks_containers_and_expansion(self):
+        from soco.music_services.browser.content import _content_item
+        for record, kind in (('track', 'track'), ('container', 'album')):
+            for denied in (False, 'false', 0):
+                with self.subTest(record=record, denied=denied):
+                    raw = {'id': {'objectId': 'blocked'}, 'canPlay': True,
+                           'content': {record: {'type': kind, 'name': 'Blocked', 'canPlay': denied}}}
+                    item = _content_item(raw)
+                    entry = ET.fromstring(self.service.entry(item))
+                    self.assertEqual(entry.findtext('.//canPlay'), 'false')
+                    token = entry.findtext('id')
+                    uri = ('x-sonos-http:%s.mp3' if record == 'track' else 'x-rincon-cpcontainer:%s') % token
+                    with self.assertRaises(ValueError):
+                        self.service.resolve_playback(uri + '?sid=260')
+                    if record == 'track':
+                        self.browser.tree[self.album.item_id] = [self.track, item]
+                        with self.assertRaisesRegex(ValueError, 'Could not load all tracks'):
+                            self.service._expand_container_tracks(self.album)
+        # Explicit permission still enables a provider-specific collection.
+        allowed = _content_item({'id': {'objectId': 'mix'},
+                                 'content': {'container': {'type': 'container', 'canPlay': True}}})
+        entry = ET.fromstring(self.service.entry(allowed))
+        self.assertEqual(entry.findtext('canPlay'), 'true')
+        self.service.resolve_playback('x-rincon-cpcontainer:%s?sid=260' % entry.findtext('id'))
+
     def test_mixed_album_rejects_expansion_before_first_child_write(self):
         self.browser.tree[self.album.item_id] = [self.track, FakeItem('blocked', 'Blocked', raw={'canPlay': False})]
         token = self.service._token_for(self.album)
         _, plan = self.service.resolve_playback('x-rincon-cpcontainer:%s?sid=260' % token)
         speaker = QueueSpeaker()
         original = speaker.rows.copy()
-
-        def reject_container(action, args):
-            speaker.adds.append(dict(args)['EnqueuedURI'])
-            raise BackendError('Rejected') from sonos_upnp.UPnPFault(action, 714)
-
+        write = Mock()
         with patch.object(sonos_upnp, 'soap', speaker.soap), self.assertRaises(ValueError):
-            sonos_smapi.enqueue_native_plan(plan, 'base', reject_container, replace=True)
-        self.assertEqual(speaker.adds, [plan.candidates[0].uri])
+            sonos_smapi.enqueue_native_plan(plan, 'base', write, replace=True)
+        write.assert_not_called()
         self.assertEqual(speaker.rows, original)
 
     def test_expansion_rejects_mixed_oversized_or_slow_pages(self):
@@ -417,9 +519,28 @@ class SonosSmapiServiceTests(unittest.TestCase):
 
 
 class RegistryAndSpotifyModeTests(unittest.TestCase):
-    def _discovered(self):
+    def test_resolver_only_provider_is_prepared_once_and_cannot_outlive_its_service(self):
+        from test_music_service_registry import Service
+
+        provider = Service(245, 'example')
+        provider.resolve_playback = Mock(wraps=provider.resolve_playback)
+        services = MusicServices([provider])
+        self.addCleanup(services.close)
+        selection, check = services.prepare_playback('example:track:1', controller_ip='192.0.2.1')
+        self.assertEqual(selection, ('example:track:1', 'music'))
+        check()
+        check()
+        provider.close()
+        with self.assertRaises(ValueError):
+            check()
+        services.close()
+        with self.assertRaises(ValueError):
+            check()
+        provider.resolve_playback.assert_called_once_with('example:track:1', '')
+
+    def _discovered(self, spotify_id=12):
         return [
-            {'id': 12, 'name': 'Spotify', 'auth_type': 'AppLink', 'active': True, 'needs_reauth': False},
+            {'id': spotify_id, 'name': 'Spotify', 'auth_type': 'AppLink', 'active': True, 'needs_reauth': False},
             {'id': 212, 'name': 'Plex', 'auth_type': 'AppLink', 'active': True, 'needs_reauth': False},
             {'id': 303, 'name': 'Sonos Radio', 'auth_type': 'DeviceLink', 'active': True, 'needs_reauth': False},
             {'id': 204, 'name': 'Apple Music', 'auth_type': 'AppLink', 'active': False, 'needs_reauth': True},
@@ -539,6 +660,12 @@ class RegistryAndSpotifyModeTests(unittest.TestCase):
         self.assertTrue(result[0]['active'])
 
     def test_sonos_spotify_attaches_real_bridge_queue_without_second_catalogue(self):
+        self.assertEqual(SPOTIFY_UPSTREAM_IDS, {9, 12})
+        for sid in (9, 12):
+            with self.subTest(sid=sid):
+                self._assert_spotify_bridge_queue(sid)
+
+    def _assert_spotify_bridge_queue(self, sid):
         with tempfile.TemporaryDirectory() as root:
             config = {
                 'spotify_music_service': {'mode': 'sonos', 'enabled': True, 'client_id': 'a' * 32},
@@ -547,10 +674,11 @@ class RegistryAndSpotifyModeTests(unittest.TestCase):
             }
             path = Path(root) / 'config.json'
             path.write_text(json.dumps(config))
-            with patch.object(sonos_smapi, 'discover_sonos_services', return_value=self._discovered()):
+            with patch.object(sonos_smapi, 'discover_sonos_services', return_value=self._discovered(sid)):
                 service = load_services(config, path, '127.0.0.1', log=quiet)
             self.addCleanup(service.close)
             self.assertIsInstance(service, SonosSmapiService)
+            self.assertEqual(service.upstream_service_id, sid)
             house = SimpleNamespace(music_service=service, log=quiet, settings_rooms=lambda: ())
             ha = Mock(listeners=[])
             ha.state.return_value = {'state': 'idle', 'attributes': {'supported_features': ha_backend.PLAY_MEDIA}}
@@ -564,14 +692,15 @@ class RegistryAndSpotifyModeTests(unittest.TestCase):
             self.assertIsNone(backend.spotify_up_next)
             try:
                 source = runtime.sources.get('spotify')
-                self.assertEqual(source.client.token_file, path.parent / 'spotify-token.json')
+                self.assertEqual(source.client.token_file, path.resolve().parent / 'spotify-token.json')
                 ident = '4cOdK2wGLETKBW3PvgPWqT'
                 room = backend.room('media_player.cast')
                 item = FakeItem('spotify:track:' + ident, 'Track')
-                service._browser = FakeBrowser(12, 'Spotify', {'root': [item]})
+                service._browser = FakeBrowser(sid, 'Spotify', {'root': [item]})
                 service._playback_builder = fake_playback_builder
                 token = service._token_for(item)
-                _, plan = service.resolve_playback(f'x-sonos-http:{token}.mp3?sid={service.service_id}')
+                resolved, plan = service.resolve_playback(f'x-sonos-http:{token}.mp3?sid={service.service_id}')
+                self.assertIn(f'?sid={sid}&', resolved)
                 with patch.object(source.client, 'get', return_value={'id': ident, 'name': 'Track'}), \
                         patch.object(runtime, 'connect_available', return_value=True):
                     room.enqueue_native_smapi(plan)
@@ -590,7 +719,7 @@ class RegistryAndSpotifyModeTests(unittest.TestCase):
             config,
             ctx,
             used_ids=[240],
-            discover=lambda ip: self._discovered(),
+            discover=lambda ip: [self._discovered(9)[0], *self._discovered()],
             browser_builder=lambda entry: FakeBrowser(entry['id'], entry['name'], {'root': []}),
         )
         try:
@@ -639,6 +768,23 @@ class RegistryAndSpotifyModeTests(unittest.TestCase):
             for s in services:
                 s.close()
 
+    def test_general_forwarding_cannot_enable_or_hide_either_spotify_region(self):
+        ctx = ServiceContext(Path('/tmp/cfg.json'), '127.0.0.1', quiet, lambda: ())
+        for sid in (9, 12):
+            for enabled in (False, True):
+                with self.subTest(sid=sid, enabled=enabled):
+                    config = {
+                        'music_services': [{'provider': 'spotify', 'name': 'My Spotify',
+                                            'mode': 'sonos', 'enabled': enabled}],
+                        'sonos_smapi': {'enabled': True, 'host': 'speaker', 'base_port': 0,
+                                        'disabled_services': [sid] if enabled else []},
+                    }
+                    services = build_forwarded_services(config, ctx, discover=lambda ip: self._discovered(sid))
+                    for service in services:
+                        self.addCleanup(service.close)
+                    self.assertEqual([s.name for s in services],
+                                     (['My Spotify'] if enabled else []) + ['Plex', 'Sonos Radio'])
+
     def test_resolve_sonos_speaker_prefers_ha_library_entity_in_ha_mode(self):
         ha_mock = SimpleNamespace(
             line_in=SimpleNamespace(
@@ -665,6 +811,7 @@ class QueueSpeaker:
         self.update = 17
         self.failure = failure
         self.adds = []
+        self.current_uri = ''
         self.played = None
         self.position = 2
 
@@ -706,11 +853,16 @@ class QueueSpeaker:
             self.update += 1
             if self.failure == 'commit-timeout':
                 raise sonos_upnp.UPnPFault(action, None)
+        elif action == 'SetAVTransportURI':
+            self.current_uri = args['CurrentURI']
+        elif action == 'GetMediaInfo':
+            return {'CurrentURI': self.current_uri}
         elif action == 'Seek':
             self.position = args['Target']
         elif action == 'Play':
-            self.played = self.rows[self.position - 1]
-        elif action != 'SetAVTransportURI':
+            self.played = (self.rows[self.position - 1] if self.current_uri.startswith('x-rincon-queue:')
+                           else self.current_uri)
+        else:
             raise AssertionError(action)
         return {}
 
@@ -720,7 +872,9 @@ class PlaybackRoutingTests(unittest.TestCase):
         self.enterContext(patch.object(sonos_upnp, 'soap', speaker.soap))
         if backend == 'ha':
             adapter = Mock()
-            adapter.ha.state.return_value = {'attributes': {'queue_position': 2}}
+            adapter.ha.state.return_value = {
+                'state': 'playing', 'attributes': {'queue_position': 2, 'group_members': ['media_player.amp']}}
+            adapter.settings_coordinator.return_value = 'media_player.amp'
             adapter.binding.return_value = RoomBinding(platform='sonos', native_id='RINCON_A',
                                                        native_url='http://speaker:1400')
             room = ha_backend.HARoom(adapter, 'media_player.amp', quiet)
@@ -729,9 +883,9 @@ class PlaybackRoutingTests(unittest.TestCase):
             room = sonos_backend.SonosRoom.__new__(sonos_backend.SonosRoom)
             room.key = 'RINCON_A'
             room.log = quiet
-            room.backend = Mock(lock=sonos_backend.threading.RLock())
+            room.backend = Mock(lock=sonos_backend.threading.RLock(), groups=[(room.key, [room.key])])
             room.backend.speaker.return_value = SimpleNamespace(
-                base='http://speaker:1400', name='Amp', uuid=room.key, avt={'CurrentTrack': '2'})
+                base='http://speaker:1400', name='Amp', uuid=room.key, available=True, avt={'CurrentTrack': '2'})
             room.backend.coordinator_of.return_value = room.key
             room.playing_queue = lambda: True
         room.queue_edited = Mock()
@@ -764,6 +918,10 @@ class PlaybackRoutingTests(unittest.TestCase):
                             self.assertEqual(speaker.rows, original + (['external'] if failure == 'changed' else []))
                     self.assertEqual(speaker.adds.count('new:two'), int(failure in
                                      ('reject', 'late', 'changed', 'commit-timeout', None)))
+                    if failure == 'expansion':
+                        self.assertEqual(speaker.adds, [])
+                    if failure != 'no-fallback':
+                        expand.assert_called_once_with()
 
     def test_append_and_play_next_preserve_order_and_rollback(self):
         for backend in ('sonos', 'ha'):
@@ -790,51 +948,61 @@ class PlaybackRoutingTests(unittest.TestCase):
     def test_ambiguous_container_write_never_replays(self):
         for backend in ('sonos', 'ha'):
             for failure in ('timeout', 'malformed'):
-                speaker = QueueSpeaker(failure)
-                original = speaker.rows.copy()
-                room = self.queue_room(backend, speaker)
-                expand = Mock()
-                plan = NativeSmapiPlan((QueueItem('album', ''), QueueItem('other', '')), False, 'Plex',
-                                       expand_tracks=expand)
-                with self.assertRaises(BackendError):
-                    room.play_native_smapi(plan)
-                expand.assert_not_called()
-                self.assertEqual(speaker.adds, ['album'])
-                self.assertEqual(speaker.rows, original + ['new:one', 'new:two'])
-                self.assertIsNone(speaker.played)
+                for replace in (True, False):
+                    with self.subTest(backend=backend, failure=failure, replace=replace):
+                        speaker = QueueSpeaker(failure)
+                        original = speaker.rows.copy()
+                        room = self.queue_room(backend, speaker)
+                        expand = Mock(return_value=(QueueItem('new:one', ''), QueueItem('new:two', '')))
+                        plan = NativeSmapiPlan((QueueItem('album', ''), QueueItem('other', '')), False, 'Plex',
+                                               expand_tracks=expand)
+                        play = room.play_native_smapi if replace else room.enqueue_native_smapi
+                        with self.assertRaises(BackendError):
+                            play(plan)
+                        self.assertEqual(expand.call_count, int(replace))
+                        self.assertEqual(speaker.adds, ['album'])
+                        self.assertEqual(speaker.rows, original + ['new:one', 'new:two'])
+                        self.assertIsNone(speaker.played)
 
     def test_ambiguous_stream_write_never_replays(self):
         plan = NativeSmapiPlan((QueueItem('stream', ''), QueueItem('other', '')), True, 'Plex')
+        sequence = ['SetAVTransportURI', 'GetMediaInfo', 'Play']
         for backend in ('sonos', 'ha'):
-            for action in ('SetAVTransportURI', 'Play'):
+            for action in sequence:
                 speaker = QueueSpeaker()
+                dispatch = speaker.soap
                 calls = []
 
                 def fail(base, service, name, args):
                     calls.append(name)
                     if name == action:
                         raise sonos_upnp.UPnPFault(name, None)
-                    return {}
+                    return dispatch(base, service, name, args)
 
                 speaker.soap = fail
                 room = self.queue_room(backend, speaker)
                 with self.assertRaises(BackendError):
                     room.play_native_smapi(plan)
-                self.assertEqual(calls, ['SetAVTransportURI'] + (['Play'] if action == 'Play' else []))
+                self.assertEqual(calls, sequence[:sequence.index(action) + 1])
 
     def test_no_expansion_on_ambiguous_enqueue_failure(self):
         expand = Mock()
         plan = NativeSmapiPlan((QueueItem('album', ''),), False, 'Plex', expand_tracks=expand)
-        room = Mock(attributes={})
-        for cause in (TimeoutError(), sonos_upnp.UPnPFault('AddURIToQueue', None),
-                      sonos_upnp.UPnPFault('AddURIToQueue', 701)):
-            failure = BackendError('failed')
-            failure.__cause__ = cause
-            room.call.side_effect = room._sonos_upnp_avt.side_effect = failure
-            with self.assertRaises(BackendError):
-                sonos_backend.SonosRoom._enqueue_native_plan(room, plan)
-            with self.assertRaises(BackendError):
-                ha_backend.HARoom._ha_enqueue_native_plan(room, 'base', plan)
+        for backend in ('sonos', 'ha'):
+            for cause in (TimeoutError(), sonos_upnp.UPnPFault('AddURIToQueue', None),
+                          sonos_upnp.UPnPFault('AddURIToQueue', 701)):
+                with self.subTest(backend=backend, cause=cause):
+                    speaker = QueueSpeaker()
+                    dispatch = speaker.soap
+                    def fail(base, service, action, args):
+                        if action == 'AddURIToQueue':
+                            speaker.adds.append(dict(args)['EnqueuedURI'])
+                            raise cause
+                        return dispatch(base, service, action, args)
+                    speaker.soap = fail
+                    room = self.queue_room(backend, speaker)
+                    with self.assertRaises(BackendError): room.enqueue_native_smapi(plan)
+                    self.assertEqual(speaker.adds, ['album'])
         expand.assert_not_called()
 
     def test_incomplete_ha_binding_never_mutates_queue(self):
@@ -848,39 +1016,32 @@ class PlaybackRoutingTests(unittest.TestCase):
         soap_call.assert_not_called()
 
     def test_sonos_room_plays_direct_stream(self):
-        room = sonos_backend.SonosRoom.__new__(sonos_backend.SonosRoom)
-        fake_coord = SimpleNamespace(avt={'CurrentTrack': '1', 'NumberOfTracks': '3'})
-        room.backend = SimpleNamespace(
-            coordinator_of=lambda k: 'RINCON_1',
-            speakers={'RINCON_1': fake_coord},
-            lock=sonos_backend.threading.RLock(),
-        )
-        room.key = 'RINCON_1'
-        calls = []
-        room.transport_call = lambda action, args=(), ignore=(): calls.append((action, dict(args))) or {
-            'FirstTrackNumberEnqueued': '1', 'NumTracksAdded': '1', 'NewQueueLength': '2'
-        }
-        room.play = lambda: calls.append(('Play', {}))
-        room.clear_queue = lambda: calls.append(('ClearQueue', {}))
-        room.play_track = lambda n: calls.append(('PlayTrack', {'n': n}))
-        room.playing_queue = lambda: True
-        room.queue_edited = lambda: None
+        speaker = QueueSpeaker()
+        speaker.soap = Mock(wraps=speaker.soap)
+        room = self.queue_room('sonos', speaker)
 
-        # Direct stream uses SetAVTransportURI + Play (never AddURIToQueue)
+        # Select and verify the stream before Play, without adding anything.
         stream_plan = NativeSmapiPlan(
             candidates=(QueueItem('x-sonosapi-radio:st1?sid=303&flags=104&sn=13', '<DIDL-Lite/>'),),
             direct=True,
             service_name='Sonos Radio',
         )
         room.play_native_smapi(stream_plan)
-        self.assertEqual([c[0] for c in calls], ['SetAVTransportURI', 'Play'])
+        self.assertEqual([call.args[:3] for call in speaker.soap.call_args_list], [
+            ('http://speaker:1400', 'AVTransport', 'SetAVTransportURI'),
+            ('http://speaker:1400', 'AVTransport', 'GetMediaInfo'),
+            ('http://speaker:1400', 'AVTransport', 'Play'),
+        ])
+        self.assertEqual(dict(speaker.soap.call_args_list[0].args[3])['CurrentURI'], stream_plan.candidates[0].uri)
+        self.assertEqual(speaker.played, stream_plan.candidates[0].uri)
 
     def test_ha_room_sonos_uses_native_upnp_and_non_sonos_handles_fallback_or_rejects(self):
         # 1. Sonos speaker in Home Assistant mode plays Plex natively via UPnP
-        soap_calls = []
+        speaker = QueueSpeaker()
+        speaker.rows.clear()
         ha_mock = SimpleNamespace(
             connected=SimpleNamespace(is_set=lambda: True),
-            state=lambda e: {'state': 'idle', 'attributes': {'queue_position': 1}},
+            state=lambda e: {'state': 'idle', 'attributes': {'queue_position': 1, 'group_members': [e]}},
         )
         sonos_binding = RoomBinding(
             platform='sonos', native_id='RINCON_AMP01400', native_url='http://192.168.1.101:1400'
@@ -894,6 +1055,8 @@ class PlaybackRoutingTests(unittest.TestCase):
             changed=lambda e: None,
             spotify_up_next=None,
         )
+        backend.content = ha_backend.Content(ha_mock, binding=backend.binding)
+        self.addCleanup(backend.content.close)
         fake_bridge = SimpleNamespace(
             replace=Mock(),
             enqueue=Mock(return_value={'FirstTrackNumberEnqueued': '1', 'NumTracksAdded': '1', 'NewQueueLength': '1'}),
@@ -906,20 +1069,16 @@ class PlaybackRoutingTests(unittest.TestCase):
             direct=False,
             service_name='Plex',
         )
-        with patch.object(
-            sonos_upnp,
-            'soap',
-            side_effect=lambda base, svc, action, args: soap_calls.append((base, action, dict(args))) or {
-                'FirstTrackNumberEnqueued': '1', 'NumTracksAdded': '1', 'NewQueueLength': '1',
-                'TotalMatches': '0', 'UpdateID': '7'
-            },
-        ):
+        with patch.object(sonos_upnp, 'soap', wraps=speaker.soap) as soap_call:
             sonos_room.play_native_smapi(plex_plan)
-        self.assertEqual(
-            [a for _, a, _ in soap_calls],
-            ['Browse', 'AddURIToQueue', 'SetAVTransportURI', 'Seek', 'Play'],
-        )
-        self.assertEqual(soap_calls[1][0], 'http://192.168.1.101:1400')
+        calls = [call.args for call in soap_call.call_args_list]
+        self.assertEqual({base for base, *_ in calls}, {sonos_binding.native_url})
+        self.assertEqual(calls[0][2], 'Browse')
+        self.assertEqual([action for _, _, action, _ in calls if action != 'Browse'],
+                         ['AddURIToQueue', 'SetAVTransportURI', 'GetMediaInfo', 'Seek', 'GetMediaInfo', 'Play'])
+        self.assertEqual(speaker.current_uri, 'x-rincon-queue:%s#0' % sonos_binding.native_id)
+        self.assertEqual(speaker.rows, [plex_plan.candidates[0].uri])
+        self.assertEqual(speaker.played, plex_plan.candidates[0].uri)
         sonos_room.queue_edited.assert_called_once()
 
         # 2. Non-Sonos HA room cleanly rejects Plex (Sonos-only)
@@ -943,9 +1102,10 @@ class PlaybackRoutingTests(unittest.TestCase):
     def test_household_routes_forwarded_smapi_avtransport_to_native_plan(self):
         track = FakeItem('plex:track:7', 'Suite No. 1', kind='mediaMetadata', item_type='track')
         browser = FakeBrowser(212, 'Plex', tree={'root': [track]})
+        builder = Mock(wraps=fake_playback_builder)
         plex = SonosSmapiService(
             '127.0.0.1', 0, 260, 'Plex', 212, 'Plex', lambda: browser, log=quiet,
-            playback_builder=fake_playback_builder,
+            playback_builder=builder,
         )
         services = MusicServices([plex])
         services.start()
@@ -979,10 +1139,24 @@ class PlaybackRoutingTests(unittest.TestCase):
         status, _ = soap(player, '/MediaRenderer/AVTransport/Control', 'AVTransport', 'AddURIToQueue', args)
         self.assertEqual(status, 200)
         room.enqueue_native_smapi.assert_called_once()
+        builder.assert_called_once_with(browser, track)
         plan, as_next = room.enqueue_native_smapi.call_args[0]
         self.assertIsInstance(plan, NativeSmapiPlan)
         self.assertTrue(as_next)
         self.assertEqual(plan.service_name, 'Plex')
+
+        # A browse can replace the token's item while a policy callback runs.
+        def replace_item(*_):
+            plex._token_for(FakeItem(track.item_id, 'Replacement'))
+            return None, None
+
+        with patch.object(house, 'before_playback_action', side_effect=replace_item) as before:
+            status, body = soap(player, '/MediaRenderer/AVTransport/Control', 'AVTransport', 'AddURIToQueue', args)
+        before.assert_called_once()
+        self.assertEqual(status, 500)
+        self.assertIn(b'<errorCode>501</errorCode>', body)
+        self.assertEqual(builder.call_count, 2)  # One plan per request, including the rejected one.
+        room.enqueue_native_smapi.assert_called_once()
 
         # Exercise the fork's real playback builder on an unresolved broadcast.
         from soco.music_services.browser.models import MusicServiceBrowseItem
@@ -1034,6 +1208,7 @@ class WebUIMusicServicesTests(unittest.TestCase):
             smapi_discover=lambda ip: self.discovered,
         )
         self.addCleanup(self.bridge.close)
+        self.enterContext(patch.object(self.bridge, 'sonos_household', return_value={'zones': []}))
 
     def test_spotify_mode_toggle_and_music_services_api(self):
         self.assertEqual(self.bridge.spotify()['mode'], 'bridge')

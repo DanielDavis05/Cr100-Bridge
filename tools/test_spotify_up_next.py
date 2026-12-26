@@ -4,7 +4,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from backends import BackendError
-from content import ContentSource
+from content import ContentError, ContentSource
+from provider_playback import check_writes
 from room_capabilities import RoomBinding
 from spotify_up_next import SpotifyUpNext
 
@@ -35,6 +36,7 @@ class SpotifyUpNextTest(unittest.TestCase):
         self.room.backend.binding.return_value = RoomBinding('sonos', native_id='uuid', native_url=BASE)
         self.room.avt = {'AVTransportURI': 'x-sonos-vli:session'}
         self.room.track_reference.return_value = 'ref'
+        self.room.queue_version.return_value = 17
         self.room.content = ContentSource()
         media = patch('spotify_up_next.soap', return_value={'CurrentURI': 'x-sonos-vli:session'})
         media.start()
@@ -77,6 +79,145 @@ class SpotifyUpNextTest(unittest.TestCase):
             self.up_next.action(self.room, 'controller', 'AVTransport', 'RemoveTrackFromQueue',
                                 {'ObjectID': 'Q:0/2'})
         self.up_next.connect.queue_command.assert_not_called()
+
+    def action(self, action, **args):
+        return self.up_next.action(self.room, 'controller', 'AVTransport', action, args)
+
+    def page(self, start, count, controller='controller'):
+        return self.up_next.browse(self.room, controller, 'udn', 'Q:0', 'BrowseDirectChildren',
+                                   start, count, with_update=True)
+
+    def test_partial_refresh_does_not_authorize_unseen_rows_or_another_controllers_page(self):
+        self.state.next_tracks.insert(1, track(3, 'queue'))
+        self.browse()
+        self.state.next_tracks[0] = track(9, 'queue')
+        self.state.queue_revision = 'r2'
+        self.room.queue_version.return_value = 18
+        self.assertEqual(self.page(0, 1)[1:], (1, 4, 18))
+        self.page(0, 4, 'other-controller')
+        with patch.object(self.up_next, '_set_queue') as write:
+            for action, args in (
+                    ('RemoveTrackFromQueue', {'ObjectID': 'Q:0/2'}),
+                    ('Seek', {'Unit': 'TRACK_NR', 'Target': '2'}),
+                    ('ReorderTracksInQueue', {'StartingIndex': '3', 'NumberOfTracks': '1', 'InsertBefore': '2'}),
+                    ('RemoveAllTracksFromQueue', {})):
+                for update in ('0', '17', '18'):
+                    with self.subTest(action=action, update=update), self.assertRaisesRegex(BackendError, 'Reopen'):
+                        self.action(action, UpdateID=update, **args)
+            write.assert_not_called()
+        self.up_next.connect.queue_command.assert_not_called()
+
+    def test_explicit_update_must_match_even_when_the_row_was_refreshed(self):
+        self.state.next_tracks.insert(1, track(3, 'queue'))
+        self.assertEqual(self.page(0, 10)[-1], 17)
+        with patch.object(self.up_next, '_set_queue') as write:
+            for action, args in (
+                    ('RemoveTrackFromQueue', {'ObjectID': 'Q:0/2'}),
+                    ('Seek', {'Unit': 'TRACK_NR', 'Target': '2'}),
+                    ('ReorderTracksInQueue', {'StartingIndex': '3', 'NumberOfTracks': '1', 'InsertBefore': '2'})):
+                with self.subTest(action=action), self.assertRaisesRegex(BackendError, 'Reopen'):
+                    self.action(action, UpdateID='16', **args)
+            self.room.queue_version.return_value = 18
+            with self.assertRaisesRegex(BackendError, 'Reopen'):
+                self.action('RemoveTrackFromQueue', ObjectID='Q:0/2', UpdateID='18')
+            write.assert_not_called()
+        self.up_next.connect.queue_command.assert_not_called()
+
+    def test_unidentified_callers_cannot_share_an_observed_queue(self):
+        self.page(0, 3, controller=None)
+        with self.assertRaisesRegex(BackendError, 'Reopen'):
+            self.up_next.action(self.room, None, 'AVTransport', 'RemoveTrackFromQueue',
+                                {'ObjectID': 'Q:0/2', 'UpdateID': '17'})
+        self.up_next.connect.queue_command.assert_not_called()
+
+    def test_reorder_requires_the_destination_and_preserves_hidden_delimiters(self):
+        delimiter = track(7, 'queue')
+        delimiter.uri = 'spotify:delimiter'
+        first, second, context = self.state.next_tracks[0], track(3, 'queue'), self.state.next_tracks[1]
+        self.state.next_tracks = [first, delimiter, second, context]
+        self.page(0, 1)
+        self.page(2, 1)
+        args = dict(StartingIndex='3', NumberOfTracks='1', InsertBefore='2', UpdateID='17')
+        with patch.object(self.up_next, '_set_queue') as write:
+            with self.assertRaisesRegex(BackendError, 'Reopen'):
+                self.action('ReorderTracksInQueue', **args)
+            write.assert_not_called()
+            self.page(1, 1)
+            self.action('ReorderTracksInQueue', **args)
+            write.assert_called_once_with(DEVICE, self.state, [second, delimiter, first, context])
+            self.action('RemoveAllTracksFromQueue', UpdateID='17')
+            self.assertEqual(write.call_args.args[-1], [delimiter, context])
+
+    def test_invalid_indices_and_an_unversioned_play_next_cannot_mutate_a_queue(self):
+        self.browse()
+        for target in ('0', '-1', ' 2', '4294967296', None):
+            with self.subTest(target=target), self.assertRaises(BackendError):
+                self.action('Seek', Unit='TRACK_NR', Target=target)
+        with self.assertRaises(BackendError):
+            self.action('ReorderTracksInQueue', StartingIndex='2', NumberOfTracks='1')
+        self.state.queue_revision = ''
+        with self.assertRaisesRegex(BackendError, 'Reopen'):
+            self.up_next.add(self.room, track(4).uri, True)
+        self.up_next.connect.queue_command.assert_not_called()
+
+    def test_receiver_and_occurrence_are_checked_after_connect_command_preparation(self):
+        self.browse()
+        writes = []
+        def dispatch(receiver, endpoint, **payload):
+            if endpoint == 'skip_next':
+                self.state.next_tracks[0] = track(9, 'queue')
+                self.state.queue_revision = 'r2'
+            else:
+                self.room.backend.binding.return_value = RoomBinding('sonos', native_id='other', native_url=BASE)
+            check_writes()
+            writes.append(endpoint)
+        self.up_next.connect.queue_command.side_effect = dispatch
+        with patch('spotify_up_next._encode_track', side_effect=vars):
+            with self.assertRaisesRegex(BackendError, 'Reopen'):
+                self.action('Seek', Unit='TRACK_NR', Target='2')
+            self.browse()
+            with self.assertRaisesRegex(BackendError, 'Reopen'):
+                self.action('RemoveTrackFromQueue', ObjectID='Q:0/2')
+        self.assertEqual(writes, [])
+        self.room.queue_edited.assert_not_called()
+
+    def test_seek_uses_the_observed_occurrence_and_cannot_guess_between_duplicates(self):
+        other = track(1, 'queue')
+        self.state.next_tracks.insert(1, other)
+        self.browse()
+        with self.assertRaisesRegex(BackendError, 'Reopen'):
+            self.action('Seek', Unit='TRACK_NR', Target='3')
+        other.uid = 'second-occurrence'
+        with self.assertRaisesRegex(BackendError, 'Reopen'):
+            self.action('Seek', Unit='TRACK_NR', Target='3')
+        self.up_next.connect.queue_command.assert_not_called()
+        self.up_next.browse(self.room, 'controller', 'udn', 'Q:0/3', 'BrowseMetadata', 0, 0)
+        with patch('spotify_up_next._encode_track', side_effect=vars):
+            self.action('Seek', Unit='TRACK_NR', Target='3', UpdateID='17')
+        self.up_next.connect.queue_command.assert_called_once_with(DEVICE, 'skip_next', track=vars(other))
+
+    def test_identical_rows_on_a_new_receiver_or_without_a_queue_revision_are_stale(self):
+        self.browse()
+        self.room.backend.binding.return_value = RoomBinding('sonos', native_id='other', native_url=BASE)
+        with self.assertRaisesRegex(BackendError, 'Reopen'):
+            self.action('RemoveTrackFromQueue', ObjectID='Q:0/2')
+        self.state.queue_revision = ''
+        self.browse()
+        with self.assertRaisesRegex(BackendError, 'Reopen'):
+            self.action('RemoveTrackFromQueue', ObjectID='Q:0/2')
+        self.up_next.connect.queue_command.assert_not_called()
+
+    def test_cross_revision_continuation_must_restart_at_the_first_page(self):
+        self.page(0, 1)
+        self.state.track.uid = 'a-different-current-occurrence'
+        with self.assertRaisesRegex(ContentError, 'Reopen'):
+            self.page(1, 1)
+        self.page(0, 1)
+        self.assertEqual(self.page(1, 1)[1:], (1, 3, 17))
+        with patch('spotify_up_next._encode_track', side_effect=vars):
+            self.action('RemoveTrackFromQueue', ObjectID='Q:0/2', UpdateID='17')
+        self.up_next.connect.queue_command.assert_called_once_with(
+            DEVICE, 'set_queue', next_tracks=[vars(self.state.next_tracks[1])], prev_tracks=[], queue_revision='r1')
 
     def test_removing_an_occurrence_preserves_the_context_even_for_duplicate_uris(self):
         self.state.next_tracks.insert(1, track(1, 'queue'))

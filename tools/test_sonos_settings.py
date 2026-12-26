@@ -155,6 +155,67 @@ class Settings(unittest.TestCase):
         self.assertNotIn('sleep_timer', self.provider.capabilities('member'))
         with self.assertRaises(BackendError): self.action('AVTransport', 'ConfigureSleepTimer', {'NewSleepTimerDuration': ''})
 
+    def guarded_cancel(self):
+        return self.action('AVTransport', 'ConfigureSleepTimer', {
+            'NewSleepTimerDuration': '', 'ExpectedSleepTimerGeneration': '1',
+            'ExpectedSleepTimerTarget': ('leader', B, BASE_B)})
+
+    def test_missed_event_cannot_let_cancel_clear_a_new_timer(self):
+        self.coordinators['member'] = 'leader'
+        timer = self.native.states[BASE_B]
+        timer['RemainingSleepTimerDuration'] = '0:05:00'
+        self.warm()
+        timer.update(CurrentSleepTimerGeneration='2', RemainingSleepTimerDuration='0:30:00')
+        with self.assertRaisesRegex(BackendError, 'Sleep timer changed'): self.guarded_cancel()
+        self.assertEqual(self.native.calls[-1][:3], (BASE_B, 'AVTransport', 'GetRemainingSleepTimerDuration'))
+        self.assertFalse(self.native.writes)
+        self.assertNotIn('sleep_timer', self.provider.capabilities('member'))
+        self.assertIn('bass', self.provider.capabilities('member'))
+        self.provider.refresh()
+        self.assertEqual(self.provider.values('member')['RemainingSleepTimerDuration'], '0:30:00')
+        self.assertIn('sleep_timer', self.provider.capabilities('member'))
+
+    def test_unavailable_generation_never_authorizes_a_guarded_write(self):
+        self.coordinators['member'] = 'leader'
+        self.warm()
+        self.native.fail_getter = 'GetRemainingSleepTimerDuration'
+        with self.assertRaisesRegex(BackendError, 'verify sleep timer'): self.guarded_cancel()
+        self.assertFalse(self.native.writes)
+        self.assertNotIn('CurrentSleepTimerGeneration', self.provider.values('member'))
+        self.native.fail_getter = None
+        self.provider.refresh()
+        self.assertIn('sleep_timer', self.provider.capabilities('member'))
+
+    def test_event_during_verification_blocks_a_late_matching_reply(self):
+        self.coordinators['member'] = 'leader'
+        self.warm()
+        self.native.before_read = lambda: self.provider.request_refresh('leader', timer_generation='2')
+        with self.assertRaisesRegex(BackendError, 'during verification'): self.guarded_cancel()
+        self.assertFalse(self.native.writes)
+        self.assertNotIn('sleep_timer', self.provider.capabilities('member'))
+
+    def test_same_generation_on_a_different_coordinator_does_not_authorize_cancel(self):
+        self.coordinators['member'] = 'leader'
+        self.warm()
+        self.native.before_read = lambda: self.coordinators.update(member='member')
+        with self.assertRaisesRegex(BackendError, 'coordinator changed'): self.guarded_cancel()
+        # The other coordinator also reports generation 1.
+        with self.assertRaisesRegex(BackendError, 'coordinator changed'): self.guarded_cancel()
+        self.assertFalse(self.native.writes)
+
+    def test_late_worker_read_does_not_undo_pending_timer_invalidation(self):
+        self.coordinators['member'] = 'leader'
+        self.warm()
+        self.provider.request_refresh('leader')
+        self.native.before_read = lambda: self.provider.request_refresh('leader', timer_generation='2')
+        self.provider.refresh()
+        self.assertNotIn('CurrentSleepTimerGeneration', self.provider.values('member'))
+        self.native.states[BASE_B].update(CurrentSleepTimerGeneration='2', RemainingSleepTimerDuration='0:30:00')
+        self.notices.clear()
+        self.provider.refresh()
+        self.assertEqual(self.provider.values('member')['CurrentSleepTimerGeneration'], '2')
+        self.assertEqual(self.notices, ['member'])
+
     def test_channel_changes_are_independent_and_master_is_not_routed(self):
         self.warm()
         self.action('RenderingControl', 'SetVolume', {'Channel': 'LF', 'DesiredVolume': '25'})

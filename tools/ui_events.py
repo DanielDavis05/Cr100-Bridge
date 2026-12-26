@@ -56,12 +56,26 @@ class UIContext:
     room_udn: str
     player: object
     household: object
+    generation: object = field(default_factory=object, repr=False)
 
     @property
     def state(self): return self.player.state
 
     @property
     def room(self): return self.state.backend
+
+
+@dataclass
+class _Receipt:
+    fingerprint: tuple
+    generation: object
+    ready: threading.Event = field(default_factory=threading.Event)
+    wire: str | None = None
+    expires: float = 0
+
+    def read(self):
+        self.ready.wait()
+        return self.wire
 
 
 def _decode(value):
@@ -148,6 +162,7 @@ class UIEventGateway:
         self.household, self.capacity, self.ttl, self.clock = household, capacity, ttl, clock
         self.require_controller = require_controller
         self.handlers, self.receipts = {}, OrderedDict()
+        self._inflight, self._mutation_tails = {}, {}
         self.autoplay_config_path = None
         self.lock = threading.RLock()
         self.register('bridge.ping', self._ping, scope='bridge', mutates=False)
@@ -227,8 +242,9 @@ class UIEventGateway:
         service = self.household.radio_service
         if service is None:
             raise UIEventError('unavailable', 'Radio is not enabled')
+        from native_radio import canonical_id
         from radio_catalog import _decoded
-        identity = service._catalog_identity(params['token'])
+        identity = canonical_id(params['token'])
         expected = None
         if identity.startswith('settings-apply:'):
             try:
@@ -268,47 +284,77 @@ class UIEventGateway:
     def _prune(self):
         now = self.clock()
         for key in list(self.receipts):
-            if self.receipts[key][0] <= now: self.receipts.pop(key)
+            if self.receipts[key].expires <= now: self.receipts.pop(key)
         while len(self.receipts) > self.capacity: self.receipts.popitem(last=False)
+
+    def _mutation_target(self, scope, context):
+        # Radio settings use a room's native route, but their store and
+        # readback are shared across the household.
+        if scope == 'bridge' or context.action == 'radio.setting.apply': return None
+        udn = context.player.config.udn
+        return getattr(self.household, 'coordinator', {}).get(udn, udn)
 
     def dispatch(self, wire, player, address):
         request_id, action, room_udn, params = parse_request(wire)
         identity = self._identity(address)
         context = UIContext(request_id, action, identity, address, room_udn or player.config.udn,
                             player, self.household)
-        # Serialize lookup, execution and receipt: concurrent retries execute once.
+        key = (identity, request_id)
+        fingerprint = (action, room_udn, tuple(sorted(params.items())), player.config.udn)
+        # Active reservations are never evicted by TTL or unrelated results.
+        # Only a retry of this exact request waits for its original receipt.
         with self.lock:
             self._prune()
-            key = (identity, request_id)
-            fingerprint = (action, room_udn, tuple(sorted(params.items())), player.config.udn)
-            if key in self.receipts:
-                _, previous, result = self.receipts[key]
-                if previous != fingerprint:
+            previous = self._inflight.get(key) or self.receipts.get(key)
+            if previous:
+                if previous.fingerprint != fingerprint:
                     raise UIEventError('request_conflict', 'Request ID was already used for another action')
-                return result
-            try:
-                if action not in self.handlers:
-                    raise UIEventError('unsupported_action', 'This UI action is not supported')
-                handler, scope, _ = self.handlers[action]
-                if room_udn and room_udn != player.config.udn:
-                    raise UIEventError('room_mismatch', 'UI action room does not match the selected player')
-                if scope == 'room' and player.state.informational:
-                    raise UIEventError('unsupported_room', 'Choose a playback room for this action')
-                result = handler(context, params)
-                if result is None: result = UIResult()
-                if isinstance(result, dict): result = UIResult(data=result)
-                if not isinstance(result, UIResult):
-                    raise UIEventError('invalid_result', 'UI action returned an invalid result')
-                result = response(request_id, True, 'done', result.message, result.data)
-            except UIEventError as error:
-                result = response(request_id, False, error.code, str(error))
-            except Exception as error:
-                self.household.log({'event': 'ui-event-failed', 'action': action,
-                                    'error_type': type(error).__name__})
-                result = response(request_id, False, 'action_failed', 'The action could not be completed')
-            self.receipts[key] = (self.clock() + self.ttl, fingerprint, result)
-            self._prune()
-            return result
+            else:
+                handler, scope, mutates = self.handlers.get(action, (None, None, False))
+                # Chain mutations in reservation order per coordinator, with a
+                # separate chain for household settings. Reads skip both.
+                target = self._mutation_target(scope, context) if mutates else None
+                receipt = self._inflight[key] = _Receipt(fingerprint, context.generation)
+                predecessor = self._mutation_tails.get(target) if mutates else None
+                if mutates:
+                    self._mutation_tails[target] = receipt.ready
+        if previous: return previous.read()
+
+        result = None
+        try:
+            if predecessor: predecessor.wait()
+            if handler is None:
+                raise UIEventError('unsupported_action', 'This UI action is not supported')
+            if room_udn and room_udn != player.config.udn:
+                raise UIEventError('room_mismatch', 'UI action room does not match the selected player')
+            if scope == 'room' and player.state.informational:
+                raise UIEventError('unsupported_room', 'Choose a playback room for this action')
+            if mutates and target != self._mutation_target(scope, context):
+                raise UIEventError('room_changed', 'This room changed groups. Select it again.')
+            value = handler(context, params)
+            if value is None: value = UIResult()
+            if isinstance(value, dict): value = UIResult(data=value)
+            if not isinstance(value, UIResult):
+                raise UIEventError('invalid_result', 'UI action returned an invalid result')
+            result = response(request_id, True, 'done', value.message, value.data)
+        except UIEventError as error:
+            result = response(request_id, False, error.code, str(error))
+        except Exception as error:
+            self.household.log({'event': 'ui-event-failed', 'action': action,
+                                'error_type': type(error).__name__})
+        finally:
+            with self.lock:
+                # A fast async worker may already have published its final
+                # result. Never overwrite that with the handler's pending flag.
+                receipt.wire = receipt.wire or result or response(
+                    request_id, False, 'action_failed', 'The action could not be completed')
+                receipt.expires = self.clock() + self.ttl
+                self.receipts[key] = self._inflight.pop(key)
+                self._prune()
+                if mutates and self._mutation_tails[target] is receipt.ready:
+                    del self._mutation_tails[target]
+                receipt.ready.set()
+        return receipt.wire
 
     def _repeat_target(self, player):
         if player.state.informational or player.state.backend is None:
@@ -480,30 +526,27 @@ class UIEventGateway:
             identity = self._identity(address)
             with self.lock:
                 self._prune()
-                receipt = self.receipts.get((identity, request_id))
-                result = receipt[2] if receipt else response(request_id, False, 'not_found',
-                                                           'No retained result for this request')
+                key = (identity, request_id)
+                receipt = self._inflight.get(key) or self.receipts.get(key)
+            result = receipt.read() if receipt else response(request_id, False, 'not_found',
+                                                            'No retained result for this request')
             return {'StringValue': result}
         return None
 
     def complete(self, context, result=None, error=None):
-        """Replace an accepted asynchronous action's retained receipt.
-
-        Dispatch holds this lock through initial receipt creation, so even a
-        very fast worker cannot finish before that receipt exists. Expired
-        receipts stay expired; completion never creates a second execution.
-        """
+        """Complete only this invocation, even if its request ID is reused."""
         with self.lock:
             self._prune()
             key = (context.controller_id, context.request_id)
-            receipt = self.receipts.get(key)
-            if receipt is None: return
+            receipt = self._inflight.get(key) or self.receipts.get(key)
+            if receipt is None or receipt.generation is not context.generation: return
             if error is not None:
                 wire = response(context.request_id, False, error.code, str(error))
             else:
                 result = result or UIResult()
                 wire = response(context.request_id, True, 'done', result.message, result.data)
-            self.receipts[key] = (receipt[0], receipt[1], wire)
+            receipt.wire = wire
+            receipt.generation = None
 
 
 def register_spotify_autoplay(gateway, config_path):

@@ -1,5 +1,6 @@
 """Startup regression: unavailable speakers must not take down virtual players."""
 import http.client
+import ipaddress
 import json
 import os
 import tempfile
@@ -83,6 +84,24 @@ class RoomConfig(unittest.TestCase):
             self.load([{'backend': 'sonos', 'id': 'one', 'slot': 2},
                        {'backend': 'sonos', 'id': 'two', 'slot': 2}],
                       {'sonos': backends.Backend(self.logs.append)})
+
+    def test_slot_limit_and_address_cleanup_use_the_same_range(self):
+        first = ipaddress.IPv4Address('192.0.2.11')
+        last = zoneplayers.MAX_SLOTS - 1
+        _, _, slots, _ = self.load([{'name': 'Kitchen', 'slot': last}], {})
+        self.assertEqual(slots, [last])
+        for slot in (-1, last + 1):
+            with self.assertRaisesRegex(ValueError, 'Room slots run'):
+                self.load([{'name': 'Kitchen', 'slot': slot}], {})
+        # Include neighbors outside the bridge's pool and one hidden room.
+        with patch.object(zoneplayers.subprocess, 'run') as run:
+            run.return_value.stdout = ''.join(f'inet {first + offset}/24\n' for offset in (-1, 0, last, last + 1))
+            zoneplayers.configure_addresses(first, [str(first + last)], 24, 'test0')
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ['ip', 'addr', 'replace', f'{first + last}/24', 'dev', 'test0'],
+            ['ip', '-4', '-o', 'addr', 'show', 'dev', 'test0'],
+            ['ip', 'addr', 'del', f'{first}/24', 'dev', 'test0'],
+        ])
 
 
 if __name__ == '__main__':

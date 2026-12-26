@@ -120,6 +120,7 @@ class NotificationHook(unittest.TestCase):
                 self.seen = sub
                 return b'controller-specific body'
         peer = object.__new__(Peer)
+        peer.stop_event = threading.Event()
         peer.state = SimpleNamespace(lock=threading.Lock(), subscriptions={'sid': subscription})
         peer.config = SimpleNamespace(browser_workers=False)
         connection = Mock()
@@ -140,6 +141,28 @@ class NotificationHook(unittest.TestCase):
         peer.state = SimpleNamespace(propertyset=Mock(return_value=b'ordinary event'))
         self.assertEqual(peer.notification_body({'service': 'RenderingControl'}), b'ordinary event')
         peer.state.propertyset.assert_called_once_with('RenderingControl')
+
+    def test_ambiguous_delivery_cannot_suppress_reversion_or_reuse_its_sequence(self):
+        sub = dict(service='ZoneGroupTopology', callback='http://127.0.0.1/event',
+                   expires=time.monotonic() + 100, sequence=0, notify_lock=threading.Lock())
+        peer = object.__new__(zp.ZP80Peer)
+        peer.stop_event = threading.Event()
+        peer.state = SimpleNamespace(lock=threading.Lock(), subscriptions={'sid': sub})
+        peer.config = SimpleNamespace(browser_workers=False)
+        peer.notification_body = Mock(side_effect=[b'clear', b'armed', b'clear', b'clear'])
+        connection = Mock()
+        connection.getresponse.side_effect = [Mock(status=200), OSError('lost response'), Mock(status=200)]
+        with (patch.object(zp.http.client, 'HTTPConnection', return_value=connection),
+              patch.object(zp.threading, 'Timer') as timer):
+            peer.notify('sid')
+            peer.notify('sid')
+            retry = sub['retry_token']
+            peer.notify('sid')
+            timer.return_value.cancel.assert_called_once()
+            peer.notify('sid', retry=retry)  # superseded callback
+            peer.notify('sid')              # unchanged
+        self.assertEqual([(c.args[2], c.args[3]['SEQ']) for c in connection.request.call_args_list],
+                         [(b'clear', '0'), (b'armed', '1'), (b'clear', '2')])
 
 
 if __name__ == '__main__': unittest.main()

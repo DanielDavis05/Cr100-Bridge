@@ -113,6 +113,7 @@ class Snapshot:
     data_generation: int = 0
     confirmed_fixed: str | None = None
     fixed_uncertain: bool = False
+    pending_timer_generation: str | None = None
     next_at: float = 0
     refresh_revision: int = 0
     discovered: bool = False
@@ -138,14 +139,22 @@ class SettingsProvider:
         with self.lock: self.registered.add(key)
         self.wake.set()
 
-    def request_refresh(self, key, output_fixed=None):
+    def request_refresh(self, key, output_fixed=None, timer_generation=None):
         """Schedule verified readback after a native event without doing event-thread I/O."""
         with self.lock:
-            if key not in self.registered: return
-        token = self.token(key)
+            # A selected member can be the only reason we track its leader.
+            selected = key in self.registered
+            if not selected and (key, 'timer') not in self.observed: return
+        token = self.token(key, 'timer' if timer_generation is not None or not selected else 'physical')
         with self.lock:
             entry = self.snapshots.get(token)
             if entry is None: return
+            if timer_generation is not None:
+                if entry.pending_timer_generation is None and entry.data.get('CurrentSleepTimerGeneration') == timer_generation:
+                    return
+                # Withdraw the old actions immediately. Only native readback
+                # can associate a remaining duration with this generation.
+                entry.pending_timer_generation = timer_generation
             # An event can announce fixed output before the worker reads it.
             # Keep volume/EQ blocked until readback confirms variable output.
             if output_fixed == '1': entry.fixed_uncertain = True
@@ -220,7 +229,8 @@ class SettingsProvider:
             operations = set(physical.operations - {'sleep_timer'}) if physical else set()
             if physical and (physical.confirmed_fixed == '1' or physical.fixed_uncertain):
                 operations.difference_update(('bass', 'treble', 'loudness', 'channel_volume', 'channel_mute'))
-            if timer and 'sleep_timer' in timer.operations: operations.add('sleep_timer')
+            if timer and timer.pending_timer_generation is None and 'sleep_timer' in timer.operations:
+                operations.add('sleep_timer')
         return frozenset(operations)
 
     def volume_blocked(self, key):
@@ -249,7 +259,7 @@ class SettingsProvider:
                     values['OutputFixed'] = '1'
             for name in ('RemainingSleepTimerDuration', 'CurrentSleepTimerGeneration'):
                 values.pop(name, None)
-            if timer and 'RemainingSleepTimerDuration' in timer.data:
+            if timer and timer.pending_timer_generation is None and 'RemainingSleepTimerDuration' in timer.data:
                 remaining = timer.data['RemainingSleepTimerDuration']
                 if remaining:
                     _, seconds = duration(remaining)
@@ -311,31 +321,38 @@ class SettingsProvider:
                 try: self.changed(key)
                 except Exception as error: self.log({'event': 'sonos-settings-listener-error', 'error': str(error)})
 
+    def store_values(self, entry, data, operations, refresh_revision):
+        """Commit a verified worker or setter readback under the provider lock."""
+        current = refresh_revision == entry.refresh_revision
+        entry.data, entry.operations = data, frozenset(operations)
+        entry.data_generation = entry.generation
+        if 'OutputFixed' in data:
+            entry.confirmed_fixed = data['OutputFixed']
+            if current: entry.fixed_uncertain = False
+        if current or entry.pending_timer_generation == data.get('CurrentSleepTimerGeneration'):
+            entry.pending_timer_generation = None
+        entry.healthy, entry.updated = True, self.clock()
+        entry.next_at = entry.updated + REFRESH_INTERVAL if current else entry.updated
+
     def refresh_entry(self, entry):
         with entry.io_lock:
             with self.lock:
                 generation = entry.generation
                 refresh_revision = entry.refresh_revision
-                before = (entry.healthy, entry.operations, entry.data)
+                before = (entry.healthy, entry.operations, entry.data, entry.pending_timer_generation)
             try:
                 if not entry.discovered: self.discover(entry)
                 data, operations = self.read_values(entry)
                 with self.lock:
                     if entry.generation != generation: return
-                    entry.data, entry.operations = data, frozenset(operations)
-                    entry.data_generation = generation
-                    if 'OutputFixed' in data:
-                        entry.confirmed_fixed = data['OutputFixed']
-                        if refresh_revision == entry.refresh_revision: entry.fixed_uncertain = False
-                    entry.healthy, entry.updated = True, self.clock()
-                    entry.next_at = (entry.updated + REFRESH_INTERVAL
-                                     if refresh_revision == entry.refresh_revision else entry.updated)
+                    self.store_values(entry, data, operations, refresh_revision)
             except Exception as error:
                 with self.lock:
                     if entry.generation != generation: return
                     entry.healthy, entry.next_at = False, self.clock() + RETRY_INTERVAL
                 self.log({'event': 'sonos-settings-unavailable', 'device': entry.token[0], 'error': str(error)})
-            with self.lock: changed = before != (entry.healthy, entry.operations, entry.data)
+            with self.lock:
+                changed = before != (entry.healthy, entry.operations, entry.data, entry.pending_timer_generation)
         if changed: self.notify(entry.token)
 
     def discover(self, entry):
@@ -481,6 +498,30 @@ class SettingsProvider:
             return (low, high) if step == 1 and -2147483648 <= low <= high <= 2147483647 else None
         except (KeyError, TypeError, ValueError): return None
 
+    def verify_timer(self, key, target, entry, generation, args):
+        """Check an issued menu action under the same per-device lock as the write."""
+        expected = integer(args['ExpectedSleepTimerGeneration'], 0, 4294967295)
+        route = (target, *entry.token)
+        if args.get('ExpectedSleepTimerTarget', route) != route:
+            raise BackendError('Sleep timer coordinator changed')
+        with self.lock:
+            if entry.data.get('CurrentSleepTimerGeneration') != expected:
+                raise BackendError('Sleep timer changed')
+        try:
+            result = self.call(entry, 'AVTransport', 'GetRemainingSleepTimerDuration', [('InstanceID', 0)])
+            actual = integer(result.get('CurrentSleepTimerGeneration'), 0, 4294967295)
+        except Exception as error:
+            self.request_refresh(target, timer_generation='')
+            raise BackendError('Could not verify sleep timer generation') from error
+        if actual != expected:
+            self.request_refresh(target, timer_generation=actual)
+            raise BackendError('Sleep timer changed')
+        if self.coordinator(key) != target or self.token(target, 'timer') != entry.token:
+            raise BackendError('Sleep timer coordinator changed')
+        with self.lock:
+            if entry.generation != generation or entry.pending_timer_generation is not None:
+                raise BackendError('Sleep timer changed during verification')
+
     def action(self, key, service, action, args):
         if not handles(service, action): return None
         if service == 'RenderingControl' and action in ('GetVolume', 'SetVolume', 'GetMute', 'SetMute') \
@@ -501,6 +542,8 @@ class SettingsProvider:
             with self.lock:
                 generation = entry.generation
                 refresh_revision = entry.refresh_revision
+            if timer and 'ExpectedSleepTimerGeneration' in args:
+                self.verify_timer(key, target, entry, generation, args)
             try:
                 if action == 'SetOutputFixed':
                     with self.lock: entry.fixed_uncertain = True
@@ -513,14 +556,7 @@ class SettingsProvider:
                     raise BackendError('Native Sonos binding changed during readback')
                 with self.lock:
                     if generation != entry.generation: raise BackendError('Native Sonos binding changed')
-                    entry.data, entry.operations, entry.healthy = data, frozenset(operations), True
-                    entry.data_generation = generation
-                    if 'OutputFixed' in data:
-                        entry.confirmed_fixed = data['OutputFixed']
-                        if refresh_revision == entry.refresh_revision: entry.fixed_uncertain = False
-                    entry.updated = self.clock()
-                    entry.next_at = (entry.updated + REFRESH_INTERVAL
-                                     if refresh_revision == entry.refresh_revision else entry.updated)
+                    self.store_values(entry, data, operations, refresh_revision)
             except Exception as error:
                 with self.lock:
                     entry.healthy, entry.next_at = False, self.clock() + RETRY_INTERVAL

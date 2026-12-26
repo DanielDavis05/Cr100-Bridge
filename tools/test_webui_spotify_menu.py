@@ -84,6 +84,64 @@ class MenuFixture(unittest.TestCase):
 
 
 class MenuApi(MenuFixture):
+    def test_name_patch_uses_the_latest_settings_under_the_writer_lock(self):
+        write = self.bridge.update_config
+        def after_controller(change):
+            write(lambda config: config['spotify_music_service'].update(
+                autoplay=True, mode='sonos', enabled=False, client_id='b' * 32))
+            return write(change)
+        with (patch.object(self.bridge, 'update_config', side_effect=after_controller),
+              patch.object(self.bridge, '_invalidate_spotify_login') as invalidate):
+            self.bridge.save_spotify({'name': 'Tunes'})
+        invalidate.assert_not_called()
+        self.assertEqual(self.saved()['spotify_music_service'], {
+            'enabled': False, 'name': 'Tunes', 'mode': 'sonos', 'autoplay': True,
+            'client_id': 'b' * 32, 'token_file': 'spotify-token.json'})
+        with patch.object(self.bridge, 'reload_players') as reload_players:
+            self.bridge.save_spotify({'autoplay': False})
+            reload_players.assert_not_called()
+        self.assertEqual(self.saved()['spotify_music_service']['name'], 'Tunes')
+
+    def test_controller_menu_creation_preserves_active_providers_and_legacy_stub(self):
+        from music_service_registry import service_specs
+        for config in ({}, {'music_services': []}, {'spotify_music_service': None},
+                       {'spotify_music_service': {}}, {'music_service_stub': {'enabled': True}},
+                       {'music_services': [{'provider': 'spotify', 'enabled': False}]},
+                       {'music_services': [{'provider': 'spotify'}]},
+                       {'spotify_music_service': {'name': 'Tunes'}},
+                       {'spotify_music_service': {'enabled': False}, 'music_service_stub': {'name': 'Demo'}}):
+            with self.subTest(config=config):
+                self.config.write_text(json.dumps(config))
+                enabled = self.bridge.spotify()['enabled']
+                providers = [name for name, _ in service_specs(config)]
+                menu = self.bridge.spotify_menu(CR1)
+                self.bridge.save_spotify_menu(CR1, menu)
+                self.assertEqual(self.bridge.spotify_menu(CR1), menu)
+                self.assertEqual(self.bridge.spotify()['enabled'], enabled)
+                self.assertEqual([name for name, _ in service_specs(self.saved())], providers)
+
+    def test_both_regional_service_ids_follow_spotify_mode_and_partial_forwarding_changes(self):
+        original = self.config.read_bytes()
+        with patch.object(self.bridge, 'reload_players') as reload_players:
+            self.bridge.save_music_services({})
+            reload_players.assert_not_called()
+        self.assertEqual(self.config.read_bytes(), original)
+        self.bridge.smapi_discover = lambda ip: [
+            {'id': sid, 'name': str(sid), 'active': True, '_account': object()} for sid in (9, 12, 212)]
+        self.bridge.save_music_services({'enabled': True, 'host': '192.0.2.1', 'disabled_services': [212]})
+        for mode in ('bridge', 'sonos'):
+            self.bridge.save_spotify({'mode': mode})
+            for enabled in (True, False):
+                self.bridge.save_music_services({'enabled': enabled})
+                result = self.bridge.music_services()
+                self.assertEqual((result['enabled'], result['host'], result['disabled_services']),
+                                 (enabled, '192.0.2.1', [212]))
+                self.assertEqual([(row['id'], row['is_spotify'], row['enabled']) for row in result['services']],
+                                 [(9, True, mode == 'sonos'), (12, True, mode == 'sonos'), (212, False, False)])
+                self.assertNotIn('_account', json.dumps(result))
+        self.bridge.save_music_services({'host': '', 'disabled_services': []})
+        self.assertEqual(self.saved()['sonos_smapi'], {'enabled': False})
+
     def test_autoplay_defaults_off_and_live_toggle_preserves_setup_without_reload(self):
         self.assertFalse(self.bridge.spotify()['autoplay'])
         self.assertFalse(self.bridge.spotify()['autoplay_connected'])
@@ -320,6 +378,41 @@ class MenuHttp(MenuFixture):
         self.assertEqual(self.call('GET', '/api/spotify/folders')[0], 200)
         self.assertEqual(self.call('POST', '/api/spotify/folders/sign-in', {})[0], 200)
         self.assertEqual(self.call('GET', '/api/spotify/menu/00:11:22:33:44:55')[0], 404)
+
+    def test_music_service_changes_merge_two_editors_and_a_concurrent_writer(self):
+        self.cookie = webui.SESSION_COOKIE + '=' + self.auth.new_session()
+        path = '/api/music-services'
+        self.bridge.smapi_discover = lambda ip: [{'id': n, 'name': str(n)} for n in (31, 32)]
+        self.bridge.save_music_services({'enabled': True, 'host': '192.0.2.1', 'disabled_services': [75]})
+        first = self.call('GET', path)[1]
+        second = self.call('GET', path)[1]
+        self.assertEqual(first['disabled_services'], second['disabled_services'])
+        self.assertEqual(self.call('PUT', path, {'service_changes': {'31': False}})[0], 200)
+        write = self.bridge.update_config
+        def after_other_writer(change):
+            write(lambda cfg: cfg['sonos_smapi']['disabled_services'].append(85))
+            return write(change)
+        with patch.object(self.bridge, 'update_config', side_effect=after_other_writer):
+            self.assertEqual(self.call('PUT', path, {'service_changes': {'32': False}})[0], 200)
+        self.assertEqual(self.call('GET', path)[1]['disabled_services'], [31, 32, 75, 85])
+        self.assertEqual(self.call('PUT', path, {'service_changes': {'31': True}, 'enabled': False})[0], 200)
+        self.assertEqual(self.saved()['sonos_smapi'],
+                         {'enabled': False, 'host': '192.0.2.1', 'disabled_services': [32, 75, 85]})
+        self.assertEqual(self.call('PUT', path, {'disabled_services': []})[0], 200)
+        self.assertNotIn('disabled_services', self.saved()['sonos_smapi'])
+
+    def test_bad_service_changes_are_rejected_before_writing_other_fields(self):
+        self.cookie = webui.SESSION_COOKIE + '=' + self.auth.new_session()
+        before = self.config.read_bytes()
+        invalid = [{'service_changes': value} for value in (
+            [], None, {'31': 0}, {'31': 'false'}, {'-1': False}, {'0': True}, {'abc': False},
+            {'31': False, '031': True})]
+        invalid.append({'service_changes': {'31': False}, 'disabled_services': []})
+        for value in invalid:
+            with self.subTest(value=value):
+                status, _ = self.call('PUT', '/api/music-services', {'enabled': True, **value})
+                self.assertEqual(status, 400)
+                self.assertEqual(self.config.read_bytes(), before)
 
     def test_autoplay_uses_existing_settings_authentication_and_csrf(self):
         self.assertEqual(self.call('GET', '/api/spotify')[0], 401)

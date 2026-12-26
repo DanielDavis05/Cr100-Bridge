@@ -10,7 +10,8 @@ from xml.sax.saxutils import escape
 
 from backends import BackendError
 from fake_sonos import FakeHousehold, UPnPError
-from sonos_backend import SonosBackend, SonosRoom
+import sonos_backend
+from sonos_backend import SonosBackend
 from sonos_upnp import UPnPFault
 from spotify_autoplay import NativeTransport, Run, SpotifyAutoplay
 from spotify_menu import default_items, scoped_id
@@ -121,7 +122,8 @@ class SpotifyUIHTTP(unittest.TestCase):
 
     def writes(self, speaker=None):
         return [(name, args) for name, args in (speaker or self.speaker).calls
-                if name in ('RemoveAllTracksFromQueue', 'AddURIToQueue', 'SetAVTransportURI', 'Seek', 'Play')]
+                if name in ('RemoveAllTracksFromQueue', 'RemoveTrackRangeFromQueue', 'AddURIToQueue',
+                            'SetAVTransportURI', 'Seek', 'Play')]
 
     def test_exact_duplicate_occurrence_beyond_first_page_and_native_scoped_ids(self):
         parent, _ = self.browse()
@@ -136,6 +138,9 @@ class SpotifyUIHTTP(unittest.TestCase):
         self.assertEqual(result['data']['tracks'], '70')
         self.assertEqual(self.speaker.transport, 'PLAYING')
         self.assertEqual(self.speaker.track_number, 1)
+        self.assertEqual([action for action, _ in self.writes()],
+                         ['AddURIToQueue'] * 70 + ['RemoveTrackRangeFromQueue', 'SetAVTransportURI', 'Seek', 'Play'])
+        self.assertEqual(self.writes()[70][1]['UpdateID'], '70')
         self.assertTrue(any(params.get('offset') == 100 for path, params in self.client.calls
                             if path.endswith('/tracks') and params))
 
@@ -291,7 +296,7 @@ class SpotifyUIHTTP(unittest.TestCase):
         self.assertEqual(self.send('slow', parent, 0, ids[0])['code'], 'loading_timeout')
         self.assertEqual(self.writes(), [])
 
-    def test_exact_prepared_plans_are_not_rebuilt_after_clearing(self):
+    def test_exact_prepared_plans_are_not_rebuilt_during_staging(self):
         parent, ids = self.browse(index=100)
         original = self.backend.playback_adapters.prepare
         seen = set()
@@ -308,7 +313,7 @@ class SpotifyUIHTTP(unittest.TestCase):
         parent, ids = self.browse(index=100)
         original = self.speaker.do_AddURIToQueue
         def fail_third(args):
-            if len(self.speaker.queue) >= 2: raise UPnPError(800)
+            if len(self.speaker.queue) >= 3: raise UPnPError(800)
             return original(args)
         self.speaker.do_AddURIToQueue = fail_third
         result = self.send('partial', parent, 117, ids[17])
@@ -318,7 +323,9 @@ class SpotifyUIHTTP(unittest.TestCase):
         writes, reads = len(self.writes()), len(self.client.calls)
         self.assertEqual(self.send('partial', parent, 117, ids[17]), result)
         self.assertEqual((len(self.writes()), len(self.client.calls)), (writes, reads))
-        self.assertEqual(len(self.speaker.queue), 2)
+        self.assertEqual(self.speaker.queue, [(EXISTING, '')])
+        self.assertEqual(self.writes()[-1], ('RemoveTrackRangeFromQueue', {
+            'InstanceID': '0', 'StartingIndex': '2', 'NumberOfTracks': '2', 'UpdateID': '2'}))
 
     def test_member_targets_real_coordinator_and_autoplay_cancels_then_adopts_explicit_queue(self):
         parent, ids = self.browse(index=100)
@@ -367,19 +374,22 @@ class SpotifyUIHTTP(unittest.TestCase):
         parent, ids = self.browse(index=100)
         backend = Mock()
         backend.name = 'ha'
-        backend.binding.return_value = RoomBinding('sonos', native_id=KITCHEN, native_url=self.speaker.base)
+        backend.binding.side_effect = {
+            'kitchen': RoomBinding('sonos', native_id=KITCHEN, native_url=self.speaker.base),
+            'patio': RoomBinding('sonos', native_id=PATIO, native_url=self.member.base),
+        }.__getitem__
         backend.settings_coordinator.return_value = 'kitchen'
         backend.ha.state.return_value = {'state': 'playing', 'attributes': {'group_members': ['kitchen', 'patio']}}
         backend.bridge_player.return_value = None
         member, coordinator = HARoom(backend, 'patio'), HARoom(backend, 'kitchen')
         backend.room.return_value = coordinator
         coordinator.supports = lambda op: True
-        coordinator.clear_queue, coordinator.play_track = Mock(), Mock()
         context = SimpleNamespace(room=member, controller_ip='127.0.0.1', household=self.house, player=self.player)
         self.service.ui_actions.play_from(context, {'parent': parent, 'index': '118', 'track': ids[18]})
-        coordinator.clear_queue.assert_called_once_with()
-        coordinator.play_track.assert_called_once_with(1)
-        self.assertEqual([unquote(uri) for uri, _ in self.speaker.queue[1:]],
+        self.assertEqual([action for action, _ in self.writes()], [
+            'AddURIToQueue', 'AddURIToQueue', 'RemoveTrackRangeFromQueue', 'SetAVTransportURI', 'Seek', 'Play'])
+        self.assertEqual(self.speaker.uri, 'x-rincon-queue:%s#0' % KITCHEN)
+        self.assertEqual([unquote(uri) for uri, _ in self.speaker.queue],
                          ['spotify:track:' + row['id'] for row in self.client.rows[118:]])
         self.assertEqual(self.writes(self.member), [])
 
@@ -422,7 +432,9 @@ class SpotifyUIHTTP(unittest.TestCase):
         result = self.send('lock-during-write', parent, 118, ids[18])
         self.assertEqual(result['code'], 'partial_queue', result)
         self.assertIn('Confirmed 1 of 2', result['message'])
-        self.assertEqual(len(self.speaker.queue), 1)
+        self.assertEqual([action for action, _ in self.writes()], ['AddURIToQueue'])
+        self.assertEqual(self.speaker.queue[0], (EXISTING, ''))
+        self.assertEqual(len(self.speaker.queue), 2)
 
     def test_deadline_after_encoding_and_group_change_during_load_fail_before_clear(self):
         parent, ids = self.browse(index=100)
@@ -456,19 +468,77 @@ class SpotifyUIHTTP(unittest.TestCase):
 
     def test_lost_acknowledgement_does_not_try_another_encoding_and_duplicate_the_track(self):
         parent, ids = self.browse(index=100)
-        original = SonosRoom.add_to_queue
-        attempts = []
-        def add_then_lose_ack(room, uri, metadata, as_next=False):
-            attempts.append(uri)
-            original(room, uri, metadata, as_next)  # Real local Sonos SOAP succeeds.
-            raise BackendError('Unknown delivery outcome') from UPnPFault('AddURIToQueue', None, 'lost acknowledgement')
-        with patch.object(SonosRoom, 'add_to_queue', add_then_lose_ack):
+        original = sonos_backend.soap
+        def add_then_lose_ack(base, service, action, *args, **kwargs):
+            response = original(base, service, action, *args, **kwargs)
+            if action == 'AddURIToQueue':
+                raise UPnPFault(action, None, 'lost acknowledgement')
+            return response
+        with patch.object(sonos_backend, 'soap', add_then_lose_ack):
             result = self.send('lost-ack', parent, 118, ids[18])
         self.assertEqual(result['code'], 'partial_queue', result)
         self.assertIn('Confirmed 0 of 2', result['message'])
         self.assertIn('may also have changed', result['message'])
-        self.assertEqual(len(attempts), 1)
-        self.assertEqual(len(self.speaker.queue), 1)
+        self.assertEqual([name for name, _ in self.writes()], ['AddURIToQueue', 'RemoveTrackRangeFromQueue'])
+        self.assertEqual(self.speaker.queue, [(EXISTING, '')])
+
+    def test_policy_error_does_not_report_a_committed_batch_as_retryable(self):
+        parent, ids = self.browse(index=100)
+        policy = self.service.playback_policy = Mock()
+        policy.queue_added.side_effect = policy.after_action.side_effect = RuntimeError('private details')
+        for action in ('queue_from', 'play_from'):
+            request = 'notify-' + action
+            result = self.send(request, parent, 118, ids[18], action=action)
+            self.assertEqual(result['status'], 'ok', result)
+            self.assertEqual(result['data']['tracks'], '2')
+            writes = self.writes()
+            self.assertEqual(self.send(request, parent, 118, ids[18], action=action), result)
+            self.assertEqual(self.writes(), writes)
+        errors = [item for item in self.logs if item.get('event') == 'playback-policy-update-failed']
+        self.assertEqual(errors, [{'event': 'playback-policy-update-failed', 'error_type': 'RuntimeError'}] * 2)
+
+    def test_replaced_suffix_aborts_before_prefix_removal(self):
+        parent, ids = self.browse(index=100)
+        original = self.speaker.do_AddURIToQueue
+        def edit_last(args):
+            result = original(args)
+            if len(self.speaker.queue) == 3:
+                self.speaker.queue[-1] = ('other:track', '')
+                self.speaker.queue_update += 1
+            return result
+        self.speaker.do_AddURIToQueue = edit_last
+        result = self.send('edited-suffix', parent, 118, ids[18])
+        self.assertEqual(result['code'], 'partial_queue', result)
+        self.assertEqual([name for name, _ in self.writes()], ['AddURIToQueue', 'AddURIToQueue'])
+        self.assertEqual(self.speaker.queue[0], (EXISTING, ''))
+        self.assertEqual(self.speaker.queue[-1], ('other:track', ''))
+
+    def test_member_leaving_after_seek_stops_before_play(self):
+        parent, ids = self.browse(index=100)
+        original = self.speaker.do_Seek
+        def regroup(args):
+            original(args)
+            with self.backend.lock:
+                self.backend.groups = [(KITCHEN, [KITCHEN]), (PATIO, [PATIO])]
+        self.speaker.do_Seek = regroup
+        result = self.send('member-left', parent, 118, ids[18], player=self.member_player)
+        self.assertEqual(result['code'], 'partial_queue', result)
+        self.assertEqual([name for name, _ in self.writes()], [
+            'AddURIToQueue', 'AddURIToQueue', 'RemoveTrackRangeFromQueue', 'SetAVTransportURI', 'Seek'])
+        self.assertEqual(self.writes(self.member), [])
+
+    def test_line_in_selected_after_seek_stops_before_play(self):
+        parent, ids = self.browse(index=100)
+        original = self.speaker.do_Seek
+        def take_over(args):
+            original(args)
+            self.speaker.uri = 'x-rincon-stream:' + PATIO
+        self.speaker.do_Seek = take_over
+        result = self.send('source-changed', parent, 118, ids[18], player=self.member_player)
+        self.assertEqual(result['code'], 'partial_queue', result)
+        self.assertEqual(self.writes()[-1][0], 'Seek')
+        self.assertEqual(self.speaker.uri, 'x-rincon-stream:' + PATIO)
+        self.assertEqual(self.writes(self.member), [])
 
 
 class MetadataPrefetchGuard(unittest.TestCase):

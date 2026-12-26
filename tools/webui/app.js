@@ -64,7 +64,8 @@ function editInPlace(target, { value, label, maxlength = 80, className = '' }, o
     if (event.key === 'Enter') { event.preventDefault(); finish(true); }
     if (event.key === 'Escape') { event.preventDefault(); finish(false); }
   });
-  input.addEventListener('blur', () => finish(true));
+  // A forced sign-in also blurs the field. It must never submit a partial rename.
+  input.addEventListener('blur', () => { if (!$('#app').hidden) finish(true); });
   return input;
 }
 
@@ -166,7 +167,7 @@ $('#ui-update button').addEventListener('click', () => location.reload());
 function checkUiVersion(response) {
   const version = response.headers.get('X-Bridge-UI');
   if (!version || version === uiVersion) return;
-  if (!dirty && (response.status === 401 || $('.bridge-software[data-updating]'))) {
+  if (!dirty && !loginDraft && (response.status === 401 || $('.bridge-software[data-updating]'))) {
     location.reload();
   } else {
     $('#ui-update').hidden = false;
@@ -174,6 +175,7 @@ function checkUiVersion(response) {
 }
 
 async function api(method, path, body) {
+  const session = sessionGeneration;
   const options = { method, headers: { 'X-Bridge': '1' }, credentials: 'same-origin' };
   if (body !== undefined) {
     options.headers['Content-Type'] = 'application/json';
@@ -186,9 +188,10 @@ async function api(method, path, body) {
     throw new ApiError('Cannot reach the bridge. Check that the Pi is on and on your network.');
   }
   const data = await response.json().catch(() => ({}));
+  if (session !== sessionGeneration) throw new ApiError('Sign in again to continue.', 401);
   checkUiVersion(response);
   if (response.status === 401 && !path.startsWith('/api/login') && !path.startsWith('/api/session')) {
-    showGate(false);
+    showGate(false, true);
     throw new ApiError('Sign in again to continue.', 401);
   }
   if (!response.ok) throw new ApiError(data.error || `The bridge answered ${response.status}.`, response.status);
@@ -196,59 +199,43 @@ async function api(method, path, body) {
 }
 
 function uploadControllerFirmware(mac, file, onProgress) {
-  return new Promise((resolve, reject) => {
-    const request = new XMLHttpRequest();
-    request.open('POST', `/api/controllers/${mac}/firmware`);
-    request.setRequestHeader('X-Bridge', '1');
-    request.setRequestHeader('Content-Type', 'application/octet-stream');
-    request.setRequestHeader('X-Firmware-Name', encodeURIComponent(file.name));
-    request.upload.addEventListener('progress', (event) => {
-      if (event.lengthComputable) onProgress(Math.round(event.loaded / event.total * 100));
-    });
-    request.addEventListener('load', () => {
-      let data;
-      try { data = JSON.parse(request.responseText); } catch { data = {}; }
-      if (request.status === 401) {
-        showGate(false);
-        reject(new ApiError('Sign in again to continue.'));
-      } else if (request.status < 200 || request.status >= 300) {
-        reject(new ApiError(data.error || `The bridge answered ${request.status}.`));
-      } else resolve(data);
-    });
-    request.addEventListener('error', () => reject(new ApiError('Cannot reach the bridge. Upload the firmware again when it reconnects.')));
-    request.addEventListener('timeout', () => reject(new ApiError('The upload timed out. Upload the firmware again.')));
-    request.timeout = 120000;
-    request.send(file);
-  });
+  return uploadFirmware(`/api/controllers/${mac}/firmware`, file, onProgress);
 }
 
 async function uploadStockBootstrap(mac, file, publicKey, onProgress) {
   let encodedKey;
   if (publicKey) {
+    const session = sessionGeneration;
     if (publicKey.size > 4096 || publicKey.size === 0) throw new ApiError('The public key must be 1–4096 bytes.');
     const bytes = new Uint8Array(await publicKey.arrayBuffer());
+    if (session !== sessionGeneration) throw new ApiError('Sign in again to continue.', 401);
     let binary = '';
     for (const byte of bytes) binary += String.fromCharCode(byte);
     encodedKey = btoa(binary);
   }
+  return uploadFirmware(`/api/controllers/${mac}/bootstrap`, file, onProgress, encodedKey);
+}
+
+function uploadFirmware(path, file, onProgress, encodedKey) {
+  const session = sessionGeneration;
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
-    request.open('POST', `/api/controllers/${mac}/bootstrap`);
+    request.open('POST', path);
     request.setRequestHeader('X-Bridge', '1');
     request.setRequestHeader('Content-Type', 'application/octet-stream');
     request.setRequestHeader('X-Firmware-Name', encodeURIComponent(file.name));
     if (encodedKey) request.setRequestHeader('X-Public-Key', encodedKey);
     request.upload.addEventListener('progress', (event) => {
-      if (event.lengthComputable) onProgress(Math.round(event.loaded / event.total * 100));
+      if (event.lengthComputable && event.total > 0) onProgress(Math.round(event.loaded / event.total * 100));
     });
     request.addEventListener('load', () => {
       let data;
       try { data = JSON.parse(request.responseText); } catch { data = {}; }
-      if (request.status === 401) {
-        showGate(false);
-        reject(new ApiError('Sign in again to continue.'));
+      if (request.status === 401 || session !== sessionGeneration) {
+        if (session === sessionGeneration) showGate(false, true);
+        reject(new ApiError('Sign in again to continue.', 401));
       } else if (request.status < 200 || request.status >= 300) {
-        reject(new ApiError(data.error || `The bridge answered ${request.status}.`));
+        reject(new ApiError(data.error || `The bridge answered ${request.status}.`, request.status));
       } else resolve(data);
     });
     request.addEventListener('error', () => reject(new ApiError('Cannot reach the bridge. Upload the firmware again when it reconnects.')));
@@ -258,8 +245,15 @@ async function uploadStockBootstrap(mac, file, publicKey, onProgress) {
   });
 }
 
+function setUploadProgress(progress, percent) {
+  const bar = $('.level', progress);
+  bar.setAttribute('aria-valuenow', String(percent));
+  bar.querySelectorAll('i').forEach((segment, i) => segment.classList.toggle('on', i < Math.round(percent / 10)));
+}
+
 let toastTimer;
 function toast(title, text, bad = false) {
+  if ($('#app').hidden) return;
   const box = $('#toast');
   $('#toast-title').textContent = title;
   $('#toast-text').textContent = text || '';
@@ -271,7 +265,6 @@ function toast(title, text, bad = false) {
 
 // --- soft-key bar ---------------------------------------------------------------------------
 // Three slots like the CR100: [left, middle, right]; each { label, run, disabled } or null.
-let softkeyActions = [null, null, null];
 function softkeys(keys) {
   softkeyActions = keys;
   $('#softkeys').hidden = !keys.some(Boolean);
@@ -299,15 +292,43 @@ document.querySelectorAll('#softkeys button').forEach((button, slot) => {
 
 // --- sign-in gate ---------------------------------------------------------------------------
 let gateMode = 'login';
-function showGate(setup) {
+let sessionGeneration = 0;
+let softkeyActions = [null, null, null];
+let readDraft = null, loginDraft = null;
+
+// Only explicitly selected values survive a forced sign-in, in this tab's memory.
+// Never retain forms, passwords, tokens, callback URLs or file inputs in a draft.
+function trackDraft(scope, read) {
+  readDraft = () => {
+    const values = read();
+    return values && { view: current, scope: JSON.stringify(scope(values)), values };
+  };
+  if (!loginDraft || loginDraft.view !== current) return;
+  const saved = loginDraft;
+  loginDraft = null;
+  if (saved.scope !== JSON.stringify(scope(saved.values))) {
+    toast('Settings changed', 'The saved configuration changed while you were signed out. Your earlier draft was not applied.', true);
+    return;
+  }
+  if (confirm('Restore the changes you made before signing in again? Passwords and access tokens are excluded.')) return saved.values;
+}
+
+function showGate(setup, expired = false) {
   gateMode = setup ? 'setup' : 'login';
+  $('#app').hidden = true;
+  ++sessionGeneration;
+  if (expired && dirty && current) loginDraft = readDraft?.();
+  if (!expired) {
+    loginDraft = null;
+    setDirty(false);
+  }
+  readDraft = null;
+  softkeyActions = [null, null, null];
   closeModal?.({ restoreFocus: false });
   clearInterval(pollTimer);
   clearInterval(statusTimer);
   $('#view').replaceChildren();
   current = null;
-  setDirty(false);
-  $('#app').hidden = true;
   $('#status').hidden = true;
   $('#toast').hidden = true;
   $('#gate').hidden = false;
@@ -348,7 +369,8 @@ async function submitGate() {
     return;
   }
   try {
-    await api('POST', gateMode === 'setup' ? '/api/setup' : '/api/login', { password });
+    const session = await api('POST', gateMode === 'setup' ? '/api/setup' : '/api/login', { password });
+    if (session.password_disabled || gateMode === 'setup') loginDraft = null;
     $('#gate-password').value = $('#gate-confirm').value = '';
     $('#gate').hidden = true;
     start();
@@ -377,9 +399,14 @@ function setDirty(value) {
   dirty = value;
   $('#changes').textContent = dirty ? 'Unsaved changes' : '';
 }
-window.addEventListener('beforeunload', (event) => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
+const changedFields = (submitted, saved) => Object.fromEntries(
+  Object.entries(submitted).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(saved[key])));
 
-async function show(name) {
+window.addEventListener('beforeunload', (event) => {
+  if (loginDraft || (dirty && current)) { event.preventDefault(); event.returnValue = ''; }
+});
+
+async function show(name, fresh = false) {
   if (name === 'home-assistant') name = 'source';   // the page's earlier name
   if (name === 'password') name = 'bridge';
   if (!Object.hasOwn(views, name)) name = 'speakers';
@@ -388,6 +415,8 @@ async function show(name) {
     history.replaceState(null, '', '#' + current);
     return;
   }
+  if (loginDraft && loginDraft.view !== name) loginDraft = null;
+  readDraft = null;
   setDirty(false);
   closeModal?.({ restoreFocus: false });
   if (current !== name) {
@@ -409,7 +438,7 @@ async function show(name) {
   main.replaceChildren(stage);
   softkeys([null, null, null]);
   try {
-    await view.open(stage);
+    await view.open(stage, fresh);
   } catch (error) {
     if (token !== viewToken || !stage.isConnected) return;
     if (!$('#gate').hidden) return;   // signed out: the sign-in screen owns the soft keys
@@ -425,7 +454,8 @@ views.speakers = {
     let data = await api('GET', '/api/speakers');
     if (!main.isConnected) return;
     const rows = data.speakers.map((s) => ({ ...s, airplay: Boolean(s.airplay) }));
-    let library = data.library || '';
+    const libraryChoice = info => info.preferred_library || info.library || '';
+    let library = libraryChoice(data);
     const airplayDefaults = (info) => ({
       enabled: !info || !info.settings || info.settings.enabled !== false,
       format: (info && info.settings && info.settings.format) || 'wav',
@@ -453,7 +483,7 @@ views.speakers = {
     const iconSrc = (name) => asset(`/static/room-icons/${encodeURIComponent(name)}.png`);
     // The CR100 sorts rooms by name itself (MainUI compareZPObjsByTitle), so the list does too.
     const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
-    let baseline = saved();
+    let baseline = saved(), saving = false, saveGeneration = 0;
     let filter = 'all', query = '';
     const renderRooms = (shown) => {
       const filters = [['all', 'All rooms', rows.length], ['shown', 'Shown', shown.length], ['hidden', 'Hidden', rows.length - shown.length]];
@@ -522,9 +552,13 @@ views.speakers = {
       const select = $('#library', panel);
       select.append(new Option('Each speaker’s own library', ''));
       sonos.forEach((r) => select.append(new Option(r.name, r.key)));
-      select.value = sonos.some((r) => r.key === library) ? library : '';
+      if (library && !sonos.some(r => r.key === library)) {
+        const name = rows.find(r => r.key === library)?.name || library;
+        select.append(new Option(`${name} (unavailable)`, library));
+      }
+      select.value = library;
       select.addEventListener('change', () => { library = select.value; changed(); });
-      if (rows.length) main.append(panel);
+      if (rows.length || library) main.append(panel);
 
       main.append(el('<h2 class="group-title">AirPlay 2</h2>'));
       const anyAirplay = shown.some((r) => r.airplay);
@@ -659,15 +693,18 @@ views.speakers = {
     };
 
     const startRename = (node, row) => {
-      editInPlace($('.tile .name', node), { value: row.name, label: `Room name for ${row.source_name || row.name}`, maxlength: 30 }, (name) => {
+      const original = row.custom_name;
+      const alias = name => !name || name === row.source_name ? '' : name;
+      const input = editInPlace($('.tile .name', node), { value: row.name, label: `Room name for ${row.source_name || row.name}`, maxlength: 30 }, (name) => {
+        row.custom_name = name === null ? original : alias(name);
         if (name !== null) {
-          row.custom_name = !name || name === row.source_name ? '' : name;
           row.name = row.custom_name || row.source_name || row.name;
           if (!row.custom_icon) row.icon = guessIcon(row.name);
         }
         render();
         focusRow(row, '[aria-label^="Rename"]');
       });
+      input.addEventListener('input', () => { row.custom_name = alias(input.value.trim()); changed(); });
     };
 
     const changed = () => {
@@ -675,13 +712,14 @@ views.speakers = {
       const isDirty = saved() !== baseline;
       setDirty(isDirty);
       softkeys([
-        isDirty ? { label: 'Undo changes', run: async () => { setDirty(false); await show('speakers'); } } : null,
-        isDirty ? null : { label: 'Refresh', run: () => show('speakers') },
-        { label: 'Save changes', disabled: !isDirty, run: save },
+        isDirty ? { label: 'Undo changes', disabled: saving, run: async () => { setDirty(false); await show('speakers'); } } : null,
+        isDirty ? null : { label: 'Refresh', disabled: saving, run: () => show('speakers') },
+        { label: 'Save changes', disabled: saving || !isDirty, run: save },
       ]);
     };
 
     const save = async () => {
+      if (saving) return;
       const parsedMax = parseMaxVolume(maxVolumeRaw);
       if (parsedMax === null) {
         toast('Check AirPlay settings', 'Maximum AirPlay volume must be a whole number between 1 and 100.', true);
@@ -690,33 +728,64 @@ views.speakers = {
       }
       airplaySettings.max_volume = parsedMax;
       maxVolumeRaw = String(parsedMax);
+      $('#airplay-max-volume', main).value = maxVolumeRaw;
       const submitted = saved();
-      const shown = rows.filter((r) => r.shown).sort(byName);
-      const result = await api('PUT', '/api/speakers', {
-        source: data.source,
-        rooms: shown.map((r) => ({ key: r.key, name: r.custom_name, icon: r.custom_icon, airplay: Boolean(r.airplay) })),
-        library: library || null,
-        airplay_settings: airplaySettings,
-      });
-      if (!main.isConnected) return;
-      baseline = submitted;
+      const before = JSON.parse(baseline), after = JSON.parse(submitted);
+      const roomChange = before.library !== library || JSON.stringify(before.rows) !== JSON.stringify(after.rows);
+      const airplay = changedFields(airplaySettings, before.airplaySettings);
+      if (!roomChange && !Object.keys(airplay).length) { changed(); return; }
+      if (roomChange && !data.revision) {
+        toast('Refresh speakers', 'Reload the room list before changing which rooms are shown.', true);
+        return;
+      }
+      ++saveGeneration;
+      saving = true;
       changed();
-      refreshStatus();
-      toast('Saved', result.message);
+      try {
+        const result = roomChange ? await api('PUT', '/api/speakers', {
+          source: data.source, revision: data.revision,
+          rooms: rows.filter(r => r.shown).sort(byName).map(r =>
+            ({ key: r.key, name: r.custom_name, icon: r.custom_icon, airplay: Boolean(r.airplay) })),
+          ...(before.library !== library ? { library: library || null } : {}),
+          ...(Object.keys(airplay).length ? { airplay_settings: airplay } : {}),
+        }) : await api('PUT', '/api/airplay', airplay);
+        if (!main.isConnected) return;
+        if (roomChange) data.revision = result.revision;
+        baseline = submitted;
+        refreshStatus();
+        toast('Saved', result.message);
+      } finally {
+        saving = false;
+        changed();
+      }
     };
 
+    const draft = trackDraft(() => [data.source, data.revision, baseline], () => JSON.parse(saved()));
+    if (draft) {
+      const selected = new Map(draft.rows.map(([key, ...fields]) => [key, fields]));
+      for (const row of rows) {
+        row.shown = selected.has(row.key);
+        if (!row.shown) continue;
+        [row.custom_name, row.custom_icon, row.airplay] = selected.get(row.key);
+        row.name = row.custom_name || row.source_name || row.name;
+        row.icon = row.custom_icon || guessIcon(row.name);
+      }
+      ({ library, airplaySettings, maxVolumeRaw } = draft);
+    }
     render();
     if (!main.isConnected) return;
     let refreshing = false;
     pollTimer = setInterval(async () => {
-      if (refreshing || document.hidden || current !== 'speakers' || !main.isConnected || dirty || main.contains(document.activeElement)) return;
+      if (refreshing || saving || document.hidden || current !== 'speakers' || !main.isConnected || dirty || main.contains(document.activeElement)) return;
+      const generation = saveGeneration;
       refreshing = true;
       try {
         const fresh = await api('GET', '/api/speakers');
-        if (current !== 'speakers' || !main.isConnected || dirty || main.contains(document.activeElement) || JSON.stringify(fresh) === JSON.stringify(data)) return;
+        if (generation !== saveGeneration || current !== 'speakers' || !main.isConnected || dirty ||
+            main.contains(document.activeElement) || JSON.stringify(fresh) === JSON.stringify(data)) return;
         data = fresh;
         rows.splice(0, rows.length, ...data.speakers.map((speaker) => ({ ...speaker, airplay: Boolean(speaker.airplay) })));
-        library = data.library || '';
+        library = libraryChoice(data);
         airplaySettings = airplayDefaults(data.airplay);
         maxVolumeRaw = String(airplaySettings.max_volume);
         baseline = saved();
@@ -766,7 +835,8 @@ views.controllers = {
     const firmwarePanels = new Map();
     const bootstrapPanels = new Map();
     const openLogs = new Set();
-    let renaming = false;
+    let roster, maxNameLength;
+    let renaming = false, renameDraft = null, roomsDraft = null, roomsScope = null;
     let importing = false;
     let reconnectPending = 0;
     let controllerDialogOpen = false;
@@ -792,6 +862,7 @@ views.controllers = {
     };
 
     const render = (data) => {
+      roster = data;
       main.innerHTML = '';
       main.append(el('<section class="panel smart-device-status" hidden></section>'));
       updateDevicesStatus(data);
@@ -817,6 +888,7 @@ views.controllers = {
         <button type="button" class="inline-button" id="pair-controller" ${!pairing.available || pairing.running ? 'disabled' : ''}>${pairing.running ? 'Pairing…' : ICONS.plus + (data.controllers.length ? 'Add controller' : 'Pair controller')}</button>
       </div>`));
       if (pairState) main.append(el(`<p role="status" class="pair-status ${pairState[0]}">${pairState[1]}</p>`));
+      maxNameLength = data.max_name_length;
       data.controllers.forEach((c) => main.append(card(c, { pairingRunning, last })));
 
       main.append(el(`<h2 class="group-title">Pairing settings</h2>`), el(`<section class="popup pairing">
@@ -978,13 +1050,18 @@ views.controllers = {
         finally { trigger.disabled = false; }
       });
       $('.choose-rooms', node).addEventListener('click', async (event) => {
+        if (controllerDialogOpen) return;
         const trigger = event.currentTarget;
         trigger.disabled = true;
+        controllerDialogOpen = true;
         try {
           const data = await api('GET', `/api/controllers/${c.mac}/components`);
-          if (main.isConnected) chooseRooms(data, trigger);
+          if (data.controller.mac !== c.mac) throw new Error('The controller changed. Choose it again.');
+          if (trigger.isConnected) chooseRooms(data, trigger);
+        } catch (error) {
+          controllerDialogOpen = false;
+          toast('Room selection unavailable', error.message, true);
         }
-        catch (error) { toast('Room selection unavailable', error.message, true); }
         finally { trigger.disabled = false; }
       });
       $('.reconnect', node).addEventListener('change', async ({ currentTarget: input }) => {
@@ -1031,15 +1108,27 @@ views.controllers = {
 
     // Rename in place, as the Speakers page does, instead of a browser prompt.
     const startRename = (node, c) => {
+      if (renaming) return;
       renaming = true;
-      editInPlace($('.tile .name', node), { value: c.name, label: `Name for ${c.name}`, maxlength: 40 }, async (value) => {
+      const options = { value: c.name, label: `Name for ${c.name}`, maxlength: 30 };
+      if (maxNameLength) options.maxlength = maxNameLength;
+      const input = editInPlace($('.tile .name', node), options, async (value) => {
         if (value) {
+          input.disabled = true;
           try { await api('PUT', `/api/controllers/${c.mac}`, { name: value }); toast('Renamed', `This controller is now ${value}.`); }
           catch (error) { toast('Not renamed', error.message, true); }
         }
+        if (!main.isConnected) return;
         renaming = false;
+        renameDraft = null;
+        setDirty(!!roomsDraft);
         await refresh();
         main.querySelector(`.controller[data-mac="${c.mac}"] .rename-controller`)?.focus();
+      });
+      if (renameDraft) input.value = renameDraft.name;
+      input.addEventListener('input', () => {
+        renameDraft = input.value === c.name ? null : { mac: c.mac, name: input.value };
+        setDirty(!!renameDraft);
       });
     };
 
@@ -1068,11 +1157,6 @@ views.controllers = {
       const offerButton = $('.firmware-offer', node), cancel = $('.firmware-cancel', node);
       const showPrompt = $('.firmware-prompt', node);
       const progress = $('.firmware-progress', node), status = $('.firmware-status', node), error = $('.firmware-error', node);
-      const setProgress = (percent) => {
-        const bar = $('.level', progress);
-        bar.setAttribute('aria-valuenow', String(percent));
-        bar.querySelectorAll('i').forEach((segment, i) => segment.classList.toggle('on', i < Math.round(percent / 10)));
-      };
       let firmware = {}, currentVersion = controller.firmware, currentIdentity = controller.firmware_identity;
       let latestCatalog = controller.default_cfw || { available: false };
       let busy = false, notice = '', failure = '';
@@ -1090,7 +1174,12 @@ views.controllers = {
       const update = function (fresh, current, identity, canPrompt, freshCatalog) {
         if (arguments.length > 3) promptReady = canPrompt;
         if (arguments.length > 4 && freshCatalog) latestCatalog = freshCatalog;
-        if (fresh) firmware = fresh;
+        if (fresh) {
+          if (['selection_id', 'sha256', 'version', 'status', 'phase'].some(key => fresh[key] !== firmware[key])) {
+            notice = failure = '';
+          }
+          firmware = fresh;
+        }
         if (arguments.length > 1) currentVersion = current || '';
         if (arguments.length > 2) currentIdentity = identity;
         const state = firmware.status || 'none';
@@ -1143,77 +1232,86 @@ views.controllers = {
         bridgePackage.hidden = !controller.bridge_firmware_available;
         bridgePackage.disabled = busy || inProgress;
         offerButton.hidden = firmware.requires_upload || !['staged', 'ready'].includes(state);
-        offerButton.disabled = busy;
+        const needsReview = !firmware.selection_id || !firmware.sha256;
+        offerButton.disabled = busy || needsReview;
         showPrompt.hidden = state !== 'armed' || !promptReady;
-        showPrompt.disabled = busy;
+        showPrompt.disabled = busy || needsReview;
         cancel.hidden = !['staged', 'ready', 'armed', 'downloading'].includes(state);
-        cancel.disabled = busy;
+        cancel.disabled = busy || needsReview;
         cancel.textContent = { armed: 'Cancel update', downloading: 'Cancel tracking' }[state] || 'Discard';
         bootstrap.node.hidden = bootstrap.hidden() || (active && bootstrap.idle());
         $('.firmware-state', node).hidden = !(busy || status.textContent || error.textContent);
       };
       const perform = async (message, operation) => {
+        if (busy) return;
+        refresh.pending = null;
         busy = true; notice = ''; failure = ''; status.textContent = message; update();
         try {
           const result = await operation();
-          firmware = result.firmware;
-          currentVersion = result.current_version || '';
-          currentIdentity = result.firmware_identity;
-          promptReady = result.update_prompt_ready;
-          if (result.default_cfw) latestCatalog = result.default_cfw;
-          return true;
+          if (!main.isConnected) return;
+          update(result.firmware, result.current_version, result.firmware_identity, result.update_prompt_ready, result.default_cfw);
+          return result.firmware;
         } catch (problem) {
           failure = problem.message;
-          return false;
         } finally {
           busy = false; progress.hidden = true; update();
         }
       };
+      const selection = ({ selection_id, sha256 }) => ({ selection_id, sha256 });
       // Offer what was just uploaded. Unsigned firmware, or custom firmware for a CR100 that
       // still looks stock, asks first; declining discards the upload.
-      const offer = async () => {
+      const offer = async (reviewed) => {
+        if (busy || !reviewed?.selection_id || !reviewed.sha256 || !['staged', 'ready'].includes(reviewed.status)) return;
+        const target = selection(reviewed);
         const reasons = [];
-        if (firmware.signature_valid === false) reasons.push(firmware.signature_warning ||
+        if (reviewed.signature_valid === false) reasons.push(reviewed.signature_warning ||
           'The bridge cannot verify this file as Sonos firmware or a known custom release.');
-        if (kindOf(firmware) === 'custom' && currentIdentity?.classification === 'stock') reasons.push(
+        if (kindOf(reviewed) === 'custom' && currentIdentity?.classification === 'stock') reasons.push(
           'This CR100 looks like stock firmware, which only accepts Sonos-signed updates. For a first custom install, use Install custom firmware instead.');
-        if (reasons.length && !confirm(`${reasons.join('\n\n')}\n\nOffer ${labelOf(firmware)} to ${controller.name} anyway?`)) {
-          if (await perform('Discarding the upload…', () => api('POST', endpoint + '/cancel', {}))) {
+        if (reasons.length && !confirm(`${reasons.join('\n\n')}\n\nOffer ${labelOf(reviewed)} to ${controller.name} anyway?`)) {
+          const discarded = await perform('Discarding the upload…', () => api('POST', endpoint + '/cancel', target));
+          if (discarded?.status === 'cancelled') {
             notice = 'Not offered. The upload was discarded.'; update();
           }
           return;
         }
         await perform('Offering the update to the controller…', () => api('POST', endpoint + '/install',
-          { force: false, sha256: firmware.sha256, allow_unverified: firmware.signature_valid === false }));
+          { ...target, force: false, allow_unverified: reviewed.signature_valid === false }));
       };
       input.addEventListener('change', async () => {
         const file = input.files[0];
         input.value = '';
         if (!file || busy) return;
         if (file.size > 16 * 1024 * 1024) { notice = ''; failure = 'Firmware files must be at most 16 MiB.'; update(); return; }
-        progress.hidden = false; setProgress(0);
+        progress.hidden = false; setUploadProgress(progress, 0);
         const uploaded = await perform('Uploading firmware…', () => uploadControllerFirmware(controller.mac, file, (percent) => {
-          setProgress(percent);
+          setUploadProgress(progress, percent);
           status.textContent = percent === 100 ? 'Checking the firmware signature and version…' : `Uploading firmware… ${percent}%`;
         }));
-        if (uploaded && !firmware.withdrawal_warning) await offer();
+        if (uploaded && !uploaded.withdrawal_warning) await offer(uploaded);
       });
       latestButton.addEventListener('click', async () => {
         const label = latestCatalog?.cfw_release || 'latest firmware';
         const verb = latestCatalog?.cached ? `Staging ${label}…` : `Downloading and verifying ${label}…`;
-        if (await perform(verb, () => api('POST', endpoint + '/latest', {})) && !firmware.withdrawal_warning) await offer();
+        const staged = await perform(verb, () => api('POST', endpoint + '/latest', {}));
+        if (staged && !staged.withdrawal_warning) await offer(staged);
       });
       bridgePackage.addEventListener('click', async () => {
-        if (await perform('Checking the firmware on the bridge…', () => api('POST', endpoint + '/bridge-package', {})) && !firmware.withdrawal_warning) await offer();
+        const staged = await perform('Checking the firmware on the bridge…', () => api('POST', endpoint + '/bridge-package', {}));
+        if (staged && !staged.withdrawal_warning) await offer(staged);
       });
-      offerButton.addEventListener('click', () => offer());
+      offerButton.addEventListener('click', () => offer(firmware));
       showPrompt.addEventListener('click', async () => {
-        if (await perform('Opening the update prompt…', () => api('POST', endpoint + '/prompt',
-          { sha256: firmware.sha256 }))) {
+        const target = selection(firmware);
+        const result = await perform('Opening the update prompt…', () => api('POST', endpoint + '/prompt', target));
+        if (result?.status === 'armed' && result.selection_id === target.selection_id && result.sha256 === target.sha256) {
           notice = 'Update prompt opened on the CR100.'; update();
         }
       });
-      cancel.addEventListener('click', () => perform('Cancelling…', () => api('POST', endpoint + '/cancel', {})));
+      cancel.addEventListener('click', () => {
+        const target = selection(firmware);
+        return perform('Cancelling…', () => api('POST', endpoint + '/cancel', target));
+      });
       return { node, update, isBusy: () => busy };
     };
 
@@ -1320,11 +1418,6 @@ views.controllers = {
             art: 'rooms', caption: 'On your CR100 · Rooms' };
         }
       };
-      const setProgress = (percent) => {
-        const bar = $('.level', progress);
-        bar.setAttribute('aria-valuenow', String(percent));
-        bar.querySelectorAll('i').forEach((segment, i) => segment.classList.toggle('on', i < Math.round(percent / 10)));
-      };
       const update = (fresh, fetchError, freshIdentity, freshDefault) => {
         if (fresh) {
           if (fresh.status !== snapshot.status) notice = '';
@@ -1422,6 +1515,7 @@ views.controllers = {
           BOOTSTRAP_LABELS[state] || '';
       };
       const perform = async (message, operation) => {
+        refresh.pending = null;
         busy = true; notice = ''; error.textContent = ''; status.textContent = message; update();
         try {
           const result = await operation();
@@ -1463,9 +1557,9 @@ views.controllers = {
         if (publicKey && (!publicKey.name.toLowerCase().endsWith('.pub') || !publicKey.size || publicKey.size > 4096)) {
           error.textContent = 'Choose a nonempty .pub public key of at most 4096 bytes.'; return;
         }
-        progress.hidden = false; setProgress(0);
+        progress.hidden = false; setUploadProgress(progress, 0);
         const ok = await perform('Uploading custom firmware…', () => uploadStockBootstrap(controller.mac, file, publicKey, (percent) => {
-          setProgress(percent); status.textContent = `Uploading custom firmware… ${percent}%`;
+          setUploadProgress(progress, percent); status.textContent = `Uploading custom firmware… ${percent}%`;
         }));
         if (ok) {
           packageInput.value = ''; keyInput.value = ''; replacing = false;
@@ -1556,9 +1650,17 @@ views.controllers = {
       $('.remote-close', overlay).addEventListener('click', () => modal.close());
     };
 
-    const chooseRooms = (data, trigger) => {
-      let inherit = data.visible_components == null;
-      const selected = new Set(data.visible_components ?? data.components.filter((item) => item.enabled).map((item) => item.key));
+    const selectionKey = selection => JSON.stringify(selection == null ? null : [...selection].sort());
+    const roomConfig = (data, selection) => [
+      data.controller.mac, selectionKey(selection), data.components.map(item => [item.key, item.enabled]).sort(),
+    ];
+    const chooseRooms = (data, trigger, draft = null) => {
+      const mac = data.controller.mac;
+      let baseline = selectionKey(data.visible_components);
+      roomsScope = roomConfig(data, data.visible_components);
+      let inherit = draft ? draft.inherit : data.visible_components == null;
+      const selected = new Set(draft?.selected ?? data.visible_components ?? data.components.filter((item) => item.enabled).map((item) => item.key));
+      const selection = () => inherit ? null : [...selected];
       const overlay = el(`<div class="picker" role="dialog" aria-modal="true" aria-labelledby="rooms-shown-title">
         <form class="popup controller-component-picker"><h2 id="rooms-shown-title">Rooms shown on ${escapeHtml(data.controller.name)}</h2>
           <p><a href="#speakers">Manage available speakers</a></p>
@@ -1598,54 +1700,105 @@ views.controllers = {
           input.checked = inherit ? item.enabled : selected.has(item.key);
           input.disabled = inherit || (!item.enabled && !selected.has(item.key));
         }
+        roomsDraft = selectionKey(selection()) === baseline ? null : { mac, inherit, selected: [...selected] };
+        setDirty(!!roomsDraft || !!renameDraft);
       };
       $('.room-visibility-modes', overlay).addEventListener('change', (event) => { inherit = event.target.value === 'all'; update(); });
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
         const save = $('button[type="submit"]', form);
+        if (save.disabled) return;
+        const submitted = selection();
         save.disabled = true; status.textContent = 'Saving…';
         try {
-          const result = await api('PUT', `/api/controllers/${data.controller.mac}/components`,
-            { visible_components: inherit ? null : [...selected] });
+          const result = await api('PUT', `/api/controllers/${mac}/components`, { visible_components: submitted });
+          if (!overlay.isConnected) return;
+          if (result.controller && result.controller.mac !== mac) throw new Error('The controller changed. Review the rooms again.');
+          baseline = selectionKey(submitted);
+          roomsScope = roomConfig(data, submitted);
+          update();
+          if (roomsDraft) {
+            status.textContent = 'Selection saved. Save again to apply your newer changes.';
+            save.disabled = false;
+            return;
+          }
           modal.close(); toast('Room selection saved', result.message); await refresh();
         } catch (error) { status.textContent = error.message; save.disabled = false; }
       });
       update();
       controllerDialogOpen = true;
-      const modal = openModal(overlay, trigger, $('input[name="room-visibility"]:checked', overlay), () => { controllerDialogOpen = false; });
+      const modal = openModal(overlay, trigger, $('input[name="room-visibility"]:checked', overlay), () => {
+        controllerDialogOpen = false;
+        roomsDraft = null;
+        setDirty(!!renameDraft);
+      });
       $('a[href="#speakers"]', overlay).addEventListener('click', (event) => {
         if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) modal.close({ restoreFocus: false });
       });
     };
 
     const refresh = async (passive = false) => {
-      const data = await api('GET', '/api/controllers');
-      const updates = data.controllers.length ? await api('GET', '/api/updates').catch(() => undefined) : undefined;
-      if (current !== 'controllers') return;
-      for (const controller of data.controllers) controller.update = updates
-        ? updates.controllers?.[controller.mac] || { status: 'none' } : undefined;
-      await Promise.all(data.controllers.map(async (controller) => {
-        try {
-          const result = await api('GET', `/api/controllers/${controller.mac}/bootstrap`);
-          controller.bootstrap = result.bootstrap;
-          controller.default_cfw = result.default_cfw;
-          controller.firmware_identity = result.firmware_identity || controller.firmware_identity;
+      // Manual refreshes supersede polls. A firmware operation also invalidates any older read.
+      if ((passive && refresh.pending) || [...firmwarePanels.values(), ...bootstrapPanels.values()].some(panel => panel.isBusy())) return;
+      const request = refresh.pending = {};
+      const stale = () => refresh.pending !== request || !main.isConnected || current !== 'controllers';
+      try {
+        const data = await api('GET', '/api/controllers');
+        if (stale()) return;
+        const updates = data.controllers.length ? await api('GET', '/api/updates').catch(() => undefined) : undefined;
+        if (stale()) return;
+        for (const controller of data.controllers) controller.update = updates
+          ? updates.controllers?.[controller.mac] || { status: 'none' } : undefined;
+        await Promise.all(data.controllers.map(async (controller) => {
+          try {
+            const result = await api('GET', `/api/controllers/${controller.mac}/bootstrap`);
+            controller.bootstrap = result.bootstrap;
+            controller.default_cfw = result.default_cfw;
+            controller.firmware_identity = result.firmware_identity || controller.firmware_identity;
+          }
+          catch (error) { controller.bootstrap_error = error.message; }
+        }));
+        if (stale()) return;
+        const interacting = passive && (reconnectPending || main.querySelector(':focus-visible') || importing ||
+          document.activeElement?.id === 'pairing-import' || document.activeElement?.id === 'radio-channel' ||
+          document.activeElement?.closest('.firmware-entry') || [...bootstrapPanels.values()].some(panel => panel.isOpen()));
+        if (interacting || renaming || controllerDialogOpen) {
+          for (const controller of data.controllers) {
+            bootstrapPanels.get(controller.mac)?.update(controller.bootstrap, controller.bootstrap_error, controller.firmware_identity, controller.default_cfw);
+            firmwarePanels.get(controller.mac)?.update(controller.update, controller.firmware, controller.firmware_identity, controller.update_prompt_ready, controller.default_cfw);
+          }
+          updateDevicesStatus(data);
+          return;
         }
-        catch (error) { controller.bootstrap_error = error.message; }
-      }));
-      if (!main.isConnected) return;
-      if (passive && (reconnectPending || main.querySelector(':focus-visible') || renaming || importing || controllerDialogOpen || document.activeElement?.id === 'pairing-import' || document.activeElement?.id === 'radio-channel' || document.activeElement?.closest('.firmware-entry') || [...firmwarePanels.values()].some((panel) => panel.isBusy()) || [...bootstrapPanels.values()].some((panel) => panel.isBusy() || panel.isOpen()))) {
-        for (const controller of data.controllers) {
-          bootstrapPanels.get(controller.mac)?.update(controller.bootstrap, controller.bootstrap_error, controller.firmware_identity, controller.default_cfw);
-          firmwarePanels.get(controller.mac)?.update(controller.update, controller.firmware, controller.firmware_identity, controller.update_prompt_ready, controller.default_cfw);
-        }
-        updateDevicesStatus(data);
-        return;
+        render(data);
+      } finally {
+        if (refresh.pending === request) refresh.pending = null;
       }
-      render(data);
     };
     await refresh();
     if (!main.isConnected) return;
+    const pending = loginDraft?.view === 'controllers' ? loginDraft.values : null;
+    const controller = roster.controllers.find(c => c.mac === pending?.mac);
+    let components;
+    if (controller && pending.selected) {
+      main.inert = true;
+      try { components = await api('GET', `/api/controllers/${controller.mac}/components`); }
+      finally { main.inert = false; }
+      if (!main.isConnected) return;
+      roomsScope = roomConfig(components, components.visible_components);
+    }
+    const draft = trackDraft(({ mac, selected }) => [
+      roster.household, roster.controllers.find(c => c.mac === mac)?.name, selected ? roomsScope : maxNameLength,
+    ], () => roomsDraft || renameDraft);
+    if (draft && controller) {
+      const node = main.querySelector(`.controller[data-mac="${controller.mac}"]`);
+      if (draft.selected) chooseRooms(components, $('.choose-rooms', node), draft);
+      else {
+        renameDraft = draft;
+        startRename(node, controller);
+        setDirty(true);
+      }
+    }
     softkeys([{ label: 'Refresh', run: refresh }, null, null]);
     pollTimer = setInterval(() => { if (!document.hidden && current === 'controllers' && main.isConnected) refresh(true).catch(() => {}); }, 3000);
   },
@@ -1713,13 +1866,15 @@ function loadRuffle() {
 }
 
 // One player per visible screen. Removing the custom element disconnects its WASM runtime.
-let previewFetchPromise = null;
+let previewFetchPromises = new Map();
 function fetchPreviewFirmware(mac) {
-  if (!previewFetchPromise) {
-    previewFetchPromise = api('POST', '/api/spotify/preview/' + encodeURIComponent(mac) + '/fetch', {})
-      .finally(() => { previewFetchPromise = null; });
+  const pending = previewFetchPromises;
+  if (!pending.has(mac)) {
+    const request = api('POST', '/api/spotify/preview/' + encodeURIComponent(mac) + '/fetch', {})
+      .finally(() => pending.delete(mac));
+    pending.set(mac, request);
   }
-  return previewFetchPromise;
+  return pending.get(mac);
 }
 
 function controllerPreview(drawing, virtual = false) {
@@ -1995,7 +2150,7 @@ async function openControllerPreview() {
   }
 }
 
-async function spotifyMenuEditor(main, onDirty, onConnectionStatus = () => {}, serviceName = () => 'Spotify') {
+async function spotifyMenuEditor(main, onDirty, onConnectionStatus = () => {}, serviceName = () => 'Spotify', draft = null) {
   const box = el(`<section class="popup spotify-menu-editor">
     <label class="field"><span>Controller</span><select class="sp-controller" aria-label="Controller to edit"></select></label>
     <p class="hint">Each controller has its own menu. A locked entry stays visible and shows an administrator message when opened; the lock covers everything inside it.</p>
@@ -2033,6 +2188,8 @@ async function spotifyMenuEditor(main, onDirty, onConnectionStatus = () => {}, s
   const select = $('.sp-controller', box), list = $('.sp-menu-list', box), saveButton = $('.sp-menu-save', box);
   const addControls = $('.sp-add-controls', box), menuStatus = $('.sp-menu-status', box);
   let items = [], baseline = '[]', activeMac = '', generation = 0, library = { folders: [], playlists: [] };
+  let loading = false, saving = false;
+  const ready = () => !loading && activeMac && activeMac === select.value && box.isConnected;
   let folderTreeSignature = null, folderRequest = 0, folderAction = false, selected = 0;
   const editorItems = rows => {
     const search = rows.find(item => item.id === 'search');
@@ -2058,14 +2215,18 @@ async function spotifyMenuEditor(main, onDirty, onConnectionStatus = () => {}, s
     }
   });
   const changed = () => {
-    const value = JSON.stringify(items) !== baseline;
-    saveButton.disabled = !activeMac || !value;
-    menuStatus.textContent = value ? 'Unsaved changes' : '';
-    showPreview();
-    if (box.isConnected) onDirty(value);
+    const serialized = JSON.stringify(items);
+    const edited = serialized !== baseline;
+    saveButton.disabled = !ready() || saving || !edited;
+    addControls.hidden = !ready();
+    $('.sp-folder-tree', folders).inert = !ready();
+    preview.node.hidden = loading;
+    menuStatus.textContent = loading ? 'Loading menu…' : saving ? 'Saving menu…' : edited ? 'Unsaved changes' : '';
+    if (!loading) showPreview();
+    if (box.isConnected) onDirty(edited ? { mac: activeMac, baseline, items: serialized } : null, loading || saving);
   };
   const add = (kind, target, name) => {
-    if (!activeMac) return;
+    if (!ready()) return;
     if (items.length >= 64) { $('.sp-add-error', box).textContent = 'Keep this menu to 64 entries.'; return; }
     items.push({ id: `entry_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`,
       kind, target, label: String(name || 'Spotify item').slice(0, 80), locked: false });
@@ -2114,49 +2275,80 @@ async function spotifyMenuEditor(main, onDirty, onConnectionStatus = () => {}, s
   };
   const loadController = async mac => {
     const version = ++generation;
-    saveButton.disabled = true;
-    const result = await api('GET', '/api/spotify/menu/' + encodeURIComponent(mac));
-    if (version !== generation) return;
-    activeMac = mac; items = editorItems(result.items); baseline = JSON.stringify(items); selected = 0;
-    renderItems(); changed(); addControls.hidden = false;
-    livePreview.load(mac);
+    loading = true;
+    list.replaceChildren();
+    $('.sp-add-link', box).disabled = false;
+    $('.sp-add-error', box).textContent = '';
+    changed();
+    try {
+      const result = await api('GET', '/api/spotify/menu/' + encodeURIComponent(mac));
+      if (version !== generation || !box.isConnected || select.value !== mac) return;
+      if (result.controller && result.controller.mac !== mac) throw new Error('The controller changed. Choose it again.');
+      activeMac = mac; items = editorItems(result.items); baseline = JSON.stringify(items); selected = 0;
+      if (draft) {
+        if (draft.mac === mac && draft.baseline === baseline) items = JSON.parse(draft.items);
+        else toast('Menu changed', 'The earlier menu draft no longer matches this controller.', true);
+        draft = null;
+      }
+      livePreview.load(mac);
+    } catch (error) {
+      if (version !== generation || !box.isConnected) return;
+      select.value = activeMac;
+      toast('Menu not loaded', error.message, true);
+    } finally {
+      if (version === generation && box.isConnected) {
+        loading = false;
+        renderItems(); changed();
+      }
+    }
   };
   select.addEventListener('change', async () => {
     const mac = select.value;
-    if (JSON.stringify(items) !== baseline && !confirm('Discard this controller’s unsaved menu changes?')) { select.value = activeMac; return; }
-    try { await loadController(mac); } catch (error) { select.value = activeMac; toast('Menu not loaded', error.message, true); }
+    if (saving || (!loading && JSON.stringify(items) !== baseline && !confirm('Discard this controller’s unsaved menu changes?'))) {
+      select.value = activeMac; return;
+    }
+    await loadController(mac);
   });
   const save = async () => {
-    if (!activeMac || JSON.stringify(items) === baseline) return null;
-    const version = generation, submitted = JSON.stringify(items);
-    const result = await api('PUT', '/api/spotify/menu/' + encodeURIComponent(activeMac), { items });
-    if (version !== generation || !box.isConnected) return result;
-    const stored = editorItems(result.items);
-    baseline = JSON.stringify(stored);
-    if (JSON.stringify(items) === submitted) { items = stored; renderItems(); }
+    if (!ready() || saving || JSON.stringify(items) === baseline) return null;
+    const version = generation, mac = activeMac, submitted = JSON.stringify(items);
+    const currentDraft = () => version === generation && activeMac === mac && ready();
+    saving = select.disabled = true;
     changed();
-    menuStatus.textContent = result.message;
-    return result;
+    try {
+      const result = await api('PUT', '/api/spotify/menu/' + encodeURIComponent(mac), { items: JSON.parse(submitted) });
+      if (!currentDraft()) return null;
+      if (result.controller && result.controller.mac !== mac) throw new Error('The controller changed. Review the menu again.');
+      const stored = editorItems(result.items);
+      baseline = JSON.stringify(stored);
+      if (JSON.stringify(items) === submitted) { items = stored; renderItems(); }
+      return result;
+    } catch (error) {
+      if (currentDraft()) throw error;
+      return null;
+    } finally {
+      saving = select.disabled = false;
+      if (currentDraft()) changed();
+    }
   };
   saveButton.addEventListener('click', async () => {
-    saveButton.disabled = true;
     try { const result = await save(); if (result) toast('Menu saved', result.message); }
     catch (error) { toast('Menu not saved', error.message, true); }
-    finally { saveButton.disabled = !activeMac || JSON.stringify(items) === baseline; }
   });
   $('.sp-add-playlist', box).addEventListener('click', () => {
     const choice = $('.sp-playlist', box).value, item = library.playlists.find(p => p.uri === choice);
     if (item) add('spotify', item.uri, item.name);
   });
   $('.sp-add-link', box).addEventListener('click', async event => {
+    if (!ready()) return;
     const button = event.currentTarget; button.disabled = true; $('.sp-add-error', box).textContent = '';
     const version = generation;
     try {
       const result = await api('POST', '/api/spotify/resolve', { uri: $('.sp-link', box).value.trim() });
       if (version !== generation || !box.isConnected) return;
       add('spotify', result.uri, result.name); $('.sp-link', box).value = '';
-    } catch (error) { $('.sp-add-error', box).textContent = error.message; }
-    finally { button.disabled = false; }
+    } catch (error) { if (version === generation && box.isConnected) $('.sp-add-error', box).textContent = error.message; }
+    finally { if (version === generation) button.disabled = false; }
   });
   $('.sp-link', box).addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); $('.sp-add-link', box).click(); } });
   const renderFolders = () => {
@@ -2233,6 +2425,7 @@ async function spotifyMenuEditor(main, onDirty, onConnectionStatus = () => {}, s
   try {
     const data = await api('GET', '/api/controllers');
     for (const controller of data.controllers || []) { const option = document.createElement('option'); option.value = controller.mac; option.textContent = controller.name; select.append(option); }
+    if (draft && data.controllers.some(c => c.mac === draft.mac)) select.value = draft.mac;
     if (select.options.length) await loadController(select.value);
     else { select.disabled = true; menuStatus.textContent = 'Pair a controller before editing its menu.'; showPreview(); }
   } catch (error) { menuStatus.textContent = error.message; }
@@ -2261,7 +2454,7 @@ views.spotify = {
   async open(main) {
     const data = await api('GET', '/api/spotify');
     if (!main.isConnected) return;
-    let menuDirty = false, menuEditor = null, playbackConnected = !!data.autoplay_connected;
+    let menuDraft = null, menuBusy = false, menuEditor = null, playbackConnected = !!data.autoplay_connected;
     let selectedMode = data.mode === 'sonos' ? 'sonos' : 'bridge';
     main.innerHTML = '';
     main.append(el('<p class="lede">Spotify Premium is required. Choose whether the bridge manages Spotify directly or forwards it from your Sonos household.</p>'));
@@ -2313,7 +2506,7 @@ views.spotify = {
       try {
         const result = await api('POST', '/api/spotify/finish', { address: $('#sp-address', signIn).value });
         toast('Signed in', result.message);
-        if (main.isConnected) show('spotify');
+        if (main.isConnected && !dirty) show('spotify');
       } catch (error) { $('#sp-error', signIn).textContent = error.message; }
     });
 
@@ -2380,19 +2573,57 @@ views.spotify = {
     const values = () => ({ mode: selectedMode, enabled: $('#sp-enabled', form).checked,
       name: $('#sp-name', form).value.trim(), client_id: clientId.value.trim(),
       autoplay: $('#sp-autoplay', playback).checked });
-    const baseline = JSON.stringify(values());
-    const hasMenuChanges = () => selectedMode === 'bridge' && menuDirty;
+    let baseline = values(), saving = false;
+    const hasMenuChanges = () => selectedMode === 'bridge' && !!menuDraft;
+    const settingsDirty = () => Object.keys(changedFields(values(), baseline)).length > 0;
+    const publicSettings = ({ mode, enabled, name, autoplay }) => ({ mode, enabled, name, autoplay });
+    const draft = trackDraft(() => [data.account_revision, data.authorized, publicSettings(baseline)], () => {
+      if (data.authorized && !data.account_revision) return null;
+      const settings = publicSettings(values());
+      const menu = hasMenuChanges() ? menuDraft : null;
+      return menu || Object.keys(changedFields(settings, baseline)).length ? { settings, menu } : null;
+    });
+    if (draft) {
+      selectedMode = draft.settings.mode;
+      $(`input[value="${selectedMode}"]`, modeBox).checked = true;
+      $('#sp-enabled', form).checked = draft.settings.enabled;
+      $('#sp-name', form).value = draft.settings.name;
+      $('#sp-autoplay', playback).checked = draft.settings.autoplay;
+      syncModeVisibility();
+    }
+    const save = async () => {
+      if (saving || menuBusy || (hasMenuChanges() && !menuEditor)) return;
+      // Capture both parts before the menu request. The settings stay editable while it saves.
+      const submitted = values(), changes = changedFields(submitted, baseline);
+      const saveMenu = hasMenuChanges();
+      saving = true;
+      update();
+      try {
+        let result = saveMenu ? await menuEditor.save() : null;
+        if (!main.isConnected || (saveMenu && !result)) return;
+        if (Object.keys(changes).length) {
+          result = await api('PUT', '/api/spotify', changes);
+          if (!main.isConnected) return;
+          baseline = submitted;
+        }
+        toast('Saved', result?.message);
+        if (!settingsDirty() && !hasMenuChanges() && !menuBusy) show('spotify');
+      } finally {
+        saving = false;
+        update();
+      }
+    };
     const update = () => {
       if (!main.isConnected) return;
-      const isDirty = JSON.stringify(values()) !== baseline;
+      const isDirty = settingsDirty();
       const effMenuDirty = hasMenuChanges();
       setDirty(isDirty || effMenuDirty);
       const leftKey = selectedMode === 'sonos' ? null : (
         data.authorized
-          ? { label: 'Sign out', run: async () => {
+          ? { label: 'Sign out', disabled: saving || menuBusy || isDirty || effMenuDirty, run: async () => {
               if (!confirm('Sign the bridge out of Spotify? Spotify disappears from the controller until you sign in again.')) return;
-              const result = await api('POST', '/api/spotify/sign-out'); toast('Signed out', result.message); if (main.isConnected) show('spotify'); } }
-          : { label: 'Sign in to Spotify', disabled: !data.client_id || isDirty, run: async () => {
+              const result = await api('POST', '/api/spotify/sign-out'); toast('Signed out', result.message); if (main.isConnected && !dirty) show('spotify'); } }
+          : { label: 'Sign in to Spotify', disabled: !data.client_id || isDirty || saving || menuBusy, run: async () => {
               const tab = window.open('about:blank', '_blank');
               const { url } = await api('POST', '/api/spotify/sign-in');
               if (tab) { tab.opener = null; tab.location = url; } else { location.assign(url); }
@@ -2401,12 +2632,7 @@ views.spotify = {
       softkeys([
         leftKey,
         null,
-        { label: 'Save changes', disabled: (!isDirty && !effMenuDirty) || (effMenuDirty && !menuEditor), run: async () => {
-            let result = effMenuDirty ? await menuEditor.save() : null;
-            if (!main.isConnected || hasMenuChanges()) return;
-            if (isDirty) result = await api('PUT', '/api/spotify', values());
-            if (!main.isConnected || hasMenuChanges()) return;
-            setDirty(false); toast('Saved', result?.message); show('spotify'); } },
+        { label: 'Save changes', disabled: saving || menuBusy || (!isDirty && !effMenuDirty) || (effMenuDirty && !menuEditor), run: save },
       ]);
     };
     let loadingMenu = false;
@@ -2414,15 +2640,15 @@ views.spotify = {
       if (selectedMode !== 'bridge' || menuEditor || loadingMenu) return;
       loadingMenu = true;
       try {
-        menuEditor = await spotifyMenuEditor(menuHost, value => {
-          if (current === 'spotify' && form.isConnected) { menuDirty = value; update(); }
-        }, renderPlaybackConnection, () => $('#sp-name', form).value.trim() || 'Spotify');
+        menuEditor = await spotifyMenuEditor(menuHost, (value, busy) => {
+          if (current === 'spotify' && form.isConnected) { menuDraft = value; menuBusy = busy; update(); }
+        }, renderPlaybackConnection, () => $('#sp-name', form).value.trim() || 'Spotify', draft?.menu);
         if (form.isConnected) { renderPlaybackConnection(); update(); }
       } finally { loadingMenu = false; }
     };
     modeBox.addEventListener('change', async (event) => {
       if (event.target.name === 'sp-mode') {
-        if (menuDirty && event.target.value === 'sonos' && !confirm('Discard unsaved menu edits if you save Sonos-managed mode?')) {
+        if (menuDraft && event.target.value === 'sonos' && !confirm('Discard unsaved menu edits if you save Sonos-managed mode?')) {
           $('input[value="bridge"]', modeBox).checked = true;
           return;
         }
@@ -2528,26 +2754,62 @@ views['music-services'] = {
       };
     };
     const baseline = JSON.stringify(values());
+    let saved = baseline, saving = false;
     const update = () => {
       if (!main.isConnected) return;
-      const isDirty = JSON.stringify(values()) !== baseline;
+      const isDirty = JSON.stringify(values()) !== saved;
       setDirty(isDirty);
       softkeys([
-        { label: 'Refresh', run: async () => {
-          if (!dirty || confirm('Discard your unsaved Music Services changes?')) await views['music-services'].open(main, true);
+        { label: 'Refresh', disabled: saving, run: async () => {
+          if (!dirty || confirm('Discard your unsaved Music Services changes?')) await show('music-services', true);
         } },
         null,
-        { label: 'Save changes', disabled: !isDirty, run: async () => {
-            const result = await api('PUT', '/api/music-services', values());
-            if (!main.isConnected) return;
-            setDirty(false);
-            toast('Saved', result?.message);
-            show('music-services'); } },
+        { label: 'Save changes', disabled: saving || !isDirty, run: async () => {
+            if (saving) return;
+            const submitted = values(), before = JSON.parse(saved);
+            const changes = {};
+            if (submitted.enabled !== before.enabled) changes.enabled = submitted.enabled;
+            if (submitted.host !== before.host) changes.host = submitted.host;
+            const wasDisabled = new Set(before.disabled_services), disabled = new Set(submitted.disabled_services);
+            const serviceChanges = {};
+            for (const id of new Set([...wasDisabled, ...disabled])) {
+              if (wasDisabled.has(id) !== disabled.has(id)) serviceChanges[id] = !disabled.has(id);
+            }
+            if (Object.keys(serviceChanges).length) changes.service_changes = serviceChanges;
+            saving = true;
+            update();
+            try {
+              const result = await api('PUT', '/api/music-services', changes);
+              if (!main.isConnected) return;
+              saved = JSON.stringify(submitted);
+              toast('Saved', result?.message);
+              if (JSON.stringify(values()) === saved) show('music-services');
+            } finally {
+              saving = false;
+              update();
+            }
+          } },
       ]);
     };
     settingsBox.addEventListener('input', update);
     settingsBox.addEventListener('change', update);
     listBox.addEventListener('change', update);
+    const publicServices = ({ enabled, host, disabled_services }) => ({
+      enabled, disabled_services, ...(/^[\w.:[\]-]*$/.test(host) ? { host } : {}),
+    });
+    const serviceIds = [...listBox.querySelectorAll('.ms-service-toggle')].map(input => input.dataset.sid).sort();
+    const savedServices = () => publicServices(JSON.parse(saved));
+    const draft = trackDraft(() => [data.backend, savedServices(), serviceIds], () => {
+      const edits = changedFields(publicServices(values()), savedServices());
+      return Object.keys(edits).length ? edits : null;
+    });
+    if (draft) {
+      if (draft.enabled !== undefined) $('#ms-enabled', settingsBox).checked = draft.enabled;
+      if (draft.host !== undefined) $('#ms-host', settingsBox).value = draft.host;
+      if (draft.disabled_services) {
+        for (const input of listBox.querySelectorAll('.ms-service-toggle')) input.checked = !draft.disabled_services.includes(Number(input.dataset.sid));
+      }
+    }
     update();
   },
 };
@@ -2563,13 +2825,12 @@ views.source = {
     main.innerHTML = '';
     const choices = el(`<div class="popup" role="radiogroup" aria-labelledby="title">
       <label class="choice"><input type="radio" name="source" value="ha"><span class="what">
-        <span class="main">${escapeHtml(labels.ha)}${data.source === 'ha' ? '<span class="chip">In use</span>' : ''}</span>
+        <span class="main">${escapeHtml(labels.ha)}<span class="chip" data-source="ha">In use</span></span>
         <span class="sub">Use Sonos and other media players from Home Assistant.</span></span></label>
       <label class="choice"><input type="radio" name="source" value="sonos"><span class="what">
-        <span class="main">${escapeHtml(labels.sonos)}${data.source === 'sonos' ? '<span class="chip">In use</span>' : ''}</span>
+        <span class="main">${escapeHtml(labels.sonos)}<span class="chip" data-source="sonos">In use</span></span>
         <span class="sub">Discover Sonos speakers directly on your network.</span></span></label>
       </div>`);
-    choices.querySelector(`input[value="${chosen}"]`).checked = true;
     const settings = el('<div></div>');
     main.append(choices, settings);
 
@@ -2583,9 +2844,10 @@ views.source = {
         <div class="hint">Leave empty to find speakers automatically. For speakers on another part of the network, enter one or more addresses, like 192.168.1.30.</div></label></div>`);
     const haValues = () => ({ url: $('#ha-url', haForm).value.trim(), token: $('#ha-token', haForm).value.trim() });
     const sonosValues = () => ({ hosts: $('#sonos-hosts', sonosForm).value.trim() });
-    const baseline = JSON.stringify([haValues(), sonosValues()]);
-
-    let live = data;
+    let savedUrl = haValues().url, savedHosts = sonosValues().hosts;
+    let live = data, saving = false, saveGeneration = 0;
+    const haChanged = () => haValues().url !== savedUrl || !!haValues().token;
+    const sonosChanged = () => sonosValues().hosts !== savedHosts;
     const status = (name) => {
       const { sonos, home_assistant: ha } = live;
       if (name === 'sonos') {
@@ -2594,7 +2856,7 @@ views.source = {
         return { dot: 'good', text: `${count} Sonos speaker${count === 1 ? '' : 's'} found on this network`, rooms: sonos.speakers };
       }
       if (ha.connected) return { dot: 'good', text: `Connected${ha.version ? ` to Home Assistant ${escapeHtml(ha.version)}` : ''} · ${ha.media_players} media players` };
-      if (data.source !== 'ha') return { dot: 'bad', text: 'Not in use. The bridge connects once you choose Home Assistant.' };
+      if (live.source !== 'ha') return { dot: 'bad', text: 'Not in use. The bridge connects once you choose Home Assistant.' };
       return { dot: 'bad', text: escapeHtml(ha.error || 'Not connected.') };
     };
 
@@ -2608,13 +2870,15 @@ views.source = {
           <p class="hint">${escapeHtml(health.message)} <a href="#speakers">Change on Speakers</a></p></div>` : ''}</div>`);
     };
     const render = () => {
+      choices.querySelector(`input[value="${chosen}"]`).checked = true;
       settings.replaceChildren(statusPanel(), chosen === 'sonos' ? sonosForm : haForm);
       update();
     };
 
     const update = () => {
       if (!main.isConnected) return;
-      const isDirty = chosen !== data.source || JSON.stringify([haValues(), sonosValues()]) !== baseline;
+      choices.querySelectorAll('[data-source]').forEach(chip => { chip.hidden = chip.dataset.source !== live.source; });
+      const isDirty = chosen !== live.source || haChanged() || sonosChanged();
       setDirty(isDirty);
       softkeys([
         { label: 'Test connection', run: async () => {
@@ -2622,37 +2886,77 @@ views.source = {
               : await api('POST', '/api/home-assistant/test', haValues());
             toast(result.ok ? 'Connection works' : 'Connection failed', result.message, !result.ok); } },
         null,
-        { label: chosen !== data.source ? `Use ${labels[chosen]}` : 'Save changes', disabled: !isDirty, run: save },
+        { label: chosen !== live.source ? `Use ${labels[chosen]}` : 'Save changes', disabled: saving || !isDirty, run: save },
       ]);
     };
 
     const save = async () => {
-      const [haNow, sonosNow] = [haValues(), sonosValues()];
-      const [haThen, sonosThen] = JSON.parse(baseline);
-      if (chosen !== data.source && !confirm(`Take the controller's rooms from ${labels[chosen]}? Your ${labels[data.source]} rooms are kept for when you switch back.`)) return;
-      let result = null;
-      if (JSON.stringify(haNow) !== JSON.stringify(haThen)) result = await api('PUT', '/api/home-assistant', haNow);
-      if (JSON.stringify(sonosNow) !== JSON.stringify(sonosThen)) result = await api('PUT', '/api/sonos', sonosNow);
-      if (chosen !== data.source) result = await api('PUT', '/api/source', { source: chosen });
-      if (!main.isConnected) return;
-      setDirty(false);
-      refreshStatus();
-      toast('Saved', result ? result.message : '');
-      setTimeout(() => { if (main.isConnected && !dirty) show('source'); }, 1500);
+      if (saving) return;
+      const target = chosen, previous = live.source;
+      const haNow = haValues(), sonosNow = sonosValues();
+      if (target !== previous && !confirm(`Take the controller's rooms from ${labels[target]}? Your ${labels[previous]} rooms are kept for when you switch back.`)) return;
+      ++saveGeneration;
+      saving = true;
+      update();
+      try {
+        let result;
+        if (haNow.url !== savedUrl || haNow.token) {
+          result = await api('PUT', '/api/home-assistant', haNow);
+          savedUrl = haNow.url;
+          if (haNow.token && haValues().token === haNow.token) $('#ha-token', haForm).value = '';
+        }
+        if (sonosNow.hosts !== savedHosts) {
+          result = await api('PUT', '/api/sonos', sonosNow);
+          savedHosts = sonosNow.hosts;
+        }
+        if (target !== previous) {
+          result = await api('PUT', '/api/source', { source: target });
+          live.source = target;
+        }
+        if (!main.isConnected) return;
+        refreshStatus();
+        toast('Saved', result?.message);
+        setTimeout(() => { if (main.isConnected && !dirty && !saving) show('source'); }, 1500);
+      } finally {
+        saving = false;
+        update();
+      }
     };
 
     choices.addEventListener('change', (event) => { chosen = event.target.value; render(); });
     haForm.addEventListener('input', update);
     sonosForm.addEventListener('input', update);
+    const publicSource = (source, url, hosts) => {
+      const result = { source };
+      if (!url || /^https?:\/\/[\w.:[\]-]+\/?$/i.test(url)) result.url = url;
+      if (/^[\w.,:\s-]*$/.test(hosts)) result.hosts = hosts;
+      return result;
+    };
+    const savedSource = () => publicSource(live.source, savedUrl, savedHosts);
+    const draft = trackDraft(savedSource, () => {
+      const edits = changedFields(publicSource(chosen, haValues().url, sonosValues().hosts), savedSource());
+      return Object.keys(edits).length ? edits : null;
+    });
+    if (draft) {
+      chosen = draft.source ?? chosen;
+      if (draft.url !== undefined) $('#ha-url', haForm).value = draft.url;
+      if (draft.hosts !== undefined) $('#sonos-hosts', sonosForm).value = draft.hosts;
+    }
     render();
     let polling = false;
     pollTimer = setInterval(async () => {
-      if (polling || document.hidden || !main.isConnected || dirty) return;
+      if (polling || saving || document.hidden || !main.isConnected) return;
+      const generation = saveGeneration;
       polling = true;
       try {
         const fresh = await api('GET', '/api/source');
-        if (!main.isConnected || dirty || fresh.source !== data.source) return;
+        if (!main.isConnected || generation !== saveGeneration) return;
+        const followSwitch = chosen === live.source && fresh.source !== live.source;
+        if (!haChanged()) savedUrl = $('#ha-url', haForm).value = fresh.home_assistant.url;
+        if (!sonosChanged()) savedHosts = $('#sonos-hosts', sonosForm).value = fresh.sonos.hosts.join(', ');
         live = fresh;
+        if (followSwitch) { chosen = live.source; render(); return; }
+        update();
         const old = $('.source-status', settings), next = statusPanel();
         if (!old.contains(document.activeElement) && !old.isEqualNode(next)) old.replaceWith(next);
       } catch { /* Keep the last reading until the next poll. */ }
@@ -2726,10 +3030,26 @@ views.radio = {
     </div>`;
     const form = $('#radio-settings', main);
     const language = form.elements.preferred_language;
-    if (s.preferred_language) language.append(new Option('Saved language', s.preferred_language));
-    for (const key of ['station_order', 'quality', 'preferred_language']) form.elements[key].value = s[key] || '';
-    let baseline = '';
-    const snapshot = () => JSON.stringify([...form.elements].filter((f) => f.name).map((f) => f.type === 'checkbox' ? f.checked : f.value));
+    const fields = [...form.elements].filter(f => f.name);
+    const snapshot = () => JSON.stringify(fields.map(f => f.type === 'checkbox'
+      ? { name: f.name, checked: f.checked } : { name: f.name, value: f.value }));
+    const applyFields = entries => {
+      for (const { name, value, checked } of entries) {
+        const input = form.elements[name];
+        if (input === language && value && ![...language.options].some(o => o.value === value)) {
+          language.append(new Option('Saved language', value));
+        }
+        if (input.type === 'checkbox') input.checked = checked;
+        else input.value = value;
+      }
+    };
+    const loadSettings = settings => {
+      const quality = { best_available: 'best', low_bandwidth: 'low' }[settings.quality] || settings.quality;
+      applyFields(fields.map(({ name, type }) => type === 'checkbox' ? { name, checked: settings[name] }
+        : { name, value: name === 'quality' ? quality : settings[name] || '' }));
+    };
+    loadSettings(s);
+    let baseline = snapshot();
     api('POST', '/api/radio/language-options', {}).then((result) => {
       if (!language.isConnected) return;
       const selected = language.value;
@@ -2738,36 +3058,88 @@ views.radio = {
       if (selected && !result.languages.some((choice) => choice.id === selected)) language.append(new Option('Saved language (unavailable now)', selected));
       language.value = selected;
       $('#radio-language-status', main).textContent = '';
-      if (!dirty) baseline = snapshot();
     }).catch(() => {
       if (language.isConnected) $('#radio-language-status', main).textContent = 'The language list is unavailable. Your choice is kept; Refresh Radio tries again.';
     });
     const save = async () => {
       const settings = {};
-      for (const field of form.elements) if (field.name) settings[field.name] = field.type === 'checkbox' ? field.checked : field.value;
+      if (form.ariaBusy === 'true') return;
       const submitted = snapshot();
-      await api('PUT', '/api/radio', { settings });
-      if (!main.isConnected) return;
-      baseline = submitted; changed(); toast('Saved', 'Radio preferences updated.');
+      const previous = new Map(JSON.parse(baseline).map(f => [f.name, f.checked ?? f.value]));
+      for (const field of JSON.parse(submitted)) {
+        const value = field.checked ?? field.value;
+        if (value !== previous.get(field.name)) settings[field.name] = value;
+      }
+      if (!Object.keys(settings).length) return;
+      form.ariaBusy = 'true'; changed();
+      try {
+        await api('PUT', '/api/radio', { settings });
+        if (!main.isConnected) return;
+        baseline = submitted;
+        toast('Saved', 'Radio preferences updated.');
+      } finally {
+        form.ariaBusy = 'false'; changed();
+      }
     };
     const reload = () => main.isConnected && show('radio');
-    const act = async (command, body) => { await api('POST', '/api/radio/' + command, body); await reload(); };
+    const displayed = {};
+    let sequence = 0;
+    const newer = (part, revision) => {
+      if (revision < displayed[part]) return false;
+      displayed[part] = revision;
+      return true;
+    };
+    const act = async (command, body) => {
+      const replacing = ['refresh', 'reset', 'import'].includes(command);
+      if (replacing && (form.ariaBusy === 'true' || (dirty && !confirm('Discard your unsaved Radio preferences?')))) return;
+      const before = replacing ? snapshot() : null;
+      const request = ++sequence;
+      if (replacing) { form.ariaBusy = 'true'; keys(); }
+      try {
+        const result = await api('POST', '/api/radio/' + command, body);
+        if (!main.isConnected) return;
+        if (replacing && snapshot() === before) return reload();
+        if (replacing && result.settings) {
+          // Keep edits made after confirming the refresh, reset or import.
+          const previous = JSON.parse(before);
+          const edits = JSON.parse(snapshot()).filter((field, i) => JSON.stringify(field) !== JSON.stringify(previous[i]));
+          loadSettings(result.settings);
+          baseline = snapshot();
+          applyFields(edits); changed();
+        }
+        // Requests can commit in either order. Each list follows its newest server snapshot.
+        const revision = result.revision ?? request;
+        const stations = replacing || command === 'custom';
+        if ((stations || command.startsWith('favorite-')) && result.favorites && newer('favorites', revision)) renderFavorites(result.favorites);
+        if (stations && result.custom_stations && newer('stations', revision)) renderStations(result.custom_stations);
+        if ((replacing || command.startsWith('location')) && result.settings && newer('location', revision)) {
+          const location = result.settings.location;
+          $('.location-head .strip-title', main).textContent = location?.label || location?.name || 'Location detected automatically';
+        }
+      } finally {
+        if (replacing) { form.ariaBusy = 'false'; keys(); }
+      }
+    };
+    let renameDraft = null;
+    const preferencesChanged = () => snapshot() !== baseline;
     const keys = () => {
       if (!main.isConnected) return;
-      softkeys([{ label: 'Refresh Radio', run: () => { if (!dirty || confirm('Discard your unsaved Radio preferences?')) return act('refresh', {}); } }, null,
-        { label: 'Save changes', disabled: !dirty, run: save }]);
+      const saving = form.ariaBusy === 'true';
+      softkeys([{ label: 'Refresh Radio', disabled: saving, run: () => act('refresh', {}) }, null,
+        { label: 'Save changes', disabled: saving || !preferencesChanged(), run: save }]);
     };
-    baseline = snapshot();
-    const changed = () => { setDirty(snapshot() !== baseline); keys(); };
+    const changed = () => { if (main.isConnected) { setDirty(!!renameDraft || preferencesChanged()); keys(); } };
     form.addEventListener('input', changed);
     form.addEventListener('change', changed);
     form.addEventListener('submit', (event) => { event.preventDefault(); save().catch((e) => toast('Not saved', e.message, true)); });
-    keys();
+    const draft = trackDraft(({ rename }) => [baseline, rename && data.favorites.find(item => item.id === rename.id)?.title],
+      () => ({ settings: JSON.parse(snapshot()), rename: renameDraft }));
+    if (draft) { applyFields(draft.settings); renameDraft = draft.rename; }
+    changed();
 
     $('#radio-location', main).addEventListener('submit', async (event) => {
       event.preventDefault();
-      if (dirty && !confirm('Discard your unsaved Radio preferences?')) return;
-      try { await api('POST', '/api/radio/location', { zip: event.target.elements.zip.value }); toast('Location updated'); await reload(); }
+      try { await act('location', { zip: event.target.elements.zip.value }); toast('Location updated'); }
       catch (e) { toast('Location not changed', e.message, true); }
     });
 
@@ -2819,16 +3191,34 @@ views.radio = {
         use.disabled = true;
         try {
           const here = trail[trail.length - 1];
-          await api('POST', '/api/radio/location-select', { id: here.id, label: here.label, ancestors: trail.slice(0, -1).map((step) => step.id) });
-          modal.close(); toast('Location updated'); await reload();
+          await act('location-select', { id: here.id, label: here.label, ancestors: trail.slice(0, -1).map((step) => step.id) });
+          modal.close(); toast('Location updated');
         } catch (e) { if (overlay.isConnected) { $('.error', overlay).textContent = e.message; use.disabled = false; } }
       });
       load();
     });
 
     const favorites = $('#radio-favorites', main);
-    if (!data.favorites.length) favorites.append(el('<li class="hint">Add stations and shows with Add to Favorites on the controller.</li>'));
-    for (const [index, item] of data.favorites.entries()) {
+    let pendingFavorites;
+    const renameFavorite = (row, item) => {
+      const label = $('.main', row);
+      if (!label) return;
+      const input = editInPlace(label, { value: item.title, label: `Name for ${item.title}`, maxlength: 250 }, async (title) => {
+        const submitted = renameDraft;
+        input.replaceWith(label);
+        if (pendingFavorites) renderFavorites(pendingFavorites);
+        if (title) {
+          try { await act('favorite-edit', { id: item.id, title }); } catch (e) { toast('Not renamed', e.message, true); }
+        }
+        if (renameDraft === submitted) { renameDraft = null; changed(); }
+      });
+      if (renameDraft?.id === item.id) input.value = renameDraft.title;
+      input.addEventListener('input', () => {
+        renameDraft = input.value === item.title ? null : { id: item.id, title: input.value };
+        changed();
+      });
+    };
+    const favoriteRow = (item, index) => {
       const row = el(`<li class="item"><span class="what"><span class="main"></span><span class="sub"></span></span>
         <span class="tools">${mini('up', `Move ${item.title} up`, '', index ? 'data-action="up"' : 'data-action="up" disabled')}${mini('pencil', `Rename ${item.title}`, '', 'data-action="rename"')}${mini('trash', `Remove ${item.title}`, '', 'data-action="remove"')}</span></li>`);
       $('.main', row).textContent = item.title;
@@ -2839,15 +3229,22 @@ views.radio = {
         try {
           if (action === 'remove' && confirm(`Remove ${item.title} from favorites?`)) await act('favorite-remove', { id: item.id });
           if (action === 'up') await act('favorite-edit', { id: item.id, index: index - 1 });
-          if (action === 'rename') {
-            editInPlace($('.main', row), { value: item.title, label: `Name for ${item.title}`, maxlength: 250 }, async (title) => {
-              if (!title) { await reload(); return; }
-              try { await act('favorite-edit', { id: item.id, title }); } catch (e) { toast('Not renamed', e.message, true); await reload(); }
-            });
-          }
+          if (action === 'rename') renameFavorite(row, item);
         } catch (e) { toast('Not changed', e.message, true); }
       });
-      favorites.append(row);
+      return row;
+    };
+    const renderFavorites = items => {
+      if (favorites.querySelector('.rename-input')) { pendingFavorites = items; return; }
+      pendingFavorites = null;
+      data.favorites = items;
+      favorites.replaceChildren(...items.map(favoriteRow));
+      if (!items.length) favorites.append(el('<li class="hint">Add stations and shows with Add to Favorites on the controller.</li>'));
+    };
+    renderFavorites(data.favorites);
+    if (renameDraft) {
+      const index = data.favorites.findIndex(item => item.id === renameDraft.id);
+      if (index >= 0) renameFavorite(favorites.children[index], data.favorites[index]);
     }
 
     const editStation = (item = null, trigger = $('#radio-add', main)) => {
@@ -2871,16 +3268,15 @@ views.radio = {
       editor.addEventListener('submit', async (event) => {
         event.preventDefault();
         try {
-          await api('POST', '/api/radio/custom', { operation: item ? 'edit' : 'add', id: item?.id,
+          await act('custom', { operation: item ? 'edit' : 'add', id: item?.id,
             name: editor.elements.name.value, url: editor.elements.url.value, logo: editor.elements.logo.value });
-          modal.close(); await reload();
+          modal.close();
         } catch (e) { $('.error', editor).textContent = e.message; }
       });
     };
     $('#radio-add', main).addEventListener('click', (event) => editStation(null, event.currentTarget));
     const custom = $('#radio-custom', main);
-    if (!data.custom_stations.length) custom.append(el('<li class="hint">Add a stream address to play it from the controller’s Radio menu.</li>'));
-    for (const item of data.custom_stations) {
+    const stationRow = item => {
       const row = el(`<li class="item"><span class="what"><span class="main"></span><span class="sub"></span></span>
         <span class="tools">${mini('pencil', `Edit ${item.title}`, 'edit')}${mini('trash', `Delete ${item.title}`, 'delete')}</span></li>`);
       $('.main', row).textContent = item.title;
@@ -2900,8 +3296,13 @@ views.radio = {
           toast('Not deleted', e.message, true);
         }
       });
-      custom.append(row);
-    }
+      return row;
+    };
+    const renderStations = items => {
+      custom.replaceChildren(...items.map(stationRow));
+      if (!items.length) custom.append(el('<li class="hint">Add a stream address to play it from the controller’s Radio menu.</li>'));
+    };
+    renderStations(data.custom_stations);
     main.querySelectorAll('[data-radio-action]').forEach((button) => button.addEventListener('click', async () => {
       if (!confirm(button.dataset.radioAction === 'reset' ? 'Reset Radio preferences? Favorites and custom stations are kept.' : 'Clear Radio listening and search history?')) return;
       try { await act(button.dataset.radioAction, {}); } catch (e) { toast('Not changed', e.message, true); }
@@ -2929,7 +3330,11 @@ function alarmDays(recurrence) {
   const custom = /^ON_(\d+)$/.exec(recurrence || '');
   return custom ? [...custom[1]].map(Number) : [];
 }
-const minutesText = (seconds) => { const m = Math.round(seconds / 60); return m % 60 ? (m > 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`) : `${m / 60} h`; };
+function alarmDuration(seconds) {
+  if (seconds == null) return 'Until stopped';
+  const h = Math.floor(seconds / 3600), m = Math.floor(seconds / 60) % 60, s = seconds % 60;
+  return [h && `${h} h`, m && `${m} min`, s && `${s} s`].filter(Boolean).join(' ');
+}
 
 views.alarms = {
   title: 'Alarms',
@@ -2942,10 +3347,16 @@ views.alarms = {
       <p class="hint clock-tip">For Snooze and Stop, edit the alarm on each CR100. Save it with this setting enabled.
         <span class="menu-path"><kbd>Advanced</kbd>${CHEVRON}<kbd>Show Clock on this controller</kbd>${CHEVRON}<kbd>Yes</kbd></span></p>`;
     const list = $('#alarm-list', main);
-    const refresh = () => main.isConnected && show('alarms');
+    const refresh = () => main.isConnected && !closeModal && show('alarms');
     const addKey = () => document.querySelector('#softkeys button[data-slot="2"]');
+    let alarmDraft = null;
+    const restored = trackDraft(({ id }) => {
+      const alarm = data.alarms.find(a => a.id === id);
+      return [alarm?.revision, alarm?.completed, data.rooms.map(room => [room.key, room.udn]),
+        data.sources.map(source => source.media_ref)];
+    }, () => alarmDraft);
 
-    const editor = (alarm = null, trigger = addKey()) => {
+    const editor = (alarm = null, trigger = addKey(), draft = null) => {
       const sources = data.sources.filter((source) => source.media_ref);
       const selected = alarm?.media_ref || { provider: 'chime', content_id: 'default', account_ref: null };
       const roomOptions = [...data.rooms];
@@ -2956,14 +3367,15 @@ views.alarms = {
       const recurrence = alarm?.recurrence || 'DAILY';
       const repeats = [...Object.entries(RECURRENCE), ['custom', 'Custom']];
       const repeatMode = RECURRENCE[recurrence] ? recurrence : 'custom';
-      const minutes = Math.round((alarm?.duration || 3600) / 60);
-      const lengths = [15, 30, 45, 60, 90, 120, 180, 240];
-      if (!lengths.includes(minutes)) lengths.push(minutes), lengths.sort((a, b) => a - b);
+      const seconds = alarm ? alarm.duration : 3600;
+      const lengths = [15, 30, 45, 60, 90, 120, 180, 240].map(minutes => minutes * 60);
+      if (seconds != null && !lengths.includes(seconds)) { lengths.push(seconds); lengths.sort((a, b) => a - b); }
+      lengths.push(null);
       const zones = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
       const volume = alarm?.volume ?? 20;
       const overlay = el(`<div class="picker" role="dialog" aria-modal="true" aria-labelledby="alarm-editor-title"><form class="popup alarm-editor">
         <h2 id="alarm-editor-title">${alarm ? 'Edit' : 'Add'} alarm</h2>
-        <label class="field"><span>Time</span><input name="time" type="time" class="time-input" required value="${escapeHtml((alarm?.time || '07:00').slice(0, 5))}"></label>
+        <label class="field"><span>Time</span><input name="time" type="time" step="1" class="time-input" required value="${escapeHtml(alarm?.time || '07:00:00')}"></label>
         <fieldset class="field segmented"><legend>Repeat</legend><div class="segments">${repeats.map(([value, label]) =>
           `<label><input type="radio" name="recurrence" value="${escapeHtml(value)}" ${value === repeatMode ? 'checked' : ''}><span>${escapeHtml(label)}</span></label>`).join('')}</div></fieldset>
         <fieldset class="field segmented custom-days"><legend>Repeat on</legend>
@@ -2976,18 +3388,41 @@ views.alarms = {
         </div>
         <label class="field"><span>Volume <output class="volume-value">${volume}</output></span><input name="volume" type="range" min="0" max="100" step="1" value="${volume}" class="level-range"></label>
         <div class="field-pair">
-          <label class="field"><span>Plays for</span><select name="duration">${lengths.map((m) => `<option value="${m}" ${m === minutes ? 'selected' : ''}>${minutesText(m * 60)}</option>`).join('')}</select></label>
+          <label class="field"><span>Plays for</span><select name="duration">${lengths.map(s => `<option value="${s ?? 'unlimited'}" ${s === seconds ? 'selected' : ''}>${alarmDuration(s)}</option>`).join('')}</select></label>
           <label class="field"><span>Timezone</span><input name="timezone" required list="alarm-zones" autocomplete="off" spellcheck="false" value="${escapeHtml(alarm?.timezone || localZone)}">
             <datalist id="alarm-zones">${zones.map((zone) => `<option value="${escapeHtml(zone)}"></option>`).join('')}</datalist></label>
         </div>
         <div class="settings-list">
-          ${settingCheck('enabled', 'Alarm on', alarm?.enabled !== false)}
+          ${settingCheck('enabled', 'Alarm on', alarm?.enabled !== false && !alarm?.completed)}
           ${settingCheck('include_linked', 'Include linked rooms', alarm?.include_linked, 'Rooms grouped with this one when the alarm goes off')}
         </div>
         <p class="error" role="alert"></p><div class="picker-actions"><button type="button" class="inline-button quiet" data-close>Cancel</button><button class="inline-button" type="submit">Save alarm</button></div></form></div>`);
-      const form = $('form', overlay), modal = openModal(overlay, trigger, form.elements.time);
+      const form = $('form', overlay), modal = openModal(overlay, trigger, form.elements.time, () => {
+        alarmDraft = null; setDirty(false);
+      });
       if (alarm) form.elements.room.value = selectedRoom?.key || alarm.room;
       form.elements.source.value = String(sourceOptions.findIndex((source) => JSON.stringify(source.media_ref) === JSON.stringify(selected)));
+      const fields = ['time', 'timezone', 'room', 'source', 'recurrence', 'volume', 'duration'];
+      const snapshot = () => ({
+        id: alarm?.id,
+        values: Object.fromEntries(fields.map(name => [name, form.elements[name].value])),
+        days: [...form.querySelectorAll('[name=day]:checked')].map(day => day.value),
+        enabled: form.elements.enabled.checked, include_linked: form.elements.include_linked.checked,
+      });
+      const baseline = JSON.stringify(snapshot());
+      const changed = () => {
+        const next = snapshot();
+        alarmDraft = JSON.stringify(next) === baseline ? null : next;
+        setDirty(!!alarmDraft);
+      };
+      form.addEventListener('input', changed);
+      if (draft) {
+        for (const name of fields) form.elements[name].value = draft.values[name];
+        for (const day of form.querySelectorAll('[name=day]')) day.checked = draft.days.includes(day.value);
+        form.elements.enabled.checked = draft.enabled;
+        form.elements.include_linked.checked = draft.include_linked;
+        changed();
+      }
       const range = form.elements.volume;
       const updateDays = () => { $('.custom-days', form).hidden = form.elements.recurrence.value !== 'custom'; };
       form.addEventListener('change', updateDays);
@@ -3007,14 +3442,19 @@ views.alarms = {
           repeat = 'ON_' + days.join('');
         }
         const submit = $('button[type="submit"]', form);
-        submit.disabled = true;
+        form.inert = submit.disabled = true;
         try {
-          await api('PUT', '/api/alarms', { ...(alarm || {}), time: form.elements.time.value, timezone: form.elements.timezone.value.trim(),
-            recurrence: repeat, room: form.elements.room.value, volume: Number(range.value),
-            duration: Number(form.elements.duration.value) * 60, enabled: form.elements.enabled.checked,
+          const length = form.elements.duration.value, room = form.elements.room.value;
+          const time = form.elements.time.value, enabled = form.elements.enabled.checked;
+          // An explicit enable can rearm a one-time alarm that fired while the editor was open.
+          const setEnabled = !alarm || alarm.completed || enabled !== alarm.enabled;
+          await api('PUT', '/api/alarms', { ...(alarm ? { id: alarm.id, revision: alarm.revision } : {}),
+            time: time.length === 5 ? time + ':00' : time, timezone: form.elements.timezone.value.trim(),
+            recurrence: repeat, room: alarm && selectedRoom?.key === room ? alarm.room : room, volume: Number(range.value),
+            duration: length === 'unlimited' ? null : Number(length), ...(setEnabled ? { enabled } : {}),
             include_linked: form.elements.include_linked.checked, media_ref: sourceOptions[Number(form.elements.source.value)].media_ref });
           modal.close(); await refresh();
-        } catch (e) { $('.error', form).textContent = e.message; submit.disabled = false; }
+        } catch (e) { $('.error', form).textContent = e.message; form.inert = submit.disabled = false; }
       });
     };
 
@@ -3028,40 +3468,53 @@ views.alarms = {
     for (const alarm of data.alarms) {
       const days = alarmDays(alarm.recurrence);
       const repeat = RECURRENCE[alarm.recurrence] || ALARM_DAYS.filter(([day]) => days.includes(day)).map(([, , name]) => name).join(', ');
-      const meta = [roomName(alarm.room), `${minutesText(alarm.duration || 3600)}`];
+      const enabled = alarm.enabled && !alarm.completed;
+      const time = alarm.time.length === 8 && alarm.time.endsWith(':00') ? alarm.time.slice(0, 5) : alarm.time;
+      const run = alarm.active_run;
+      const active = run?.id && run.room && alarm.run_id === run.id &&
+        (run.alarm_id == null || run.alarm_id === alarm.id) && ['playing', 'snoozed', 'uncertain'].includes(run.status);
+      const meta = [roomName(alarm.room), alarmDuration(alarm.duration)];
       if (alarm.timezone && alarm.timezone !== localZone) meta.push(alarm.timezone.replace(/_/g, ' '));
-      if (alarm.last_run) meta.push(`Last: ${alarm.last_run.status}`);
-      const card = el(`<article class="popup alarm ${alarm.enabled ? '' : 'off'}">
+      if (active) meta.push(`${{ playing: 'Playing', snoozed: 'Snoozed', uncertain: 'Playback uncertain' }[run.status]} in ${roomName(run.room)}`);
+      else if (alarm.last_run) meta.push(`Last run ${alarm.last_run.status}`);
+      const card = el(`<article class="popup alarm ${enabled ? '' : 'off'}">
         <div class="alarm-clock">
-          <span class="alarm-time">${escapeHtml(alarm.time.slice(0, 5))}</span>
-          ${alarm.recurrence === 'ONCE' ? '<span class="alarm-once">Once</span>'
+          <span class="alarm-time">${escapeHtml(time)}</span>
+          ${alarm.recurrence === 'ONCE' ? `<span class="alarm-once">${alarm.completed ? 'Once · Completed' : 'Once'}</span>`
             : `<span class="alarm-days" role="img" aria-label="${escapeHtml(repeat)}">${ALARM_DAYS.map(([day, letter]) => `<i class="${days.includes(day) ? 'on' : ''}">${letter}</i>`).join('')}</span>`}
         </div>
         <div class="alarm-what"><div class="main"></div>
           <div class="sub">${escapeHtml(meta.join(' · '))}</div>
           <div class="alarm-volume">${levelBar(Math.round((alarm.volume ?? 0) / 10), 10, `Volume ${alarm.volume}`)}<span class="meta">${escapeHtml(alarm.volume ?? '')}</span></div></div>
         <div class="alarm-tools">
-          <label class="check" title="${alarm.enabled ? 'Turn off' : 'Turn on'}"><input type="checkbox" class="alarm-enabled" ${alarm.enabled ? 'checked' : ''} aria-label="Alarm at ${escapeHtml(alarm.time.slice(0, 5))} on"><span class="box"></span></label>
+          <label class="check" title="${enabled ? 'Turn off' : 'Turn on'}"><input type="checkbox" class="alarm-enabled" ${enabled ? 'checked' : ''} aria-label="Alarm at ${escapeHtml(time)} on"><span class="box"></span></label>
           ${mini('pencil', 'Edit alarm', 'edit')}${mini('trash', 'Delete alarm', 'delete')}
         </div>
-        <div class="alarm-now"><button type="button" class="inline-button quiet small" data-test>Test alarm</button><span class="meta">While playing</span>
-          <button type="button" class="inline-button quiet small" data-snooze>Snooze</button><button type="button" class="inline-button quiet small" data-stop>Stop</button></div>
+        <div class="alarm-now"><button type="button" class="inline-button quiet small" data-test>Test alarm</button>
+          <button type="button" class="inline-button quiet small" data-snooze ${active && run.status === 'playing' ? '' : 'disabled'}>Snooze</button>
+          <button type="button" class="inline-button quiet small" data-stop ${active ? '' : 'disabled'}>Stop</button></div>
       </article>`);
       $('.alarm-what .main', card).textContent = alarm.title;
+      const reviewed = { id: alarm.id, revision: alarm.revision };
+      if (!alarm.id || !alarm.revision) card.querySelectorAll('input, button').forEach(control => { control.disabled = true; });
       $('.edit', card).addEventListener('click', (event) => editor(alarm, event.currentTarget));
       $('.alarm-enabled', card).addEventListener('change', async (event) => {
         const input = event.currentTarget;
         input.disabled = true;
-        try { await api('PUT', '/api/alarms', { ...alarm, enabled: input.checked }); await refresh(); }
+        try { await api('PUT', '/api/alarms', { ...reviewed, enabled: input.checked }); await refresh(); }
         catch (e) { input.checked = !input.checked; input.disabled = false; toast('Alarm not changed', e.message, true); }
       });
       for (const [selector, action] of [['[data-test]', 'test'], ['[data-snooze]', 'snooze'], ['[data-stop]', 'stop'], ['.delete', 'delete']]) $(selector, card).addEventListener('click', async ({ currentTarget: button }) => {
         if (action === 'test' && !confirm(`Play this alarm in ${roomName(alarm.room)} now at ${alarm.volume}% volume?`)) return;
-        if (action === 'delete' && !confirm(`Delete the ${alarm.time.slice(0, 5)} alarm?`)) return;
+        if (action === 'delete' && !confirm(`Delete the ${time} alarm in ${roomName(alarm.room)}?`)) return;
+        const controlRun = action === 'snooze' || action === 'stop';
+        if (controlRun && !active) return;
         button.disabled = true;
         try {
-          await api('POST', '/api/alarms/' + action, { id: alarm.id, room: alarm.room });
-          if (action === 'test') toast('Alarm test requested', 'Use Stop to end playback.');
+          await api('POST', '/api/alarms/' + action, {
+            ...reviewed, ...(controlRun ? { run_id: run.id, room: run.room } : { room: alarm.room }),
+          });
+          if (action === 'test') toast('Alarm test requested', 'Refresh to check playback and stop the alarm.');
           await refresh();
         }
         catch (e) { button.disabled = false; toast('Alarm not changed', e.message, true); }
@@ -3069,6 +3522,7 @@ views.alarms = {
       list.append(card);
     }
     if (main.isConnected) softkeys([{ label: 'Refresh', run: refresh }, null, data.alarms.length ? { label: 'Add alarm', run: () => editor() } : null]);
+    if (restored) editor(data.alarms.find(alarm => alarm.id === restored.id) || null, addKey(), restored);
   },
 };
 
@@ -3115,7 +3569,7 @@ views.bridge = {
     const updateMessage = $('[role="status"]', software);
     const updateError = $('[role="alert"]', software);
     const phases = { downloading: 'Downloading bridge update', installing: 'Installing bridge update', restarting: 'Bridge restarting' };
-    let bridge = null, offer = null, busy = false;
+    let bridge = null, offer = null, busy = false, bridgeRequest = 0;
     const renderUpdate = () => {
       const status = bridge?.update?.status;
       const phase = phases[status];
@@ -3132,8 +3586,9 @@ views.bridge = {
       if (status === 'failed') updateError.textContent = bridge.update.error || 'Bridge update failed.';
     };
     const refreshBridge = async () => {
+      const version = ++bridgeRequest;
       const data = await api('GET', '/api/bridge');
-      if (!software.isConnected) return;
+      if (version !== bridgeRequest || !software.isConnected) return;
       bridge = data;
       $('[data-bridge-version]', software).textContent = data.build.version || 'Unknown';
       $('[data-bridge-commit]', software).textContent = data.build.commit || 'Unknown';
@@ -3156,6 +3611,7 @@ views.bridge = {
       if (offer.error) updateError.textContent = 'Could not check for bridge updates. ' + offer.error;
     };
     const runUpdateAction = async (action) => {
+      ++bridgeRequest;
       busy = true; updateError.textContent = '';
       if (bridge?.update?.status === 'failed') bridge.update = {};
       renderUpdate();
@@ -3358,11 +3814,14 @@ views.bridge = {
 };
 
 // --- status badges --------------------------------------------------------------------------
+let statusRequest = 0;
 async function refreshStatus() {
+  const request = ++statusRequest, session = sessionGeneration;
+  const stale = () => request !== statusRequest || session !== sessionGeneration || $('#app').hidden;
   try {
     if ($('#app').hidden) return;
     const o = await api('GET', '/api/overview');
-    if ($('#app').hidden) return;
+    if (stale()) return;
     const lit = { connected: 4, dozing: 3, searching: 1 }[o.controller] ?? 0;
     const controllerText = { connected: 'Controller radio connected', dozing: 'Controller radio connected, idle',
       searching: 'Controller reconnecting', away: 'Controller asleep or out of range',
@@ -3381,7 +3840,7 @@ async function refreshStatus() {
     source.setAttribute('aria-label', sourceText); source.title = sourceText;
     $('#status').hidden = false;
   } catch {
-    if (!$('#app').hidden) {
+    if (!stale()) {
       $('#status').hidden = false;
       for (const link of $('#status').children) {
         link.textContent = link.id === 'badge-source' ? 'Source unknown' : 'Radio unknown';
@@ -3422,6 +3881,8 @@ window.addEventListener('hashchange', () => {
 
 let statusTimer = null;
 function start() {
+  ++sessionGeneration;
+  previewFetchPromises = new Map();  // Preview URLs belong to this signed-in session.
   menuOpen(false);
   $('#app').hidden = false;
   // Discovery can populate the source cache. Read the overview after that first lookup.

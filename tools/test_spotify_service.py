@@ -3,15 +3,17 @@ import http.client
 import io
 import sys
 import threading
+import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from spotify_client import SpotifyError
-from spotify_service import ART_BYTES, CatalogueError, SpotifyService, _NoRedirect
+from spotify_service import ART_BYTES, SEARCH_SNAPSHOT_TTL, CatalogueError, SpotifyService, _NoRedirect
 from smapi_stub import SMAPI_NS
 
 NS = {'m': SMAPI_NS}
@@ -69,6 +71,19 @@ class Catalogue(unittest.TestCase):
 
     def tearDown(self):
         self.service.close()
+
+    def test_playback_requires_a_current_grant_even_without_a_custom_menu(self):
+        uri = 'spotify:track:%s?sid=240' % TRACK
+        self.client.grant_id = lambda: 'original'
+        selection, check = self.service.prepare_playback(uri)
+        self.assertEqual(selection, ('spotify:track:' + TRACK, 'music'))
+        check()
+        self.client.grant_id = lambda: None
+        with self.assertRaises(ValueError):
+            check()
+        with self.assertRaisesRegex(ValueError, 'Sign in'):
+            self.service.prepare_playback(uri)
+        self.assertFalse(self.client.calls)
 
     def test_discovery_root_and_search_categories_without_api_calls(self):
         descriptor = self.service.descriptor()
@@ -151,23 +166,95 @@ class Catalogue(unittest.TestCase):
             return {'artists': {'items': [item('artist', '%022d' % n) for n in range(offset, offset + 10)],
                                 'total': offset + 19, 'next': 'still more'}}
 
-        def search():
+        def search(caller):
             barrier.wait(3)
-            return self.service.dispatch('search', {'id': 'artists', 'term': 'shared', 'count': 500})
+            with self.service.request_context(caller):
+                return self.service.dispatch('search', {'id': 'artists', 'term': 'shared', 'count': 500})
 
         self.client.responses['/search'] = page
         with ThreadPoolExecutor(max_workers=6) as pool:
-            results = [pool.submit(search) for _ in range(6)]
+            results = [pool.submit(search, '192.0.2.%d' % i) for i in range(1, 7)]
             barrier.wait(3)
             self.assertTrue(entered.wait(3))
             release.set()
             bodies = [f.result(5) for f in results]
         self.assertEqual(len(set(bodies)), 1)
         self.assertEqual(len(self.client.calls), 5)
-        with patch('spotify_service.time.monotonic', return_value=10 ** 12):
+        with self.service.request_context('192.0.2.1'), patch('spotify_service.time.monotonic', return_value=10 ** 12):
             # A late continuation preserves the old ordering even after TTL.
             self.service.dispatch('search', {'id': 'artists', 'term': 'shared', 'index': 10, 'count': 10})
         self.assertEqual(len(self.client.calls), 5)
+
+    def test_continuations_keep_the_callers_window_when_another_search_refreshes(self):
+        first, second = item(), item(ident='2' * 22)
+
+        def read(address, index):
+            with self.service.request_context(address):
+                doc = result(self.service, 'search', {'id': 'tracks', 'term': 'abc', 'index': index, 'count': 1})
+                return doc.findtext('.//m:id', namespaces=NS)
+
+        a, b = '192.0.2.1', '192.0.2.2'
+        self.client.responses['/search'] = {'tracks': {'items': [first, second]}}
+        self.assertEqual(read(a, 0), first['uri'])
+        self.assertEqual(read(b, 0), first['uri'])
+        self.assertEqual(len(self.client.calls), 1)
+        self.client.responses['/search'] = {'tracks': {'items': [second, first]}}
+        later = time.monotonic() + SEARCH_SNAPSHOT_TTL + 1
+        with patch('spotify_service.time.monotonic', return_value=later):
+            self.assertEqual(read(b, 0), second['uri'])
+            self.assertEqual(read(a, 1), second['uri'])
+            self.assertEqual(read(b, 1), first['uri'])
+            self.assertEqual(read(a, 0), second['uri'])
+            self.assertEqual(read(a, 1), first['uri'])
+        self.assertEqual(len(self.client.calls), 2)
+
+        # Neither eviction nor a catalog reset can turn a continuation into
+        # an implicit fresh search against someone else's result ordering.
+        with patch('spotify_service.SEARCH_SNAPSHOT_LIMIT', 1):
+            read(b, 0)
+            with self.assertRaisesRegex(CatalogueError, 'Search again'):
+                read(a, 1)
+        self.service.invalidate_catalog()
+        with self.assertRaisesRegex(CatalogueError, 'Search again'):
+            read(b, 1)
+        self.assertEqual(len(self.client.calls), 2)
+
+    def test_late_search_cannot_restore_an_invalidated_result_or_replace_a_new_one(self):
+        entered, release = threading.Event(), threading.Event()
+        args = {'id': 'tracks', 'term': 'pending', 'count': 1}
+
+        def delayed(_):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return {'tracks': {'items': [item()]}}
+
+        self.client.responses['/search'] = delayed
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            old = pool.submit(self.service.search, args)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.service.invalidate_catalog()
+                self.client.responses['/search'] = {'tracks': {'items': [item(ident='2' * 22), item()]}}
+                fresh = self.service.search(args)
+            finally:
+                release.set()
+            with self.assertRaises(CatalogueError):
+                old.result(3)
+        self.assertEqual(self.service.search(args), fresh)
+        self.assertIn('spotify:track:' + TRACK, self.service.search(dict(args, index=1)))
+        self.assertEqual(len(self.client.calls), 2)
+
+    def test_failed_search_releases_cursors_and_retry_can_fill_a_new_window(self):
+        args = {'id': 'tracks', 'term': 'retry'}
+        self.client.responses['/search'] = SpotifyError(503, 'offline')
+        with self.assertRaises(SpotifyError):
+            self.service.search(args)
+        self.assertFalse(self.service.search_flights or self.service.search_continuations)
+        self.client.responses['/search'] = {'tracks': {'items': [item()]}}
+        fresh = self.service.search(args)
+        self.service.node('spotify:track:' + TRACK)['title'] = 'Changed metadata'
+        self.assertEqual(self.service.search(args), fresh)
+        self.assertEqual(len(self.client.calls), 2)
 
     def test_all_search_categories_and_album_artist_browse(self):
         for category, kind, ident in (('albums', 'album', ALBUM), ('artists', 'artist', ARTIST),
@@ -292,6 +379,51 @@ class Catalogue(unittest.TestCase):
                 self.assertFalse(image.info.get('progressive'))
             response.headers['Content-Length'] = str(ART_BYTES + 1)
             with self.assertRaises(ValueError): self.service._fetch_art(IMAGE)
+
+    def test_art_routes_match_and_discard_spotify_fetch_after_grant_change(self):
+        from PIL import Image
+        from sonos_smapi import SonosSmapiService
+
+        forwarded = SonosSmapiService('127.0.0.1', 0, 160, 'Plex', 212, 'Plex', Mock(), log=self.logs.append)
+        self.addCleanup(forwarded.close)
+        forwarded.start()
+        source = io.BytesIO()
+        Image.new('RGBA', (300, 600), (18, 84, 123, 255)).save(source, 'PNG')
+        self.client.grant_id = Mock(return_value='fixed')
+
+        def read(service, url):
+            conn = http.client.HTTPConnection('127.0.0.1', service.port, timeout=5)
+            try:
+                conn.request('GET', urlsplit(url).path)
+                response = conn.getresponse()
+                return response.status, response.getheader('Content-Type'), response.read()
+            finally:
+                conn.close()
+
+        spotify_url = self.service._art_path(IMAGE)
+        plex_url = forwarded._art_path('http://plex.local/cover')
+        with patch('sonos_smapi._read_art', return_value=source.getvalue()) as plex_fetch, \
+                patch('spotify_service.urllib.request.build_opener') as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.headers = {'Content-Type': 'image/png'}
+            response.read.return_value = source.getvalue()
+            art = read(self.service, spotify_url)
+            self.assertEqual(art[:2], (200, 'image/jpeg'))
+            self.assertEqual(art, read(forwarded, plex_url))
+            with Image.open(io.BytesIO(art[2])) as image:
+                self.assertEqual((image.format, image.mode, image.size), ('JPEG', 'RGB', (100, 200)))
+                self.assertFalse(image.info.get('progressive'))
+
+            def change_grant(_):
+                self.client.grant_id.return_value = 'different-login'
+                return source.getvalue()
+
+            response.read.side_effect = change_grant
+            self.assertEqual(read(self.service, self.service._art_path(IMAGE + '-new'))[0], 404)
+            self.assertEqual(read(self.service, spotify_url)[0], 404)
+            self.assertFalse(self.service.images or self.service.image_sources)
+            self.assertEqual(read(forwarded, plex_url), art)
+            plex_fetch.assert_called_once_with('http://plex.local/cover')
 
 
 if __name__ == '__main__':

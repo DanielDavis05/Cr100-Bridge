@@ -10,6 +10,7 @@ partly (GetTransportInfo always PLAYING), so transport goes to the coordinator.
 """
 from __future__ import annotations
 
+from contextlib import closing
 import html
 import http.client
 import http.server
@@ -50,19 +51,50 @@ DIDL_OPEN = ('<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" '
              'xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/">')
 
 
+_SONOS_RADIO_PREFIXES = ('x-rincon-mp3radio://', 'x-rincon-mp3radio:', 'aac://', 'hls-radio://')
+
+
+def normalize_stream_uri(uri):
+    """Canonicalize the transport schemes Sonos uses for radio URLs."""
+    uri = str(uri or '')
+    for prefix in _SONOS_RADIO_PREFIXES:
+        if uri.startswith(prefix):
+            rest = uri[len(prefix):]
+            return rest if rest.startswith(('http://', 'https://', 'mms://', 'mmsh://')) else 'http://' + rest
+    return uri
+
+
+def same_stream_uri(actual, expected):
+    """Compare the stream and full query, accounting for speaker scheme aliases."""
+    if not actual or not expected:
+        return False
+    if actual == expected:
+        return True
+    norm_a, norm_e = normalize_stream_uri(actual), normalize_stream_uri(expected)
+    if norm_a == norm_e:
+        return True
+    if actual.startswith(_SONOS_RADIO_PREFIXES) or expected.startswith(_SONOS_RADIO_PREFIXES):
+        strip = lambda u: u.split('://', 1)[1] if '://' in u else u
+        if strip(norm_a) == strip(norm_e):
+            return True
+    return False
+
+
 class UPnPFault(Exception):
     """A failed action; code is the UPnP error code (701, 800, ...) or None."""
 
     def __init__(self, action, code=None, detail=''):
         super().__init__('%s failed%s%s' % (action, ' (UPnP error %s)' % code if code else '',
                                             ': ' + detail if detail else ''))
-        self.code = code
+        self.action, self.code = action, code
 
 
-def container_rejected(error):
-    """Only retry a rejected format, never an ambiguous transport failure."""
+def container_rejected(error, action=None):
+    """Only an explicit fault on the encoding itself permits another attempt."""
     fault = error.__cause__
-    return isinstance(fault, UPnPFault) and fault.code in (714, 800)
+    return (isinstance(fault, UPnPFault) and fault.code in (714, 800)
+            and fault.action in ('AddURIToQueue', 'SetAVTransportURI')
+            and (action is None or fault.action == action))
 
 
 def base_url(location):
@@ -87,27 +119,43 @@ def soap(base, service, action, args=(), timeout=SOAP_TIMEOUT):
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response: data = response.read(4 * 1024 * 1024)
     except urllib.error.HTTPError as error:
-        code = re.search(rb'<errorCode>(\d+)</errorCode>', error.read(65536) or b'')
-        raise UPnPFault(action, int(code.group(1)) if code else None, 'HTTP %d' % error.code) from None
+        # Only a complete UPnP fault proves that an encoding was rejected.
+        # A truncated error response can follow a successful queue mutation.
+        try:
+            with error:
+                fault = ET.fromstring(error.read(65536))
+            value = fault.findtext('s:Body/s:Fault//u:UPnPError/u:errorCode', '', NS).strip()
+            code = int(value) if re.fullmatch(r'[0-9]{1,5}', value) else None
+        except (ET.ParseError, OSError, http.client.HTTPException):
+            code = None
+        raise UPnPFault(action, code, 'HTTP %d' % error.code) from None
     except (OSError, http.client.HTTPException) as error:
         raise UPnPFault(action, None, str(error)) from error
     try:
         answer = ET.fromstring(data).find('.//{%s}%sResponse' % (service_type, action))
     except ET.ParseError as error:
         raise UPnPFault(action, None, 'unreadable answer') from error
-    return {local(child.tag): child.text or '' for child in answer} if answer is not None else {}
+    if answer is None:
+        raise UPnPFault(action, None, 'missing action response')
+    return {local(child.tag): child.text or '' for child in answer}
 
 
 # --- DIDL-Lite ---------------------------------------------------------------------
-def parse_didl(text):
+def parse_didl(text, *, strict=False):
     """The items and containers in a DIDL-Lite document, as plain dicts."""
     if not text or not text.strip(): return []
     try: root = ET.fromstring(text)
-    except ET.ParseError: return []
+    except ET.ParseError as error:
+        if strict: raise ValueError('Unreadable DIDL-Lite') from error
+        return []
+    if strict and local(root.tag) != 'DIDL-Lite':
+        raise ValueError('Unexpected DIDL-Lite document')
     entries = []
     for element in root:
         tag = local(element.tag)
-        if tag not in ('item', 'container'): continue
+        if tag not in ('item', 'container'):
+            if strict: raise ValueError('Unexpected DIDL-Lite entry')
+            continue
         def child(name, ns='dc'):
             found = element.find('%s:%s' % (ns, name), NS)
             return (found.text or '').strip() if found is not None else ''
@@ -337,20 +385,20 @@ def discover(timeout=2.0):
     """Base URLs of the Sonos players answering an SSDP search, never the bridge's own."""
     search = ('M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 1\r\n'
               'ST: %s\r\n\r\n' % SEARCH_TARGET).encode()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
-    sock.settimeout(0.3)
     found = []
     try:
-        for _ in range(2): sock.sendto(search, ('239.255.255.250', 1900))
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            try: data, _ = sock.recvfrom(4096)
-            except socket.timeout: continue
-            base = search_response(data.decode('latin-1'))
-            if base and base not in found: found.append(base)
-    finally:
-        sock.close()
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)) as sock:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+            sock.settimeout(0.3)
+            for _ in range(2): sock.sendto(search, ('239.255.255.250', 1900))
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                try: data, _ = sock.recvfrom(4096)
+                except socket.timeout: continue
+                base = search_response(data.decode('latin-1'))
+                if base and base not in found: found.append(base)
+    except OSError as error:
+        raise UPnPFault('Discovery', None, 'Sonos multicast unavailable: %s' % error) from error
     return found
 
 

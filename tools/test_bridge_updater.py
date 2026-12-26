@@ -1,15 +1,17 @@
 """GitHub release checking, tarball extraction, atomic release swap, and restart timing."""
 import fcntl
+import http.client
 import io
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 import urllib.error
 
 import bridge_updater
@@ -53,7 +55,7 @@ class ReleaseTransactionTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.config = self.root / 'config.json'
         self.config.write_text('{}')
         self.bin = self.root / 'bin'
@@ -74,7 +76,7 @@ class ReleaseTransactionTests(unittest.TestCase):
         self.archive = buf.getvalue()
         self.restarted = Mock()
         self.runner = Mock(side_effect=self.build)
-        self.updater = self.make_updater()
+        self.updater = self.make_updater(managed=True)
         self.stages = self.updater.storage / 'bridge-staging'
         house = Mock(controller_resolver=lambda _: self.mac, devices=lambda: [], lock=threading.Lock())
         house.zp.PROFILE = {'sw': '34.16-37101'}
@@ -83,10 +85,11 @@ class ReleaseTransactionTests(unittest.TestCase):
         self.addCleanup(self.service.close)
         self.c = self.service.coordinator
 
-    def make_updater(self):
+    def make_updater(self, *, managed=False):
         updater = bridge_updater.BridgeReleaseUpdater(
             self.config, install_root=self.root, bin_dir=self.bin, systemd_dir=self.units,
-            compatible_path=None, command_runner=self.runner, restart_callback=self.restarted,
+            compatible_path=None, command_runner=self.runner,
+            restart_callback=None if managed else self.restarted,
             opener=lambda *a, **kw: _FakeResponse(self.archive))
         self.addCleanup(updater.close)
         return updater
@@ -203,6 +206,33 @@ class ReleaseTransactionTests(unittest.TestCase):
                         self.assertFalse(thread.is_alive())
                 self.assertEqual(errors, ['no space', 'no space'])
 
+    def test_interrupted_archive_fails_the_session_and_permits_immediate_retry(self):
+        faults = {
+            'http': Mock(side_effect=http.client.IncompleteRead(b'partial')),
+            'length': Mock(return_value=_FakeResponse(
+                self.archive, {'Content-Length': str(len(self.archive) + 1)})),
+            'gzip': Mock(return_value=_FakeResponse(self.archive[:len(self.archive) // 2])),
+            'trailer': Mock(return_value=_FakeResponse(self.archive[:-1])),
+        }
+        for name, fault in faults.items():
+            with self.subTest(fault=name):
+                token = self.begin(['one'])
+                with patch.object(self.updater, 'opener', fault):
+                    handler = object.__new__(update_transport._Upgrade)
+                    handler.connection = Mock()
+                    handler.server = Mock(transport=self.service.transport, players=['one'])
+                    handler.client_address = ('unused', 0)
+                    handler.rfile = io.BytesIO(b'HELLO\nDOWNLOAD\n')
+                    handler.wfile = io.BytesIO()
+                    handler.handle()
+                    self.assertIn(b'ERROR?phase=DOWNLOAD', handler.wfile.getvalue())
+                self.assertEqual(self.c.status(self.mac)['status'], 'failed')
+                self.assertIsNone(self.c.active)
+                self.assert_unchanged()
+                self.assertNotEqual(token, self.begin(['one']))
+                self.session(b'FLASHWRITE\nCANCEL\n')
+                self.assert_unchanged()
+
     def test_rollback_unit_reload_and_current_failures(self):
         original = os.replace
         for fault in ('b.service', 'reload', 'current'):
@@ -224,16 +254,39 @@ class ReleaseTransactionTests(unittest.TestCase):
     def test_manual_web_worker_activates_and_schedules_once(self):
         import webui
 
-        self.updater.restart_callback = None
-        bridge = Mock(bridge_update_lock=threading.Lock(), bridge_update_job={})
-        bridge.bridge_release_updater.return_value = self.updater
+        bridge = object.__new__(webui.Bridge)
+        bridge.bridge_update_lock = threading.Lock()
+        bridge.managed = True
+        bridge.bridge_update_job = {'target_commit': self.offer['target_commit']}
+        bridge._bridge_release_updater = self.updater
+        self.updater.current_root = self.old
         with patch.object(bridge_updater, 'DEFAULT_INSTALL_ROOT', self.root):
-            webui.Bridge._install_bridge_release(bridge, self.offer)
-        self.assertEqual(bridge.bridge_update_job, {'status': 'restarting', 'percent': 100})
+            bridge._install_bridge_release(self.offer)
+        receipt = self.updater.activation_status(bridge._bridge_update_token)
+        self.assertEqual(receipt['origin'], 'web')
+        public = bridge.bridge_info()['update']
+        self.assertEqual(public, {'status': 'restarting', 'percent': 100, 'target_commit': 'b' * 40})
         self.assertFalse(self.updater._jobs)
         self.assertEqual(self.updater.current_commit(), 'b' * 40)
         self.assertEqual(self.cli.read_bytes(), b'new cli')
         self.assertEqual(sum(call.args[0][0] == 'systemd-run' for call in self.runner.call_args_list), 1)
+        with (patch.object(bridge_updater, 'DEFAULT_INSTALL_ROOT', self.root),
+              patch.object(bridge_updater, 'HOST_INSTALL_LOCK', self.updater._install_lock_path),
+              patch('subprocess.run'), patch('release_install.wait_ready',
+                                             side_effect=[RuntimeError('not ready'), None])):
+            bridge_updater._restart_release(self.current.resolve(), 0)
+        with bridge.bridge_update_lock:
+            bridge._require_bridge_idle(self.updater)
+        failed = bridge.bridge_info()['update']
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('not ready', failed['error'])
+        self.assertNotIn(receipt['token'], json.dumps(failed))
+        bridge.bridge_update_job = {}
+        bridge._bridge_update_token = None
+        bridge._bridge_release_updater = self.make_updater()
+        bridge._bridge_release_updater.current_root = self.old
+        self.assertEqual(bridge.bridge_info()['update'], failed)
+        self.assert_unchanged()
 
     def test_cancel_during_download_does_not_publish_or_leak_the_tree(self):
         def cancel(percent):
@@ -261,17 +314,21 @@ class ReleaseTransactionTests(unittest.TestCase):
             self.session(b'FLASHWRITE\nREBOOT?Delay=30\n')
             self.assertEqual(self.c.status(self.mac)['status'], 'restarting')
             self.service.close()
-            restored = update_transport.BridgeUpdateCoordinator(Mock(), self.c.state_path)
+            restored = update_transport.BridgeUpdateCoordinator(
+                Mock(), self.c.state_path, activation_status=self.updater.activation_status)
             self.addCleanup(restored.close)
-            self.assertEqual(restored.status(self.mac)['status'], 'completed')
-            self.assertEqual(restored.installed_version, '34.16-37102')
+            self.assertEqual(restored.status(self.mac)['status'], 'restarting')
+            self.assertIsNone(restored.installed_version)
             restart, = [call.args[0] for call in self.runner.call_args_list
                         if call.args[0][0] == 'systemd-run']
             self.assertAlmostEqual(float(restart[-1]), 35, delta=1)
-            with patch('bridge_updater.time.monotonic', side_effect=[0, 36]):
+            with patch('bridge_updater.time.monotonic', side_effect=[0, 36]), \
+                    patch('release_install.wait_ready') as ready:
                 bridge_updater._restart_release(Path(restart[-2]), float(restart[-1]))
-            run.assert_called_once_with(['systemctl', '--no-block', 'restart',
-                                         'cr100-webui.service', 'cr100-bridge.service'], check=True)
+            run.assert_called_once_with(['systemctl', 'restart', *bridge_updater.SERVICES], check=True, timeout=60)
+            ready.assert_called_once_with(Path(restart[-2]))
+            self.assertEqual(restored.status(self.mac)['status'], 'completed')
+            self.assertEqual(restored.installed_version, '34.16-37102')
 
     def test_pending_build_is_protected_until_its_owner_exits(self):
         self.begin(['one', 'two'])
@@ -300,6 +357,20 @@ class ReleaseTransactionTests(unittest.TestCase):
             run.assert_not_called()
             self.assert_unchanged()
 
+    def test_changed_selection_between_player_reboots_cannot_be_overwritten(self):
+        with patch.object(bridge_updater, 'DEFAULT_INSTALL_ROOT', self.root):
+            self.begin(['one', 'two'])
+            self.session(b'FLASHWRITE\nREBOOT\n')
+            manual = self.root / 'manual'
+            manual.mkdir()
+            self.current.unlink()
+            self.current.symlink_to(manual)
+            self.assertIn(b'ERROR?phase=REBOOT', self.session(b'FLASHWRITE\nREBOOT\n'))
+        self.assertEqual(self.current.resolve(), manual)
+        self.assertEqual(self.cli.read_bytes(), b'old cli')
+        self.assertFalse(list((self.root / 'releases').iterdir()))
+        self.assertFalse(any(args.args[0][0] == 'systemd-run' for args in self.runner.call_args_list))
+
     def test_system_restart_survives_player_close_and_expedite(self):
         lock = self.root / 'host.lock'
         self.updater.restart_callback = None
@@ -309,9 +380,7 @@ class ReleaseTransactionTests(unittest.TestCase):
             self.session(b'FLASHWRITE\nREBOOT\n')
             self.assertEqual(self.current.resolve(), self.old)
             self.session(b'FLASHWRITE\nREBOOT\n')
-            with self.c.condition:
-                self.assertTrue(self.c.condition.wait_for(
-                    lambda: self.c.status(self.mac)['status'] == 'completed', timeout=2))
+            self.assertEqual(self.c.status(self.mac)['status'], 'restarting')
             self.assertEqual(self.updater.current_commit(), 'b' * 40)
             self.assertEqual(self.cli.read_bytes(), b'new cli')
             self.assertFalse(self.updater._jobs)
@@ -320,11 +389,298 @@ class ReleaseTransactionTests(unittest.TestCase):
             commands = [call.args[0] for call in self.runner.call_args_list]
             self.assertEqual(sum('--copy' in cmd for cmd in commands), 1)
             restart, = [cmd for cmd in commands if cmd[0] == 'systemd-run']
+            self.assertIn('--property=Restart=on-failure', restart)
             self.assertEqual(restart[-3], '--restart-release')
             self.assertEqual(float(restart[-1]), 5)
-            bridge_updater._restart_release(Path(restart[-2]), float(restart[-1]))
-            run.assert_called_once_with(['systemctl', '--no-block', 'restart',
-                                         'cr100-webui.service', 'cr100-bridge.service'], check=True)
+            with patch('release_install.wait_ready') as ready, patch('bridge_updater.time.sleep') as sleep:
+                bridge_updater._restart_release(Path(restart[-2]), float(restart[-1]))
+            run.assert_called_once_with(['systemctl', 'restart', *bridge_updater.SERVICES], check=True, timeout=60)
+            ready.assert_called_once_with(Path(restart[-2]))
+            sleep.assert_called_once_with(1)
+            self.assertEqual(self.updater.activation_status()['status'], 'completed')
+
+    def managed_release(self):
+        self.updater.restart_callback = None
+        self.enterContext(patch.object(bridge_updater, 'DEFAULT_INSTALL_ROOT', self.root))
+        self.enterContext(patch.object(bridge_updater, 'HOST_INSTALL_LOCK', self.updater._install_lock_path))
+        token = self.begin(['one'])
+        self.session(b'FLASHWRITE\nREBOOT\n')
+        self.assertEqual(self.c.status(self.mac)['status'], 'restarting')
+        self.assertEqual(self.updater.activation_status(token), dict(
+            token=token, origin='controller', target_commit='b' * 40, status='restarting', percent=100))
+        self.assertIsNone(self.updater.activation_status('different-token'))
+        release = self.current.resolve()
+        self.assertTrue((release / '.preparing').exists())
+        return token, release
+
+    def test_restart_failure_restores_files_restarts_both_services_and_allows_retry(self):
+        self.current.unlink()
+        self.current.symlink_to('old')
+        token, release = self.managed_release()
+        fault = subprocess.CalledProcessError(1, ['mock-restart'])
+        with patch('subprocess.run', side_effect=[fault, None, None, None]) as run, \
+                patch('release_install.wait_ready') as ready:
+            bridge_updater._restart_release(release, 0)
+        self.assertEqual([entry.args[0] for entry in run.call_args_list], [
+            ['systemctl', 'restart', *bridge_updater.SERVICES], ['systemctl', 'daemon-reload'],
+            ['systemctl', 'restart', 'cr100-webui.service'], ['systemctl', 'restart', 'cr100-bridge.service']])
+        ready.assert_called_once_with(self.old)
+        self.assertEqual(os.readlink(self.current), 'old')
+        self.assert_unchanged()
+        outcome = self.make_updater().activation_status(token)
+        self.assertEqual(outcome['status'], 'failed')
+        self.assertIn('mock-restart', outcome['error'])
+        self.assertEqual(self.c.status(self.mac)['status'], 'failed')
+        self.assertIsNone(self.c.installed_version)
+        self.assertNotEqual(self.begin(['one']), token)
+        self.session(b'CANCEL\n')
+
+    def test_readiness_timeout_verifies_rollback_and_preserves_history(self):
+        token, release = self.managed_release()
+        with patch('subprocess.run'), patch('release_install.wait_ready',
+                                            side_effect=[RuntimeError('readiness timeout'), None]) as ready:
+            bridge_updater._restart_release(release, 0)
+        self.assertEqual(ready.call_args_list, [call(release), call(self.old)])
+        self.assert_unchanged()
+        self.assertFalse((self.root / bridge_updater.PENDING).exists())
+        self.assertIn('readiness timeout', self.c.status(self.mac)['error'])
+        new_token, new_release = self.managed_release()
+        with patch('subprocess.run'), patch('release_install.wait_ready'):
+            bridge_updater._restart_release(new_release, 0)
+        rebuilt = self.make_updater()
+        self.assertEqual(rebuilt.activation_status(token)['status'], 'failed')
+        self.assertEqual(rebuilt.activation_status(new_token)['status'], 'completed')
+        self.assertEqual(rebuilt.activation_status()['token'], new_token)
+        self.assertEqual((self.root / bridge_updater.OUTCOMES).stat().st_mode & 0o777, 0o600)
+
+    def test_wrong_build_after_restart_is_not_readiness(self):
+        token, release = self.managed_release()
+        (release / build_info.STAMP).write_text(json.dumps({'commit': 'c' * 40}))
+        with patch('subprocess.run'), patch('release_install.wait_ready'):
+            bridge_updater._restart_release(release, 0)
+        self.assertIn('does not match', self.updater.activation_status(token)['error'])
+        self.assert_unchanged()
+
+    def test_interrupted_worker_is_recovered_on_service_startup(self):
+        token, release = self.managed_release()
+        # Use an isolated interpreter like systemd does. Exit without Python
+        # cleanup after the mocked restart, before readiness can be reported.
+        script = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import bridge_updater as worker
+worker.DEFAULT_INSTALL_ROOT = Path(sys.argv[2])
+worker.HOST_INSTALL_LOCK = Path(sys.argv[3])
+worker.subprocess.run = lambda *a, **kw: None
+worker.release_install.wait_ready = lambda release: os._exit(31)
+worker._restart_release(Path(sys.argv[4]), 0)
+"""
+        result = subprocess.run([sys.executable, '-I', '-S', '-B', '-c', script, Path(__file__).parent,
+                                 self.root, self.updater._install_lock_path, release], env={'PATH': ''}, timeout=10)
+        self.assertEqual(result.returncode, 31)
+        self.assertEqual(self.current.resolve(), release)
+        self.assertEqual(self.updater.activation_status(token)['status'], 'restarting')
+        self.runner.reset_mock()
+        rebuilt = self.make_updater(managed=True)
+        self.runner.assert_called_once()
+        self.assertEqual(self.runner.call_args.args[0][-3:], ['--restart-release', str(release), '0'])
+        with patch('subprocess.run') as run, patch('release_install.wait_ready') as ready:
+            bridge_updater._restart_release(release, 0)
+            run.reset_mock()
+            bridge_updater._restart_release(release, 0)
+            run.assert_not_called()
+        ready.assert_called_once_with(self.old)
+        self.assertIn('interrupted', rebuilt.activation_status(token)['error'])
+        self.assert_unchanged()
+
+    def test_startup_cannot_schedule_recovery_restores_selection_and_retains_backup(self):
+        token, release = self.managed_release()
+        self.runner.side_effect = OSError('service manager unavailable')
+        rebuilt = self.make_updater(managed=True)
+        self.assertEqual(self.current.resolve(), self.old)
+        self.assertTrue(release.exists())
+        self.assertEqual(self.cli.read_bytes(), b'old cli')
+        self.assertTrue(list(self.bin.glob('.cr100-*')))
+        self.assertEqual(rebuilt.activation_status(token)['status'], 'failed')
+        self.assertIn('service manager unavailable', rebuilt.activation_status(token)['error'])
+        self.runner.side_effect = self.build
+        self.make_updater(managed=True)
+        with patch('subprocess.run'), patch('release_install.wait_ready') as ready:
+            bridge_updater._restart_release(release, 0)
+        ready.assert_called_once_with(self.old)
+        self.assert_unchanged()
+
+    def test_interrupted_cleanup_replays_the_terminal_result_without_restarting(self):
+        token, release = self.managed_release()
+        with (patch('subprocess.run'), patch('release_install.wait_ready'),
+              patch.object(bridge_updater._Activation, 'cleanup', side_effect=KeyboardInterrupt)):
+            with self.assertRaises(KeyboardInterrupt):
+                bridge_updater._restart_release(release, 0)
+        self.assertTrue(list(self.bin.glob('.cr100-*')))
+        self.assertEqual(self.updater.activation_status(token)['status'], 'completed')
+        self.runner.reset_mock()
+        rebuilt = self.make_updater(managed=True)
+        self.runner.assert_not_called()
+        self.assertEqual(rebuilt.activation_status(token)['status'], 'completed')
+        self.assertEqual(self.current.resolve(), release)
+        self.assertFalse(list(self.bin.glob('.cr100-*')))
+        self.assertFalse((self.root / bridge_updater.PENDING).exists())
+
+    def test_failed_rollback_preserves_backups_until_next_worker_recovers(self):
+        token, release = self.managed_release()
+        with patch('subprocess.run'), patch('release_install.wait_ready', side_effect=RuntimeError('timeout')):
+            self.assertEqual(bridge_updater._restart_release(release, 0), 1)
+        self.assertEqual(self.current.resolve(), self.old)
+        self.assertTrue(list(self.bin.glob('.cr100-*')))
+        self.assertTrue((release / '.preparing').exists())
+        outcome = self.updater.activation_status(token)
+        self.assertEqual(outcome['status'], 'failed')
+        self.assertIn('Rollback incomplete', outcome['error'])
+        self.make_updater(managed=True)
+        with patch('subprocess.run') as run, patch('release_install.wait_ready') as ready:
+            self.assertEqual(bridge_updater._restart_release(release, 0), 0)
+        run.assert_not_called()
+        ready.assert_called_once_with(self.old)
+        self.assertFalse((self.root / bridge_updater.PENDING).exists())
+        self.assertEqual(self.updater.activation_status(token)['status'], 'failed')
+        self.assertNotIn('Rollback incomplete', self.updater.activation_status(token)['error'])
+        self.assert_unchanged()
+
+    def test_worker_retries_readiness_when_both_restored_services_missed_recovery(self):
+        token, release = self.managed_release()
+        self.runner.reset_mock()
+        restored = []
+
+        def starting(path):
+            if path == release:
+                raise RuntimeError('candidate failed')
+            self.assertEqual(path, self.old)
+            # Both startup scans run under the worker's host lock.
+            restored.extend(self.make_updater(managed=True) for _ in bridge_updater.SERVICES)
+            raise RuntimeError('previous release still starting')
+
+        with patch('subprocess.run'), patch('release_install.wait_ready', side_effect=starting):
+            self.assertEqual(bridge_updater._restart_release(release, 0), 1)
+        self.runner.assert_not_called()
+        self.assertEqual(len(restored), 2)
+        pending = self.root / bridge_updater.PENDING
+        self.assertEqual(json.loads(pending.read_text())['phase'], 'recovery-required')
+        self.assertIn('previous release still starting', restored[0].activation_status(token)['error'])
+        restored[0].download('blocked', self.offer, Mock())
+        with self.assertRaisesRegex(RuntimeError, 'awaiting restart verification or recovery'):
+            restored[0].install('blocked', self.offer, Mock())
+
+        # Simulate Restart=on-failure without another application startup.
+        with (patch('subprocess.run') as run,
+              patch('release_install.wait_ready', side_effect=[RuntimeError('still starting'), None]) as ready):
+            self.assertEqual(bridge_updater._restart_release(release, 0), 1)
+            self.assertTrue((release / '.preparing').exists())
+            self.assertTrue(list(self.bin.glob('.cr100-*/old')))
+            self.assertEqual(bridge_updater._restart_release(release, 0), 0)
+        run.assert_not_called()
+        self.assertEqual(ready.call_args_list, [call(self.old), call(self.old)])
+        self.assertFalse(pending.exists())
+        self.assertEqual(restored[1].activation_status(token), dict(
+            token=token, origin='controller', target_commit='b' * 40, percent=100,
+            status='failed', error='Bridge restart failed: candidate failed'))
+        self.assert_unchanged()
+        restored[0].download('next', self.offer, Mock())
+        restored[0].install('next', self.offer, Mock(), defer_activation=True)
+        restored[0].discard('next')
+        self.assert_unchanged()
+
+    def test_rollback_retries_only_the_failed_service_before_verifying(self):
+        token, release = self.managed_release()
+        fault = subprocess.CalledProcessError(1, ['mock-bridge-restart'])
+        with (patch('subprocess.run', side_effect=[None, None, None, fault]),
+              patch('release_install.wait_ready', side_effect=RuntimeError('candidate failed'))):
+            self.assertEqual(bridge_updater._restart_release(release, 0), 1)
+        self.assertIn('mock-bridge-restart', self.updater.activation_status(token)['error'])
+        with (patch('subprocess.run', side_effect=[fault, None]) as run,
+              patch('release_install.wait_ready') as ready):
+            self.assertEqual(bridge_updater._restart_release(release, 0), 1)
+            ready.assert_not_called()
+            self.assertTrue(list(self.bin.glob('.cr100-*/old')))
+            self.assertEqual(bridge_updater._restart_release(release, 0), 0)
+        self.assertEqual([entry.args[0] for entry in run.call_args_list], [
+            ['systemctl', 'restart', 'cr100-bridge.service']] * 2)
+        ready.assert_called_once_with(self.old)
+        self.assert_unchanged()
+
+    def test_worker_interrupted_during_rollback_readiness_resumes_without_restarts(self):
+        token, release = self.managed_release()
+        with (patch('subprocess.run'),
+              patch('release_install.wait_ready', side_effect=[RuntimeError('bad candidate'), KeyboardInterrupt])):
+            with self.assertRaises(KeyboardInterrupt):
+                bridge_updater._restart_release(release, 0)
+        self.assertTrue(list(self.bin.glob('.cr100-*/old')))
+        with patch('subprocess.run') as run, patch('release_install.wait_ready') as ready:
+            self.assertEqual(bridge_updater._restart_release(release, 0), 0)
+        run.assert_not_called()
+        ready.assert_called_once_with(self.old)
+        self.assertIn('bad candidate', self.updater.activation_status(token)['error'])
+        self.assert_unchanged()
+
+    def test_rollback_retries_broken_reload_without_repeated_service_restarts(self):
+        _, release = self.managed_release()
+        fault = OSError('reload failed')
+        with (patch('subprocess.run', side_effect=[None, fault, None, None]) as run,
+              patch('release_install.wait_ready', side_effect=RuntimeError('bad candidate'))):
+            self.assertEqual(bridge_updater._restart_release(release, 0), 1)
+        self.assertEqual([entry.args[0][-1] for entry in run.call_args_list[2:]], list(bridge_updater.SERVICES))
+        with patch('subprocess.run', side_effect=fault) as run, patch('release_install.wait_ready') as ready:
+            self.assertEqual(bridge_updater._restart_release(release, 0), 1)
+        run.assert_called_once_with(['systemctl', 'daemon-reload'], check=True, timeout=15)
+        ready.assert_not_called()
+        self.assertTrue(list(self.bin.glob('.cr100-*/old')))
+        with patch('subprocess.run') as run, patch('release_install.wait_ready') as ready:
+            self.assertEqual(bridge_updater._restart_release(release, 0), 0)
+        self.assertEqual([entry.args[0] for entry in run.call_args_list], [
+            ['systemctl', 'daemon-reload'], ['systemctl', 'restart', 'cr100-webui.service'],
+            ['systemctl', 'restart', 'cr100-bridge.service']])
+        ready.assert_called_once_with(self.old)
+        self.assert_unchanged()
+
+    def test_worker_protects_backups_and_rollback_releases_until_ready(self):
+        stale = self.root / 'releases/release-stale'
+        stale.mkdir(parents=True)
+        os.utime(stale, (1, 1))
+        for name in ('first', 'second'):
+            (stale.parent / ('release-' + name)).mkdir()
+        token, release = self.managed_release()
+
+        def starting(candidate):
+            self.assertEqual(candidate, release)
+            self.assertTrue(stale.exists())
+            self.assertTrue(list(self.bin.glob('.cr100-*')))
+            self.assertEqual(self.c.status(self.mac)['status'], 'restarting')
+            self.runner.reset_mock()
+            other = self.make_updater(managed=True)
+            self.runner.assert_not_called()
+            self.assertEqual(other.activation_status(token)['status'], 'restarting')
+
+        with patch('subprocess.run'), patch('release_install.wait_ready', side_effect=starting):
+            bridge_updater._restart_release(release, 0)
+        self.assertFalse(stale.exists())
+        self.assertFalse(list(self.bin.glob('.cr100-*')))
+        self.assertFalse((release / '.preparing').exists())
+        self.assertFalse((self.root / bridge_updater.PENDING).exists())
+        self.assertEqual(self.c.status(self.mac)['status'], 'completed')
+
+    def test_superseded_worker_never_restarts_or_overwrites_a_later_install(self):
+        token, release = self.managed_release()
+        manual = self.root / 'manual'
+        manual.mkdir()
+        self.current.unlink()
+        self.current.symlink_to(manual)
+        self.cli.write_bytes(b'manual')
+        with patch('subprocess.run') as run:
+            bridge_updater._restart_release(release, 0)
+            run.assert_not_called()
+        self.assertEqual(self.current.resolve(), manual)
+        self.assertEqual(self.cli.read_bytes(), b'manual')
+        self.assertEqual(self.updater.activation_status(token)['status'], 'failed')
 
 
 class BridgeUpdaterTests(unittest.TestCase):

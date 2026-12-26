@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -238,6 +237,25 @@ class StockBootstrap(unittest.TestCase):
         self.assertEqual(clock.sleeps, [30, 30, 30, 5])
         self.assertFalse((run_path / "upgrade-log.xml").exists())
 
+    def test_immediate_room_recovery_persists_without_changing_interrupted_outcome(self):
+        for launch, outcome in ((False, 'failed'), (True, 'uncertain')):
+            with self.subTest(launch=launch):
+                records = {MAC: dict(status='await_now_playing', room_recovered=False,
+                                     access_recovery_required=True, flash_launch_sent=launch)}
+                path = self.storage / 'state.json'
+                path.write_text(json.dumps(records))
+                room_path = self.write_room_recovery()
+                with patch.object(BootstrapManager, '_cleanup_interrupted_fixture'), \
+                        patch.object(stock_bootstrap, 'RoomIsolation') as rooms:
+                    rooms.return_value.restore.side_effect = lambda **kw: room_path.unlink()
+                    manager = BootstrapManager(self.config, self.state, self.run, self.pid, self.storage)
+                    self.addCleanup(manager.close)
+                self.assertIsNone(manager.startup_error)
+                for record in (manager.status(MAC), json.loads(path.read_text())[MAC]):
+                    self.assertEqual(record['status'], outcome)
+                    self.assertTrue(record['room_recovered'])
+                    self.assertFalse(record.get('access_recovery_required'))
+
     def test_recovery_retries_after_players_process_appears(self):
         records = {MAC: {"status": "await_now_playing", "message": "old",
                          "run_id": "20261119T000000Z-00000001", "controller_ip": "192.168.69.53",
@@ -408,7 +426,6 @@ class StockBootstrap(unittest.TestCase):
             manager._set(session.mac, "completed", "Preflight fixture completed.",
                          can_cancel=False)
 
-        self_outer = self
         with patch.object(stock_bootstrap, "AccessManager", FakeAccess), \
              patch.object(stock_bootstrap, "RoomIsolation", FakeRooms), \
              patch.object(manager, "_preflight_and_launch", side_effect=complete):

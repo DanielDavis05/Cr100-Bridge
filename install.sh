@@ -81,6 +81,9 @@ echo "Platform preflight passed: $MODEL / Kali / aarch64"
 ((EUID == 0)) || die 'Run with sudo: sudo ./install.sh (or pipe to sudo bash).'
 exec 9>/run/cr100-bridge-install.lock
 flock -n 9 || die 'Another CR100 installer is running.'
+ROOT=/opt/cr100-bridge
+CURRENT=$ROOT/current
+[[ ! -e "$ROOT/.restart-pending.json" ]] || die 'A bridge update is awaiting restart verification or recovery.'
 if [[ -z "$REPO" ]]; then
   if [[ -z "$SOURCE" ]]; then
     SCRIPT=${BASH_SOURCE[0]:-}
@@ -108,6 +111,18 @@ if [[ -n "$REPO" ]]; then
 fi
 [[ -f "$SOURCE/tools/distribution.py" ]] || die 'The source is not a complete CR100 bridge checkout.'
 
+# A piped installer has no checkout of its own. When the explicitly selected
+# tag and the host both predate the shared helper, use that tag's installer.
+if [[ -z ${BASH_SOURCE[0]:-} && ! -f "$SOURCE/tools/release_install.py" &&
+      ! -f "$CURRENT/tools/release_install.py" && -f "$SOURCE/install.sh" ]]; then
+  legacy_args=(--source "$SOURCE")
+  if ((!START)); then legacy_args+=(--no-start); fi
+  if ((!AIRPLAY)) && [[ -f "$SOURCE/scripts/install-airplay2.sh" ]]; then legacy_args+=(--skip-airplay); fi
+  exec 9>&-  # The bundled installer acquires its own lock.
+  bash "$SOURCE/install.sh" "${legacy_args[@]}"
+  exit 0
+fi
+
 # The source's registry says what this board's radio needs: packages, DKMS module, firmware patch.
 radio_field() { python3 "$SOURCE/tools/radio_platform.py" --board "$BOARD" --field "$1"; }
 RADIO=$(radio_field radio) || die "This release does not support $MODEL ($BOARD)."
@@ -129,19 +144,54 @@ if [[ -n "$RADIO_DKMS" ]]; then
 fi
 check_uplink
 
-install -d -m 755 /opt/cr100-bridge /opt/cr100-bridge/releases
+install -d -m 755 "$ROOT" "$ROOT/releases"
 install -d -m 700 /var/lib/cr100-bridge
-RELEASE=$(mktemp -d /opt/cr100-bridge/releases/release-XXXXXXXX)
+
+# Install the cleanup trap before creating the candidate. Early build errors
+# have no activation to restore. Incomplete rollback keeps the recovery files.
+RELEASE='' BACKUP='' ROLLBACK=0
+finish_install() {
+  local status=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  set +e
+  if ((ROLLBACK)) && ! restore_activation; then
+    echo "Rollback incomplete. Saved activation files retained at $BACKUP" >&2
+  else
+    [[ -z "$BACKUP" ]] || rm -rf -- "$BACKUP"
+    if ((status != 0)) && [[ -n "$RELEASE" && ! "$RELEASE" -ef "$CURRENT" ]]; then
+      rm -rf -- "$RELEASE"
+    fi
+  fi
+  rm -rf -- "$TEMP"
+  exit "$status"
+}
+trap finish_install EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+RELEASE=$(mktemp -d "$ROOT/releases/release-XXXXXXXX")
+: > "$RELEASE/.preparing"
 python3 "$SOURCE/tools/distribution.py" --copy "$RELEASE"
 chmod -R go-w "$RELEASE"
 python3 -m venv "$RELEASE/.venv"
 "$RELEASE/.venv/bin/python" -m pip install --disable-pip-version-check -r "$RELEASE/requirements.txt"
-(cd "$RELEASE/tools" && "$RELEASE/.venv/bin/python" -c \
- 'import ccmp, ha_client, sonos_backend, spotify_service, netstart_pair, scapy.all, zoneplayers, cast_playback; zoneplayers.load_peer_module(zoneplayers.DEFAULT_PEER_DIR)')
+HELPER=$RELEASE/tools/release_install.py
+# An explicitly selected older release may predate the shared helper.
+if [[ ! -f "$HELPER" ]]; then
+  # Pin the helper to the old release before switching the current symlink.
+  HELPER=$(readlink -e "$CURRENT/tools/release_install.py" 2>/dev/null || true)
+  if [[ ! -f "$HELPER" && -n ${BASH_SOURCE[0]:-} ]]; then
+    HELPER=$(readlink -e "$(dirname "${BASH_SOURCE[0]}")/tools/release_install.py" || true)
+  fi
+  [[ -f "$HELPER" ]] || die "Use the installer bundled with this older release."
+fi
+python3 "$HELPER" check "$RELEASE"
 
-chmod 755 "$RELEASE/scripts/install-airplay2.sh"
-if ((AIRPLAY)); then
-  "$RELEASE/scripts/install-airplay2.sh"
+if [[ -f "$RELEASE/scripts/install-airplay2.sh" ]]; then
+  chmod 755 "$RELEASE/scripts/install-airplay2.sh"
+  if ((AIRPLAY)); then "$RELEASE/scripts/install-airplay2.sh"; fi
 fi
 PAIR_STATE=$(systemctl show -p ActiveState --value cr100-pair.service 2>/dev/null || true)
 if [[ "$PAIR_STATE" == active || "$PAIR_STATE" == activating || "$PAIR_STATE" == deactivating ]]; then
@@ -157,12 +207,9 @@ fi
 
 # Snapshot the activation files, including the links created by WantedBy=multi-user.target.
 # Keep the saved current link on the same filesystem so rollback is an atomic rename.
-ROOT=/opt/cr100-bridge
-CURRENT=$ROOT/current
 OLD_RELEASE=$(readlink -e "$CURRENT" 2>/dev/null || true)
 [[ ! -e "$CURRENT" || -L "$CURRENT" ]] || die "$CURRENT is not a symlink."
 BACKUP=$(mktemp -d "$ROOT/.activation-XXXXXXXX")
-ROLLBACK=0
 FILES_CHANGED=0
 START_ATTEMPTED=0
 NM_CHANGED=0
@@ -176,7 +223,7 @@ for unit in "$RELEASE"/systemd/*.service; do
 done
 
 restore_activation() {
-  local failed=0 file unit
+  local failed=0 file unit check=web
   echo 'Activation failed. Restoring the previous installation.' >&2
   if ((START_ATTEMPTED)); then
     systemctl stop cr100-bridge.service cr100-webui.service || failed=1
@@ -201,29 +248,18 @@ restore_activation() {
     fi
   fi
   # Start independently so a broken radio cannot prevent recovery of the Web UI.
-  for unit in "${RUNNING[@]}"; do
-    systemctl start "$unit" || failed=1
-  done
+  if ((${#RUNNING[@]})); then
+    for unit in "${RUNNING[@]}"; do
+      systemctl start "$unit" || failed=1
+    done
+    if [[ -n "$OLD_RELEASE" && "$CURRENT" -ef "$OLD_RELEASE" &&
+          " ${RUNNING[*]} " == *" cr100-webui.service "* ]]; then
+      if [[ " ${RUNNING[*]} " == *" cr100-bridge.service "* ]]; then check=ready; fi
+      python3 "$HELPER" "$check" "$OLD_RELEASE" || failed=1
+    fi
+  fi
   return "$failed"
 }
-
-finish_install() {
-  local status=$?
-  trap - EXIT
-  trap '' HUP INT TERM
-  set +e
-  if ((ROLLBACK)) && ! restore_activation; then
-    echo "Rollback incomplete. Saved activation files retained at $BACKUP" >&2
-  else
-    rm -rf "$BACKUP"
-  fi
-  rm -rf "$TEMP"
-  exit "$status"
-}
-trap finish_install EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 if [[ -L "$CURRENT" ]]; then cp -a "$CURRENT" "$BACKUP/current"; fi
 for file in "${HOST_FILES[@]}"; do
@@ -279,36 +315,15 @@ fi
 if ((START)); then
   START_ATTEMPTED=1
   systemctl restart cr100-webui.service
-  # Readiness is an HTTP check, not just systemd's process-start result.
-  python3 - <<'PY'
-import time, urllib.request
-for attempt in range(50):
-    try:
-        with urllib.request.urlopen('http://127.0.0.1:8080/api/session', timeout=1) as response:
-            if response.status == 200: break
-    except OSError: time.sleep(0.2)
-else: raise SystemExit('Web UI did not start. Run: sudo journalctl -u cr100-webui.service -n 50')
-PY
+  python3 "$HELPER" web "$RELEASE"
   # The restarting supervisor prepares and verifies the radio on every attempt.
   systemctl start cr100-bridge.service
+  # A first installation can require a reboot to load newly patched firmware.
+  if [[ -n "$OLD_RELEASE" ]]; then python3 "$HELPER" ready "$RELEASE"; fi
 fi
+rm -f "$RELEASE/.preparing"
 ROLLBACK=0
-# Retain recent releases and both live/rollback targets; ignore unrelated paths.
-python3 - "$RELEASE" "$OLD_RELEASE" <<'PY'
-from pathlib import Path
-import shutil
-import sys
-release = Path(sys.argv[1]).resolve()
-root = release.parent
-protected = {release, (root.parent / 'current').resolve()}
-if sys.argv[2]: protected.add(Path(sys.argv[2]).resolve())
-candidates = sorted((path for path in root.iterdir()
-                     if path.name.startswith('release-') and not path.is_symlink() and path.is_dir()
-                     and path.resolve() != release), key=lambda path: (path.stat().st_mtime, path.name), reverse=True)
-protected.update(path.resolve() for path in candidates[:2])
-for path in candidates:
-    if path.resolve() not in protected: shutil.rmtree(path)
-PY
+python3 "$HELPER" prune "$RELEASE" "$OLD_RELEASE"
 ip -o -4 addr show scope global | awk '$2 != "wlan0" && $2 != "mon0" && $2 != "sonos0" {split($4,a,"/"); print "Web UI: http://" a[1] ":8080"}'
 echo 'Set your web password, choose the speaker source, select speakers, then pair from Controllers.'
 echo 'CLI pairing: sudo cr100-bridge pair'

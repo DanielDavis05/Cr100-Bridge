@@ -18,6 +18,8 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from stream_workers import CLIENT_TIMEOUT, StreamServer, terminate_child
+
 
 class RadioTranscodeError(Exception):
     pass
@@ -28,11 +30,6 @@ class _Source:
     url: str
     identity: str
     cancelled: threading.Event = dataclasses.field(default_factory=threading.Event)
-
-
-class _Server(http.server.ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
 
 
 class RadioTranscoder:
@@ -82,6 +79,7 @@ class RadioTranscoder:
 
             class Handler(http.server.BaseHTTPRequestHandler):
                 protocol_version = 'HTTP/1.0'
+                timeout = min(CLIENT_TIMEOUT, owner.read_timeout)
                 server_version = 'CR100Radio'
                 sys_version = ''
 
@@ -115,7 +113,6 @@ class RadioTranscoder:
                         self._headers()
 
                 def do_GET(self):
-                    self.connection.settimeout(owner.read_timeout)
                     token, source = self._source()
                     if source is None:
                         self.send_error(404)
@@ -153,7 +150,7 @@ class RadioTranscoder:
                             self.send_error(502, 'The station could not be converted')
                     finally:
                         if process is not None:
-                            owner._terminate(process)
+                            terminate_child(process)
                             with owner.lock:
                                 active = owner.processes.get(token)
                                 if active is not None:
@@ -162,7 +159,7 @@ class RadioTranscoder:
                                         owner.processes.pop(token, None)
                         owner.capacity.release()
 
-            try: self.server = _Server((self.host, self.port), Handler)
+            try: self.server = StreamServer((self.host, self.port), Handler)
             except OSError as error:
                 raise RadioTranscodeError('Radio conversion listener is unavailable: %s' % error) from error
             self.port = self.server.server_address[1]
@@ -234,22 +231,6 @@ class RadioTranscoder:
                 return os.read(process.stdout.fileno(), 32768)
         return b''
 
-    @staticmethod
-    def _terminate(process):
-        try:
-            if process.poll() is None:
-                process.terminate()
-            try:
-                process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=1)
-        except (OSError, ProcessLookupError):
-            pass
-        finally:
-            if process.stdout:
-                process.stdout.close()
-
     def _revoke(self, token):
         with self.lock:
             source = self.sources.pop(token, None)
@@ -257,7 +238,7 @@ class RadioTranscoder:
                 source.cancelled.set()
             processes = list(self.processes.get(token, ()))
         for process in processes:
-            self._terminate(process)
+            terminate_child(process)
 
     def stop(self, identity=None):
         with self.lock:

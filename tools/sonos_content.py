@@ -12,9 +12,7 @@ comes from the room's group coordinator; everything else from the room's own pla
 from __future__ import annotations
 
 import dataclasses
-import html
-import re
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 from content import (BROADCAST_CLASS, PAGE_LIMIT, PLAIN_SCHEMES, RADIO_PREFIX, TRACK_CLASS, ContentError,
                      ContentSource, Node)
@@ -64,25 +62,29 @@ class SonosContent(ContentSource):
         with self.lock: return self.library_versions.get(key, ({}, {}))
 
     def invalidate(self, key, queue):
+        # One direct backend is one Sonos household. A library event from any
+        # member supersedes pages and selections returned by the others, too.
         with self.lock:
-            group = key, queue
+            group = key if queue else None
             self.generations[group] = self.generations.get(group, 0) + 1
             for k in list(self.cache):
-                if k[0] == key and k[1].startswith('Q:') == queue: del self.cache[k]
+                if k[1].startswith('Q:') == queue and (not queue or k[0] == key): del self.cache[k]
+            if not queue:
+                self.nodes.clear()
+                self.by_uri.clear()
 
     def player(self, key, object_id):
-        uuid = self.backend.coordinator_of(key) if object_id.startswith('Q:') else key
-        speaker = self.backend.speaker(uuid) or self.backend.any_speaker()
+        if object_id.startswith('Q:'):
+            if self.backend.speaker(key) is None:
+                raise ContentError(720, 'The addressed Sonos player is unavailable')
+            speaker = self.backend.speaker(self.backend.coordinator_of(key))
+        else:
+            speaker = self.backend.speaker(key) or self.backend.any_speaker()
         if speaker is None: raise ContentError(720, 'Cannot process the request: no Sonos player is reachable')
         return speaker
 
-    def request(self, speaker, object_id, flag, start=0, count=1, *, revision=False, fresh=False):
-        """(entries, TotalMatches) from one Browse, cached briefly."""
-        cache_key = (speaker.uuid, object_id, flag, start, count)
-        group = speaker.uuid, object_id.startswith('Q:')
-        with self.lock: generation = self.generations.get(group, 0)
-        found = None if fresh else self.cached(cache_key, QUEUE_TTL if object_id.startswith('Q:') else BROWSE_TTL)
-        if found is not None: return found if revision else found[:2]
+    def request(self, speaker, object_id, flag, start=0, count=1):
+        """Read one page and its native update ID without holding the catalog lock."""
         try:
             result = soap(speaker.base, 'ContentDirectory', 'Browse', [
                 ('ObjectID', object_id), ('BrowseFlag', flag), ('Filter', '*'), ('StartingIndex', start),
@@ -91,17 +93,37 @@ class SonosContent(ContentSource):
             if error.code == 701: raise ContentError(701, 'No such object: %s' % object_id) from error
             self.log({'event': 'browse-failed', 'speaker': speaker.name, 'id': object_id, 'error': str(error)})
             raise ContentError(720, 'Cannot process the request: %s' % error) from error
-        found = (parse_didl(result.get('Result')), int(result.get('TotalMatches') or 0),
-                 result.get('UpdateID'))
-        with self.lock:
-            if generation == self.generations.get(group, 0): self.store(cache_key, found)
-        return found if revision else found[:2]
+        return parse_didl(result.get('Result')), int(result.get('TotalMatches') or 0), result.get('UpdateID')
+
+    def _browse(self, key, object_id, flag, start=0, count=1, *, fresh=False):
+        queue = object_id.startswith('Q:')
+        for _ in range(2):
+            speaker = self.player(key, object_id)
+            base = speaker.base
+            group = speaker.uuid if queue else None
+            cache_key = (speaker.uuid, object_id, flag, start, count, base)
+            with self.lock:
+                generation = self.generations.get(group, 0)
+                hit = None if fresh else self.cached(cache_key, QUEUE_TTL if queue else BROWSE_TTL)
+            if hit and hit[0] is speaker:
+                _, entries, total, revision = hit
+            else:
+                entries, total, revision = self.request(speaker, object_id, flag, start, count)
+            nodes = [self.node_from(entry, speaker) for entry in entries]
+            if speaker.base != base or queue and self.player(key, object_id) is not speaker: continue
+            # Page and registry writes must be part of the same catalog epoch,
+            # including a cached page revisited after an LRU eviction.
+            with self.lock:
+                if self.generations.get(group, 0) != generation: continue
+                if not hit or hit[0] is not speaker:
+                    self.store(cache_key, (speaker, entries, total, revision))
+                if not queue:
+                    for node in nodes: self.register(node)
+                return nodes, total, (speaker.uuid, revision)
+        raise ContentError(720, 'Content changed during Browse')
 
     def queue_page(self, key, start, count, *, fresh=False):
-        speaker = self.player(key, 'Q:0')
-        entries, total, revision = self.request(speaker, 'Q:0', 'BrowseDirectChildren', start,
-                                                min(count or PAGE_LIMIT, PAGE_LIMIT), revision=True, fresh=fresh)
-        return [self.node_from(entry, speaker) for entry in entries], total, (speaker.uuid, revision)
+        return self._browse(key, 'Q:0', 'BrowseDirectChildren', start, min(count or PAGE_LIMIT, PAGE_LIMIT), fresh=fresh)
 
     def queue_changed(self, key):
         self.invalidate(self.backend.coordinator_of(key), True)
@@ -128,7 +150,6 @@ class SonosContent(ContentSource):
             node.uri = res if upnp_class == TRACK_CLASS and res.startswith(PLAIN_SCHEMES) \
                 else RADIO_PREFIX + quote(object_id, safe='')
         if object_id in TOP: node.title, node.parent_id = TOP[object_id]
-        if not queued: self.register(node)   # queue IDs repeat in every room
         return node
 
     def top(self, key, object_id):
@@ -140,10 +161,7 @@ class SonosContent(ContentSource):
     def page(self, key, object_id, start, count):
         """(Nodes, TotalMatches) for children start.. of a container."""
         if object_id == 'AI:': return [], 0
-        speaker = self.player(key, object_id)
-        entries, total = self.request(speaker, object_id, 'BrowseDirectChildren', start,
-                                      min(count or PAGE_LIMIT, PAGE_LIMIT))
-        return [self.node_from(entry, speaker) for entry in entries], total
+        return self._browse(key, object_id, 'BrowseDirectChildren', start, min(count or PAGE_LIMIT, PAGE_LIMIT))[:2]
 
     # --- ContentSource --------------------------------------------------------------------
     def children(self, key, object_id):
@@ -156,14 +174,13 @@ class SonosContent(ContentSource):
 
     def metadata(self, key, object_id):
         if object_id == 'AI:': return self.top(key, object_id)
-        speaker = self.player(key, object_id)
         try:
-            entries, _ = self.request(speaker, object_id, 'BrowseMetadata')
+            nodes, _, _ = self._browse(key, object_id, 'BrowseMetadata')
         except ContentError as error:
             if error.code == 701 and object_id in TOP: return self.top(key, object_id)
             raise
-        if not entries: raise ContentError(701, 'No such object: %s' % object_id)
-        return self.node_from(entries[0], speaker)
+        if not nodes: raise ContentError(701, 'No such object: %s' % object_id)
+        return nodes[0]
 
     def browse(self, key, udn, object_id, flag, start=0, count=0):
         """(DIDL-Lite, NumberReturned, TotalMatches), paged by the player itself."""
@@ -172,26 +189,21 @@ class SonosContent(ContentSource):
         nodes, total = self.page(key, object_id, start, count)
         return self.didl(nodes, udn), len(nodes), total
 
-    def resolve(self, uri, metadata=''):
-        candidates = []
-        match = re.search(r'<(?:item|container)\b[^>]*?\bid="([^"]*)"', metadata or '')
-        if match: candidates.append(html.unescape(match.group(1)))
-        if uri.startswith('x-rincon-playlist:') and '#' in uri: candidates.append(uri.split('#', 1)[1])
-        if uri.startswith(RADIO_PREFIX): candidates.append(unquote(uri[len(RADIO_PREFIX):]))
-        with self.lock:
-            if uri in self.by_uri: candidates.append(self.by_uri[uri])
-            for object_id in candidates:
-                if object_id in self.nodes: return self.nodes[object_id]
-        # Not in the registry (bridge restarted since the CR100 browsed it): a track's own URI
-        # plays as it is; anything else the player can still describe.
+    def resolve_for(self, key, uri, metadata=''):
+        return self.resolve(uri, metadata, key=key)
+
+    def resolve(self, uri, metadata='', *, key=None):
+        node, candidates = self.registered_item(uri, metadata)
+        if node: return node
+        # After a restart or catalog update, plain tracks still play by URI.
+        # Recover a Sonos ID only if the household can still describe it.
         if uri.startswith(PLAIN_SCHEMES):
             return SonosNode(uri, '', '', uri, 'item', False, TRACK_CLASS, uri=uri, res=uri)
-        speaker = self.backend.any_speaker()
         for object_id in candidates:
-            if not speaker or not object_id.startswith(LIBRARY_PREFIXES + ('FV:2/',)): continue
+            if not object_id.startswith(LIBRARY_PREFIXES + ('FV:2/',)): continue
             try:
-                entries, _ = self.request(speaker, object_id, 'BrowseMetadata')
+                node = self.metadata(key, object_id)
             except ContentError:
                 continue
-            if entries: return self.node_from(entries[0], speaker)
+            if node.object_id == object_id: return node
         return None

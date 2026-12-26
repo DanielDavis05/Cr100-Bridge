@@ -9,7 +9,21 @@ Enable **AirPlay 2** per speaker on the Web UI **Speakers** page to advertise an
 3. The bridge wraps live PCM in a streaming RIFF/WAV header directly in Python (`tools/cast_stream.py`)—zero transcode overhead and near-instant playback latency on Sonos S1—and sends that LAN URL to the speaker's group coordinator (or an optional FFmpeg MP3 320 kbps fallback for Home Assistant speakers that do not accept live WAV).
 4. On Sonos S1, targeting the room's **group coordinator** preserves Sonos multi-room synchronization across the existing group without clearing `Q:0`.
 5. While AirPlay is active, the bridge pushes real-time track title, artist, album, and cover art to both the Sonos S1 speaker (so the Sonos app displays the current song and artwork) and the CR100 virtual ZonePlayer (with remote transport controls `Play`, `Pause`, `Stop`, `Next`, `Previous`), forwarding CR100 button presses back to the iPhone/Mac over D-Bus (`org.gnome.ShairportSync.RemoteControl`).
-6. Volume syncs in both directions between the AirPlay sender and the speaker (with echo suppression and an optional maximum volume cap). Pausing AirPlay keeps the session and track visible on the CR100 so playback can be resumed from either the CR100 or the AirPlay client. When the AirPlay client disconnects or you stop casting, the speaker automatically restores its previous media source, queue track/position, and playback state (playing, paused, or stopped) while keeping the current volume level. Starting another source on the CR100, Sonos S1 app, or an alarm cleanly ends the AirPlay session and drops the AirPlay client without overriding the new selection.
+6. Volume syncs in both directions with echo suppression. The optional `max_volume` setting limits each speaker when AirPlay changes the volume.
+
+## Pausing, switching and disconnecting
+
+Pause keeps the AirPlay session and track visible on the CR100. Resume from the CR100 or the sender. After a long pause or a move to a different group, the bridge checks which stream the destination has selected before restarting it. If the speaker cannot confirm the stream, try Play again when it is reachable. Choosing a different source on the CR100, the speaker, or an alarm ends casting and leaves that choice in place. An earlier radio lookup cannot reclaim the room after AirPlay takes over.
+
+When another sender interrupts the session, the bridge clears the previous sender’s name, track details and artwork. The original speaker selection is still saved for when casting ends.
+
+Disconnect the sender or press Stop on the CR100 to return to the previous source at the current volume. Previously playing media resumes automatically. Paused and stopped selections stay silent until you press Play.
+
+If AirPlay interrupts a ringing alarm, disconnecting leaves the speaker silent. The bridge never restarts the alarm’s station or chime. If a new alarm starts or you select another source while the bridge is restoring playback, the bridge stops sending restore commands.
+
+- **Sonos S1** restores the selected source, queue track, play mode and position where the source supports seeking. The speaker may show a reselected paused track as stopped.
+- **Radio and bridge queues** retain the station, episode or queue selection. Play reacquires the stream and uses the saved position for a seekable episode or paused queue track.
+- **Other Home Assistant players** may only load a media ID by starting playback. The bridge keeps a paused or stopped selection in memory and shows it on the CR100. Press Play on the CR100 to reload the original media ID and seek if supported. This requires the player to have reported an ID that is still playable. A new selection or a bridge restart discards this saved state.
 
 ## Setup on existing Pis
 
@@ -52,6 +66,8 @@ Global `airplay` section:
   "max_volume": 100
 }
 ```
+
+`max_volume` ranges from 1 to 100. With volume sync enabled, a group volume change applies the same adjustment to each member, then limits each result individually. For example, with a limit of 40, increasing a group from an average of 20 to 40 changes levels of 10 and 30 to 30 and 40. The resulting average can be below the requested level. This setting applies only to volume changes from AirPlay. The CR100 and physical volume controls retain their normal range.
 
 ## Limits
 

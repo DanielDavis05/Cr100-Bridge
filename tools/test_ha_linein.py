@@ -119,6 +119,24 @@ class Inputs(unittest.TestCase):
         self.inputs.subscriptions[UUID1][1].healthy = False
         self.assertEqual(self.inputs.sources(), [])
 
+    def test_deleted_source_is_withdrawn_and_republished_on_return_before_registry_refresh(self):
+        self.inputs.refresh()
+        original = self.inputs.sources()
+        self.assertEqual([source['id'] for source in original], [KITCHEN])
+        published = []
+        self.inputs.changed = lambda: published.append(self.inputs.sources())
+        state = self.ha.states.pop(KITCHEN)
+        for listener in list(self.ha.listeners): listener(KITCHEN, None)
+        self.assertEqual(self.inputs.sources(), [])
+        self.assertEqual(published, [[]])
+        for value in ('unknown', 'unavailable', 'playing'):
+            self.ha.states[KITCHEN] = dict(state, state=value)
+            for listener in list(self.ha.listeners): listener(KITCHEN, self.ha.states[KITCHEN])
+        self.assertEqual(published, [[], original])
+        self.assertEqual(len(self.listener.subscriptions), 2)
+        self.inputs.close()
+        self.assertEqual(self.ha.listeners, [])
+
     def test_source_uri_is_exact_and_not_a_tv_or_arbitrary_uri(self):
         self.assertEqual(source_uuid('x-rincon-stream:' + UUID1), UUID1)
         for uri in (None, '', 'x-sonos-htastream:' + UUID1 + ':spdif',

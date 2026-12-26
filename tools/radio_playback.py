@@ -10,22 +10,36 @@ import collections
 import hashlib
 import html
 import json
-import re
 import threading
 import time
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from backends import ArtStore, BackendError, didl, hms, track_revision
 from content import BROADCAST_CLASS, ContentSource, Node
-from radiotime import RadioTimeError
+from radio_catalog import radio_id, radio_uri
+from radiotime import RadioTimeError, song_fields
 from radio_transcode import RadioTranscodeError
+from sonos_upnp import container_rejected, same_stream_uri
 
-RADIO_URI = 'x-rincon-mp3radio://bridge-radio/'
 RETRY_DELAYS = (1, 2, 4)
+RECOVERY_SECONDS = 30
 USER_AGENT = 'CR100Bridge/1.0 (Radio metadata and artwork)'
+
+
+class RadioSelectionError(BackendError):
+    """Radio could not prepare a source. No renderer command was dispatched."""
+
+
+class _DirectorySelectionError(RadioSelectionError, RadioTimeError):
+    """Keep the public directory error code/status available to callers."""
+
+
+class _Superseded(BackendError):
+    """A newer action owns the destination. Do not try alternatives or a chime."""
 
 
 def item_value(item, key, default=''):
@@ -38,53 +52,6 @@ def item_data(item):
         value = item_value(item, key, None)
         if value is not None: data.setdefault(key, value)
     return data
-
-
-def radio_uri(item_id):
-    return RADIO_URI + urllib.parse.quote(item_id, safe='')
-
-
-def radio_id(uri):
-    uri = str(uri or '')
-    if uri.startswith(RADIO_URI):
-        return urllib.parse.unquote(uri[len(RADIO_URI):].partition('?')[0])
-    if uri.startswith('x-cr100-radio:'): return urllib.parse.unquote(uri[len('x-cr100-radio:'):])
-    parsed = urllib.parse.urlsplit(uri)
-    if parsed.scheme in ('x-sonosapi-stream', 'x-sonosapi-radio', 'x-sonos-http', 'x-sonosapi-show', 'x-sonosapi-rtrecent') \
-            and urllib.parse.parse_qs(parsed.query).get('sid') == ['254']:
-        identity = urllib.parse.unquote(parsed.path)
-        if parsed.scheme == 'x-sonos-http': identity = identity.removesuffix('.mp3')
-        if re.fullmatch(r'[spt]\d+', identity):
-            return {'s': 'station', 'p': 'show', 't': 'episode'}[identity[0]] + ':' + identity
-        if re.fullmatch(r'(?:station:s\d+|show:p\d+|episode:t\d+|custom:[\w-]+)', identity): return identity
-    return None
-
-
-_SONOS_RADIO_PREFIXES = ('x-rincon-mp3radio://', 'x-rincon-mp3radio:', 'aac://', 'hls-radio://')
-
-
-def _normalize_stream_uri(uri):
-    uri = str(uri or '')
-    for prefix in _SONOS_RADIO_PREFIXES:
-        if uri.startswith(prefix):
-            rest = uri[len(prefix):]
-            return rest if rest.startswith(('http://', 'https://', 'mms://', 'mmsh://')) else 'http://' + rest
-    return uri
-
-
-def _same_stream_uri(actual, expected):
-    if not actual or not expected:
-        return False
-    if actual == expected:
-        return True
-    norm_a, norm_e = _normalize_stream_uri(actual), _normalize_stream_uri(expected)
-    if norm_a == norm_e:
-        return True
-    if actual.startswith(_SONOS_RADIO_PREFIXES) or expected.startswith(_SONOS_RADIO_PREFIXES):
-        strip = lambda u: u.split('://', 1)[1] if '://' in u else u
-        if strip(norm_a) == strip(norm_e):
-            return True
-    return False
 
 
 class RadioImages:
@@ -232,6 +199,45 @@ class RadioSession:
     bookmark_at: float = 0
     profile_at: float = 0
     profile_pending: bool = False
+    healthy_since: float | None = None
+    deferred: bool = False
+    parked_uri: str = ''
+    renderer: object = None
+    speaker: object = None
+    # Alarm ownership follows the selection across stream/decoder replacements,
+    # even after a healthy interval has cleared the retry counter.
+    selection_generation: str = ''
+
+    def settled(self, now):
+        return now - self.started > (2 if self.finite else 8)
+
+
+@dataclasses.dataclass
+class _Selection:
+    origin: str
+    room: str
+    renderer: object
+    speaker: object
+    generation: str = dataclasses.field(default_factory=lambda: uuid.uuid4().hex)
+    transport: object = None
+    reconnect: RadioSession | None = None
+    before_dispatch: Callable[[], bool | None] | None = None
+    dispatched: bool = False
+    halt: bool = False
+
+    def guard_dispatch(self):
+        # The shared renderer helpers also use Radio's URI comparison.
+        from provider_playback import check_writes
+        try:
+            check_writes()
+            if self.before_dispatch is None: return
+            ready = self.before_dispatch()
+        except (BackendError, OSError, ValueError) as error:
+            # A caller may already have changed the renderer (e.g. the alarm
+            # volume). Do not retry the hook or fall back to a chime.
+            raise _Superseded('Radio dispatch could not be confirmed') from error
+        if ready is False:
+            raise _Superseded('Radio selection was cancelled before dispatch')
 
 
 class RadioPlayback:
@@ -241,6 +247,9 @@ class RadioPlayback:
         self.log, self.clock, self.lock = log, clock, threading.RLock()
         self.sessions, self.stop_event = {}, threading.Event()
         self.play_requests, self.transport_locks = {}, {}
+        # Lookups may overlap. A failed lookup must not revoke the installed
+        # session or a later request. Dispatches serialize independently per room.
+        self._pending, self._dispatching, self._controls = {}, {}, {}
         self.art = RadioArtStore(log)
         self.covers = cover_lookup or CoverLookup()
         self.transcoder = transcoder
@@ -257,9 +266,11 @@ class RadioPlayback:
             sessions = list(self.sessions.values())
             self.sessions.clear()
             self.play_requests.clear()
+            self._pending.clear()
+            for request in self._dispatching.values():
+                request.halt = True
         for session in sessions:
-            self.save_bookmark(session)
-            if self.transcoder is not None: self.transcoder.stop(session.generation)
+            self._retire(session)
         if self.thread and self.thread is not threading.current_thread(): self.thread.join(2)
 
     def coordinator(self, udn):
@@ -280,6 +291,30 @@ class RadioPlayback:
 
     def is_current(self, session):
         return self.sessions.get(session.room) is session
+
+    @staticmethod
+    def _speaker(room):
+        speaker = getattr(room, 'coordinator', None)
+        if speaker is not None and hasattr(speaker, 'uuid'):
+            # The same Sonos object can be rediscovered at a different address.
+            return speaker.uuid, getattr(speaker, 'base', '')
+        return speaker
+
+    def _destination_current(self, owner):
+        player = self.household.by_udn.get(owner.room)
+        return (player is not None and self.coordinator(owner.room) == owner.room
+                and player.state.backend is owner.renderer
+                and self._speaker(owner.renderer) == owner.speaker)
+
+    def _check_selection(self, request, reconnect=None):
+        with self.lock:
+            if (self.stop_event.is_set() or self._pending.get(request.room) is not request
+                    or self.coordinator(request.origin) != request.room
+                    or not self._destination_current(request)
+                    or reconnect is not None and (
+                        not self.is_current(reconnect) or not self._owns_stream(reconnect)
+                        or not self._request_current(request.room, reconnect.generation))):
+                raise _Superseded('Radio selection was superseded')
 
     def station_metadata(self, item, uri, art='', *, stream_format=None):
         data = item_data(item)
@@ -317,151 +352,247 @@ class RadioPlayback:
                            item_value(item, 'duration', None), uri=url, item_id=node.object_id)
         return node
 
-    def play(self, udn, item_id, *, start_index=0, retry_count=0, reconnect=None):
-        player = self.player(udn)
-        room = player.state.backend
-        if room is not None: room.require('radio_play')
-        generation = uuid.uuid4().hex
+    def play(self, udn, item_id, *, start_index=0, retry_count=0, reconnect=None,
+             before_dispatch=None, position=None):
+        """Resolve first, then run before_dispatch before each renderer command.
+
+        On Sonos the guard runs before SetAVTransportURI and again before Play.
+        """
+        return self._select(udn, item_id, start_index=start_index, retry_count=retry_count,
+                            reconnect=reconnect, before_dispatch=before_dispatch, position=position)
+
+    def restore_selection(self, udn, item_id, state, position=0):
+        """Restore a displaced selection silently. Play must reacquire its stream."""
+        if state not in ('STOPPED', 'PAUSED_PLAYBACK'):
+            raise RadioSelectionError('Only paused or stopped Radio selections can be restored')
+        return self._select(udn, item_id, state=state, position=max(0, float(position or 0)))
+
+    def _select(self, udn, item_id, *, state='PLAYING', start_index=0, retry_count=0,
+                reconnect=None, before_dispatch=None, position=None):
+        restoring = state != 'PLAYING'
         with self.lock:
-            if self.stop_event.is_set(): raise BackendError('Radio playback is closed')
-            # A reconnect owns no new request until it installs a replacement.
-            # Failed lookups leave the old session eligible for the next attempt.
-            if reconnect is None:
-                self.play_requests[player.config.udn] = generation
-                request = generation
+            if self.stop_event.is_set():
+                raise _Superseded('Radio playback is closed')
+            player = self.player(udn)
+            key, room = player.config.udn, player.state.backend
+            if restoring and (key in self._pending or key in self.sessions):
+                raise _Superseded('Radio selection was superseded')
+            if reconnect is not None and (key in self._pending or not self.is_current(reconnect)
+                    or not self._request_current(key, reconnect.generation) or not self._owns_stream(reconnect)):
+                raise _Superseded('Radio selection was superseded')
+            request = _Selection(udn, key, room, self._speaker(room), reconnect=reconnect,
+                                 before_dispatch=before_dispatch)
+            self._pending[key] = request
+            transport_lock = self.transport_locks.setdefault(key, threading.RLock())
+            self._controls.setdefault(key, threading.RLock())
+        try:
+            prior = self.backend_uri(room) if restoring else ''
+            if room is not None: room.require('radio_play')
+            transport = getattr(room, 'transport_call', None)
+            if callable(transport):
+                pin = getattr(room, '_sonos_transport', None)
+                request.transport = pin() if callable(pin) else transport
+            item = self.catalog.metadata(item_id)
+            self._check_selection(request, reconnect)
+            if item_value(item, 'kind') not in ('station', 'custom', 'episode'):
+                raise RadioSelectionError('Choose a station or an episode to play')
+            finite = item_value(item, 'kind') == 'episode'
+            data = item_data(item)
+            session = RadioSession(key, item_id, item, '', generation=request.generation, state=state,
+                                   selection_generation=reconnect.selection_generation if reconnect else request.generation,
+                                   finite=finite, renderer=room, speaker=request.speaker,
+                                   title=item_value(item, 'title'), duration=item_value(item, 'duration', None),
+                                   retries=retry_count, deferred=restoring, last_position=position or 0,
+                                   program=data.get('current_track') or data.get('program', ''))
+            fallback = self._station_art(item)
+            session.art = self.art.path_for(fallback, revision='station:' + item_id, prefetch=not restoring)
+            # HA play_media starts audio immediately. Keep a local selection
+            # until Play on such renderers. Sonos can select a URI silently.
+            if restoring and request.transport is None:
+                with transport_lock:
+                    request.guard_dispatch()
+                    with self._controls[key], self.lock:
+                        self._check_selection(request)
+                        if self.backend_uri(room) not in ('', prior):
+                            raise _Superseded('The renderer source changed during Radio restoration')
+                        session.parked_uri = prior
+                        previous = self._install(request, session)
             else:
-                request = reconnect.generation
-                if (player.config.udn != reconnect.room or not self.is_current(reconnect)
-                        or not self._request_current(reconnect.room, request)):
-                    raise BackendError('Radio selection was superseded')
-            transport_lock = self.transport_locks.setdefault(player.config.udn, threading.Lock())
-        item = self.catalog.metadata(item_id)
-        if item_value(item, 'kind') in ('folder', 'show', 'action', 'message'):
-            raise BackendError('Choose a station or an episode to play')
-        formats = getattr(room, 'radio_formats', lambda: ('mp3', 'aac', 'hls', 'wma', 'ogg'))() if room else ('mp3', 'aac', 'hls', 'wma', 'ogg')
-        try: streams = self.catalog.resolve(item_id, formats=formats)
-        except RadioTimeError as error:
-            if error.code not in ('unavailable', 'format'): raise
-            streams = []
-        transcode_fallback = False
-        if not streams and self.transcoder is not None and self.transcoder.available:
-            # HLS is a container, even when Tune labels its codec "mp3".
-            # Older Sonos renderers cannot play MP3-in-HLS; expose supported
-            # audio through the same continuous MP3 route as legacy WMA.
-            streams = self.catalog.resolve(item_id, formats=('wma', 'hls'))
-            transcode_fallback = bool(streams)
-        if not streams: raise BackendError('No compatible stream is available')
+                formats = getattr(room, 'radio_formats', lambda: ('mp3', 'aac', 'hls', 'wma', 'ogg'))()
+                try:
+                    streams = self.catalog.resolve(item_id, formats=formats)
+                except RadioTimeError as error:
+                    if error.code not in ('unavailable', 'format'): raise
+                    streams = []
+                self._check_selection(request, reconnect)
+                convert = not streams and self.transcoder is not None and self.transcoder.available
+                if convert:
+                    streams = self.catalog.resolve(item_id, formats=('wma', 'hls'))
+                if not streams: raise RadioSelectionError('No compatible stream is available')
+                with transport_lock:
+                    previous = self._start_stream(request, player, session, streams, formats, convert,
+                                                  start_index, prior)
+        except _Superseded:
+            raise
+        except (BackendError, RadioTimeError, RadioTranscodeError, ValueError, KeyError, OSError) as error:
+            self._check_selection(request)
+            if request.dispatched:
+                # Even an error may mean the renderer applied the command.
+                raise BackendError('Station playback failed: %s' % error) from error
+            if isinstance(error, RadioTimeError):
+                raise _DirectorySelectionError(str(error), error.code, error.status) from error
+            raise RadioSelectionError(str(error)) from error
+        finally:
+            with self.lock:
+                if self._pending.get(key) is request:
+                    self._pending.pop(key)
+        if previous:
+            self._retire(previous)
+        if not restoring:
+            try:
+                self.store.record_history(item.as_dict() if hasattr(item, 'as_dict') else data)
+            except (AttributeError, TypeError, ValueError, OSError) as error:
+                self.log({'event': 'radio-history-error', 'error': str(error)})
+            threading.Thread(target=self.refresh_profile, args=(session,), daemon=True).start()
+            if finite:
+                if position is None and self.store.settings().get('episode_resume', True):
+                    bookmark = getattr(self.store, 'bookmark', lambda _: None)(item_id)
+                    position = (bookmark or {}).get('position')
+                if position and position > 0:
+                    threading.Thread(target=self.resume_episode, args=(session, position), daemon=True).start()
+        self.changed(key)
+        return session.generation
+
+    def _install(self, request, session):
+        # Called under self.lock. Only a successful selection changes ownership.
+        self._check_selection(request)
+        previous = self.sessions.get(session.room)
+        session.started = self.clock()
+        session.healthy_since = session.started
+        session.profile_pending = not session.deferred
+        self.sessions[session.room] = session
+        self.play_requests[session.room] = session.generation
+        self._pending.pop(session.room)
+        self._dispatching.pop(session.room, None)
+        return previous
+
+    def _start_stream(self, request, player, session, streams, formats, convert, start_index, prior):
+        room, reconnect = request.renderer, request.reconnect
         failure = None
         ordered = list(enumerate(streams))
-        ordered = ordered[start_index % len(ordered):] + ordered[:start_index % len(ordered)]
-        for stream_index, stream in ordered:
+        start_index %= len(ordered)
+        for index, stream in ordered[start_index:] + ordered[:start_index]:
+            self._check_selection(request, reconnect)
             raw_url = item_value(stream, 'url')
-            if not raw_url or not raw_url.startswith(('http://', 'https://', 'mms://', 'mmsh://')): continue
-            stream_format = item_value(stream, 'format') or urllib.parse.urlsplit(raw_url).path.rsplit('.', 1)[-1].lower()
-            convert = transcode_fallback and stream_format not in formats
-            wants_https_proxy = bool(room and getattr(room, 'radio_proxy_https', lambda: False)()
-                                     and raw_url.startswith('https://')
-                                     and self.transcoder is not None and self.transcoder.available)
-            used_transcoder = False
-            try:
-                with transport_lock:
-                    with self.lock:
-                        if not self._request_current(player.config.udn, request):
-                            raise BackendError('Radio selection was superseded')
-                    play_url = raw_url
-                    # prepare() revokes a previous source of the same identity;
-                    # prepare only the alternative being attempted right now.
-                    if convert:
-                        play_url = self.transcoder.prepare(raw_url, identity=generation)
-                        used_transcoder = True
-                    elif wants_https_proxy:
-                        try:
-                            play_url = self.transcoder.prepare(raw_url, identity=generation)
-                            used_transcoder = True
-                        except RadioTranscodeError:
-                            play_url = raw_url
-
-                    def _start(target_url, is_transcoded):
-                        md = self.station_metadata(item, target_url, stream_format='mp3' if is_transcoded else stream_format)
-                        policy_args = {'InstanceID': '0', 'CurrentURI': radio_uri(item_id),
-                                       'CurrentURIMetaData': md}
-                        before = getattr(self.household, 'before_playback_action', None)
-                        if room is not None and callable(before):
-                            intercepted, _ = before(room, 'AVTransport', 'SetAVTransportURI', policy_args)
-                            if intercepted is not None:
-                                return None, md, policy_args
-                        # Preparation and policy checks may outlive a manual Stop.
-                        with self.lock:
-                            if not self._request_current(player.config.udn, request):
-                                raise BackendError('Radio selection was superseded')
-                        if room is not None:
-                            if item_value(item, 'kind') == 'episode':
-                                play_ep = getattr(room, 'play_episode', None)
-                                played = play_ep(self._episode_node(player, item, target_url)) if callable(play_ep) else room.play_item(self._episode_node(player, item, target_url))
-                            else:
-                                played = room.play_radio(target_url, md)
-                            return (played or target_url), md, policy_args
-                        player.state.transport = 'PLAYING'
-                        return target_url, md, policy_args
-
-                    try:
-                        played_uri, md, policy_args = _start(play_url, used_transcoder)
-                    except BackendError:
-                        with self.lock:
-                            if not self._request_current(player.config.udn, request): raise
-                        if room is not None and not used_transcoder and self.transcoder is not None and self.transcoder.available:
-                            play_url = self.transcoder.prepare(raw_url, identity=generation)
-                            used_transcoder = True
-                            played_uri, md, policy_args = _start(play_url, True)
-                        else:
+            if not raw_url or not raw_url.startswith(('http://', 'https://', 'mms://', 'mmsh://')):
+                continue
+            fmt = item_value(stream, 'format') or urllib.parse.urlsplit(raw_url).path.rsplit('.', 1)[-1].lower()
+            can_proxy = self.transcoder is not None and self.transcoder.available
+            if convert and fmt not in formats:
+                alternatives = (True,)
+            elif can_proxy and raw_url.startswith('https://') and getattr(room, 'radio_proxy_https', lambda: False)():
+                alternatives = (True, False)
+            else:
+                alternatives = (False, True) if can_proxy else (False,)
+            for proxy in alternatives:
+                self._check_selection(request, reconnect)
+                session.stream_index, session.transcoded = index, proxy
+                installed = False
+                try:
+                    target = self.transcoder.prepare(raw_url, identity=session.generation) if proxy else raw_url
+                    self._check_selection(request, reconnect)
+                    session.stream = target
+                    md = self.station_metadata(session.item, target, stream_format='mp3' if proxy else fmt)
+                    node = self._episode_node(player, session.item, target) if session.finite else None
+                    policy = {'InstanceID': '0', 'CurrentURI': radio_uri(session.item_id),
+                              'CurrentURIMetaData': md}
+                    before = getattr(self.household, 'before_playback_action', None)
+                    if room is not None and callable(before) and not session.deferred:
+                        intercepted, _ = before(room, 'AVTransport', 'SetAVTransportURI', policy)
+                        if intercepted is not None:
+                            raise _Superseded('Another playback policy intercepted Radio selection')
+                    self._check_selection(request, reconnect)
+                    request.guard_dispatch()
+                    previous = self._dispatch(request, player, session, md, node, prior)
+                    installed = True
+                except _Superseded:
+                    raise
+                except (BackendError, ValueError, RadioTranscodeError) as error:
+                    if request.dispatched and (request.transport is not None or request.before_dispatch is not None
+                                               or isinstance(error.__cause__, OSError)):
+                        if not container_rejected(error, 'SetAVTransportURI'):
                             raise
-                    if played_uri is None:
-                        raise BackendError('Another playback policy intercepted Radio selection')
-                    session = RadioSession(player.config.udn, item_id, item, play_url,
-                                           generation=generation, started=self.clock(), transcoded=used_transcoder,
-                                           title=item_value(item, 'title'), duration=item_value(item, 'duration', None),
-                                           finite=item_value(item, 'kind') == 'episode')
-                    session.stream_index, session.retries = stream_index, retry_count
-                    data = item_data(item)
-                    session.program = data.get('current_track', '')
-                    art_fallback = data.get('logo') or data.get('image') or item_value(item, 'image') or 'radio:fallback'
-                    session.art = self.art.path_for(art_fallback, revision='station:' + item_id)
-                    session.backend_uri = played_uri
-                    session.profile_pending = True
-                    with self.lock:
-                        if not self._request_current(player.config.udn, request):
-                            raise BackendError('Radio selection was superseded')
-                        previous = self.sessions.get(player.config.udn)
-                        self.play_requests[player.config.udn] = generation
-                        self.sessions[player.config.udn] = session
-                    after = getattr(self.household, 'after_playback_action', None)
-                    if room is not None and callable(after):
-                        after(room, 'AVTransport', 'SetAVTransportURI', policy_args, result={})
-                if previous:
-                    self.save_bookmark(previous)
-                    if self.transcoder is not None: self.transcoder.stop(previous.generation)
-                try: self.store.record_history(item.as_dict() if hasattr(item, 'as_dict') else data)
-                except (AttributeError, TypeError): pass
-                self.changed(player.config.udn)
-                threading.Thread(target=self.refresh_profile, args=(session,), daemon=True).start()
-                if session.finite and self.store.settings().get('episode_resume', True):
-                    bookmark = getattr(self.store, 'bookmark', lambda _: None)(item_id)
-                    if bookmark and bookmark.get('position', 0) > 0:
-                        threading.Thread(target=self.resume_episode,
-                                         args=(session, bookmark['position']), daemon=True).start()
-                return session.generation
-            except (BackendError, ValueError, RadioTranscodeError) as error:
-                failure = error
-                if used_transcoder and self.transcoder is not None: self.transcoder.stop(generation)
+                    failure = error
+                    continue
+                finally:
+                    if proxy and not installed:
+                        self.transcoder.stop(session.generation)
+                after = getattr(self.household, 'after_playback_action', None)
+                if room is not None and callable(after) and not session.deferred:
+                    after(room, 'AVTransport', 'SetAVTransportURI', policy, result={})
+                return previous
+        raise failure or RadioSelectionError('No supported Radio stream')
+
+    def _dispatch(self, request, player, session, md, node, prior):
+        key, room = request.room, request.renderer
+        # Stop can run while a backend is blocked. This short gate orders the
+        # start of each renderer operation against Stop without holding the
+        # household lock or making Stop wait on a pending SetURI reply.
+        with self._controls[key], self.lock:
+            self._check_selection(request, request.reconnect)
+            if session.deferred and self.backend_uri(room) not in ('', prior):
+                raise _Superseded('The renderer source changed during Radio restoration')
+            self._dispatching[key] = request
+            request.dispatched = True
+        playing = False
+        try:
+            uri = session.stream
+            if room is None:
+                player.state.transport = session.state
+            elif request.transport is not None:
+                # Direct Sonos AVTransport has two separately acknowledged
+                # commands. Never send the second one after Stop or a regroup.
+                if node is not None:
+                    md = node.res_md
+                elif uri.startswith('http://') and not urllib.parse.urlsplit(uri).path.lower().endswith('.wav'):
+                    uri = 'x-rincon-mp3radio://' + uri[len('http://'):]
+                request.transport('SetAVTransportURI', [('CurrentURI', uri), ('CurrentURIMetaData', md)])
+                self._check_selection(request)
+                verify = getattr(request.transport, 'verify_selection', None)
+                if callable(verify):
+                    verify(uri)
+                    self._check_selection(request)
+                request.guard_dispatch()
+                self._check_selection(request)
+                if not session.deferred:
+                    playing = True
+                    request.transport('Play', [('Speed', 1)])
+            else:
+                playing = True
+                if node is not None:
+                    play_episode = getattr(room, 'play_episode', None) or room.play_item
+                    uri = play_episode(node) or uri
+                else:
+                    uri = room.play_radio(uri, md) or uri
+            with self.lock:
+                session.backend_uri = uri
+                return self._install(request, session)
+        finally:
+            with self._controls[key]:
                 with self.lock:
-                    if not self._request_current(player.config.udn, request): break
-        raise BackendError('Station playback failed: %s' % (failure or 'no supported stream'))
+                    self._dispatching.pop(key, None)
+                    correct = request.halt and playing and self._destination_current(request)
+                # A single play_media operation may have taken effect *after*
+                # Stop. Correct it before the next radio dispatch can proceed.
+                if correct:
+                    room.stop()
 
     def refresh_profile(self, session):
         try:
             with self.lock:
                 if not self.is_current(session): return
             item = self.catalog.metadata(session.item_id)
+            if item_data(item).get('profile_stale'): return
             with self.lock:
                 if self.is_current(session): session.item = item; session.profile_at = self.clock()
             self.refresh(session)
@@ -474,7 +605,7 @@ class RadioPlayback:
     def backend_uri(room):
         if room is None: return ''
         avt = getattr(room, 'avt', None)
-        if isinstance(avt, dict): return avt.get('AVTransportURI', '')
+        if isinstance(avt, dict) and avt.get('AVTransportURI'): return avt['AVTransportURI']
         attrs = getattr(room, 'attributes', None)
         if isinstance(attrs, dict): return str(attrs.get('media_content_id') or '')
         return ''
@@ -483,17 +614,98 @@ class RadioPlayback:
         player = self.household.by_udn.get(udn)
         if player and getattr(player, 'http_thread', None): player.publish_changed('AVTransport')
 
+    @staticmethod
+    def _station_art(item):
+        data = item_data(item)
+        logo = data.get('logo') or data.get('station_image') or data.get('image') or item_value(item, 'image')
+        if logo and logo not in (data.get('current_album_art'), data.get('playing_image'), data.get('song_image')):
+            return logo
+        return 'radio:fallback'
+
+    def _stream_status(self, session):
+        """True for our stream, False for a different source, None if unknown."""
+        room = session.renderer
+        if room is None:
+            return True
+        actual = self.backend_uri(room)
+        if session.deferred and not session.stream:
+            # A stopped cast URL may remain visible until Play. It is never
+            # a selected radio stream or a source we can reconnect.
+            return False if actual and actual != session.parked_uri else None
+        if session.finite:
+            avt = getattr(room, 'avt', {})
+            track = avt.get('CurrentTrackURI', '') if isinstance(avt, dict) else ''
+            if track:
+                if not self._matches(session, track): return False
+                if not actual or actual.startswith('x-rincon-queue:'): return True
+        return self._matches(session, actual) if actual else None
+
+    @staticmethod
+    def _matches(session, uri):
+        return same_stream_uri(uri, session.stream) or same_stream_uri(uri, session.backend_uri)
+
+    def _owns_stream(self, session):
+        return self._destination_current(session) and self._stream_status(session) is True
+
+    def cancel_pending(self, udn, *, wait=True):
+        """Withdraw outstanding work without retiring the installed selection.
+
+        Source replacements drain any in-flight renderer command. Pause and
+        Stop use wait=False so their handlers can still halt a blocked command.
+        """
+        key = self.coordinator(udn)
+        with self.lock:
+            pending = self._pending.pop(key, None)
+            dispatch = self._dispatching.get(key)
+        # A renderer call already past its final check must finish before the
+        # replacing source writes. Lookups never hold this lock.
+        if wait and dispatch is not None:
+            with self.transport_locks[key]:
+                pass
+        return pending is not None
+
+    def _retire(self, session):
+        try:
+            self.save_bookmark(session)
+        finally:
+            if self.transcoder is not None and session.transcoded:
+                self.transcoder.stop(session.generation)
+
+    def _cancel_room(self, key, expected=None):
+        with self.lock:
+            if expected is not None and self.sessions.get(key) is not expected:
+                return
+            # A monitor retiring an obsolete session cannot withdraw a newer
+            # manual choice still resolving for that destination.
+            pending = self._pending.get(key)
+            if expected is None or pending is not None and pending.reconnect is expected:
+                self._pending.pop(key, None)
+                if key in self._dispatching: self._dispatching[key].halt = False
+            self.play_requests.pop(key, None)
+            session = self.sessions.pop(key, None)
+        if session:
+            self._retire(session)
+            self.changed(key)
+
     def cancel(self, udn, *, expected=None):
         key = expected.room if expected is not None else self.coordinator(udn)
+        self._cancel_room(key, expected)
+
+    def _reconcile_topology(self):
         with self.lock:
-            if expected is not None and self.sessions.get(key) is not expected: return
-            self.play_requests[key] = uuid.uuid4().hex
-            session = self.sessions.pop(key, None)
-        if session: self.save_bookmark(session)
-        if session and self.transcoder is not None: self.transcoder.stop(session.generation)
+            for key, request in list(self._pending.items()):
+                if not self._destination_current(request) or self.coordinator(request.origin) != key:
+                    self._pending.pop(key)
+            moved = [s for s in self.sessions.values() if not self._destination_current(s)]
+        for session in moved:
+            self._cancel_room(session.room, session)
 
     def save_bookmark(self, session):
         if not session.finite or not self.store.settings().get('episode_resume', True): return
+        if not self._destination_current(session): return
+        self._commit_bookmark(session)
+
+    def _commit_bookmark(self, session):
         duration = session.duration if session.duration and session.duration > 0 else None
         if duration is not None and session.last_position >= max(0, duration - 2):
             clear = getattr(self.store, 'clear_bookmark', None)
@@ -506,18 +718,71 @@ class RadioPlayback:
             session.bookmark_at = self.clock()
 
     def resume_episode(self, session, position):
+        room = session.renderer
+        if room is None: return
         for _ in range(4):
             if self.stop_event.wait(0.5): return
+            with self.transport_locks[session.room]:
+                with self.lock:
+                    if (not self.is_current(session) or session.room in self._pending
+                            or not self._request_current(session.room, session.generation)):
+                        return
+                if not room.supports('seek') or not self._owns_stream(session): continue
+                with self.lock:
+                    if not self.is_current(session) or not self._request_current(session.room, session.generation):
+                        return
+                try:
+                    room.seek(position)
+                    return
+                except BackendError:
+                    continue
+
+    def _halt(self, udn, action):
+        key = self.coordinator(udn)
+        with self.lock:
+            control = self._controls.setdefault(key, threading.RLock())
+        with control:
             with self.lock:
-                if not self.is_current(session) or not self._request_current(session.room, session.generation): return
-            room = self.room(session.room)
-            if room is None: return
-            if not room.supports('seek'): continue
-            try:
-                room.seek(position)
-                return
-            except BackendError:
-                continue
+                self._pending.pop(key, None)
+                dispatch = self._dispatching.get(key)
+                session = self.sessions.get(key)
+                if session is None and dispatch is None:
+                    return None
+                if dispatch is not None:
+                    dispatch.halt = True
+                self.play_requests.pop(key, None)
+                room = (session or dispatch).renderer
+            if not self._destination_current(session or dispatch):
+                self._reconcile_topology()
+                return None
+            deferred = session is not None and session.deferred and dispatch is None
+            finite = session is not None and session.finite
+            if finite and room is not None and not deferred and dispatch is None and self._owns_stream(session):
+                position = room.position()
+                with self.lock:
+                    if self.is_current(session) and self._owns_stream(session):
+                        session.last_position = position
+            paused = (action == 'Pause' and finite and dispatch is None
+                      and (deferred or room is not None and room.supports('pause')))
+            if not self._destination_current(session or dispatch):
+                self._reconcile_topology()
+                raise _Superseded('Radio destination changed')
+            if room is not None and not deferred:
+                if paused: room.pause()
+                else: room.stop()
+            if session is None:
+                return {}
+            with self.lock:
+                if not self.is_current(session): return {}
+                session.state = 'PAUSED_PLAYBACK' if paused else 'STOPPED'
+                session.retry_at = 0
+                if dispatch is not None: session.deferred = True
+                if not paused and session.transcoded: session.revoked = True
+            self.save_bookmark(session)
+            if self.transcoder is not None and session.revoked:
+                self.transcoder.stop(session.generation)
+            self.changed(key)
+            return {}
 
     def transport_action(self, state, service, action, args):
         udn = state.config.udn
@@ -525,49 +790,43 @@ class RadioPlayback:
         uri = args.get('CurrentURI') or args.get('EnqueuedURI', '')
         if action in ('SetAVTransportURI', 'AddURIToQueue') and self.owns(uri):
             item_id = radio_id(uri)
-            if action == 'AddURIToQueue':
+            # Live AddURIToQueue selects the station directly. Register it
+            # before the first directory read, just like SetAVTransportURI.
+            if action == 'AddURIToQueue' and item_id.startswith('episode:'):
+                player = self.player(udn)
+                room = player.state.backend
+                if room is None: raise BackendError('No queue playback backend')
                 item = self.catalog.metadata(item_id)
-                if item_value(item, 'kind') == 'episode':
-                    room = self.room(udn)
-                    if room is None: raise BackendError('No queue playback backend')
-                    streams = self.catalog.resolve(item_id, formats=('mp3', 'aac'))
-                    if not streams: raise BackendError('No compatible episode stream is available')
-                    stream = streams[0]
-                    node = self._episode_node(self.player(udn), item, item_value(stream, 'url'))
-                    return room.enqueue_item(node, args.get('EnqueueAsNext') in ('1', 'true'))
+                streams = self.catalog.resolve(item_id, formats=('mp3', 'aac'))
+                if not streams: raise RadioSelectionError('No compatible episode stream is available')
+                node = self._episode_node(player, item, item_value(streams[0], 'url'))
+                if self.player(udn) is not player or player.state.backend is not room:
+                    raise _Superseded('Radio queue destination changed')
+                return room.enqueue_item(node, args.get('EnqueueAsNext') in ('1', 'true'))
             self.play(udn, item_id)
             return {'FirstTrackNumberEnqueued': '1', 'NumTracksAdded': '1', 'NewQueueLength': '1'} \
                 if action == 'AddURIToQueue' else {}
         if action == 'SetAVTransportURI':
             return None  # Release the old source only after the ordinary route succeeds.
-        session = self.session(udn)
-        if session is None:
-            if action in ('Stop', 'Pause'): self.cancel(udn)
-            return None
         if action in ('Stop', 'Pause'):
-            with self.lock: self.play_requests[session.room] = uuid.uuid4().hex
-            room = self.room(udn)
-            if room is not None and session.finite:
-                session.last_position = room.position()
-                self.save_bookmark(session)
-            paused = room is not None and session.finite and action == 'Pause' and room.supports('pause')
-            if room is not None:
-                if paused: room.pause()
-                else: room.stop()
-            with self.lock:
-                session.state = 'PAUSED_PLAYBACK' if paused else 'STOPPED'
-                if not paused and session.transcoded: session.revoked = True
-            if self.transcoder is not None and not paused:
-                self.transcoder.stop(session.generation)
-            self.changed(session.room)
-            return {}
+            return self._halt(udn, action)
+        session = self.session(udn)
+        if session is None: return None
         if action == 'Play':
-            room = self.room(udn)
-            if session.revoked:
-                self.play(udn, session.item_id)
-            elif session.finite and room is not None:
-                room.play()
-                session.state = 'PLAYING'
+            if session.revoked or session.deferred:
+                self.play(udn, session.item_id, position=session.last_position if session.finite else None)
+            elif session.finite and session.renderer is not None:
+                with self.transport_locks[session.room], self._controls[session.room]:
+                    with self.lock:
+                        if (not self.is_current(session) or session.room in self._pending
+                                or not self._owns_stream(session)):
+                            raise _Superseded('The episode is no longer selected')
+                    session.renderer.play()
+                    with self.lock:
+                        if self.is_current(session):
+                            session.state = 'PLAYING'
+                            self.play_requests[session.room] = session.generation
+                    self.changed(session.room)
             elif session.state != 'PLAYING': self.play(udn, session.item_id)
             return {}
         if action in ('Seek', 'Next', 'Previous') and not session.finite:
@@ -582,67 +841,85 @@ class RadioPlayback:
         Failed or denied selections never reach this hook.
         """
         if service != 'AVTransport': return
+        uri = args.get('CurrentURI', '')
+        if (action == 'BecomeCoordinatorOfStandaloneGroup'
+                or action == 'SetAVTransportURI' and str(uri).startswith('x-rincon:')):
+            self._reconcile_topology()
+            return
         with self.lock: session = self.sessions.get(udn)
-        replacement = action == 'SetAVTransportURI' and not self.owns(args.get('CurrentURI', ''))
+        replacement = action == 'SetAVTransportURI' and not self.owns(uri)
         skipped = session is not None and session.finite and (
             action in ('Next', 'Previous') or action == 'Seek' and args.get('Unit') == 'TRACK_NR')
-        if not (replacement or skipped): return
-        if session is not None: self.cancel(udn, expected=session)
-        else:
-            with self.lock: self.play_requests[udn] = uuid.uuid4().hex
+        if replacement or skipped: self._cancel_room(udn)
 
     def refresh(self, session):
         with self.lock:
             if not self.is_current(session): return
-        room = self.room(session.room)
+        if not self._destination_current(session):
+            self._cancel_room(session.room, session)
+            return
+        room = session.renderer
         if room is None: return
-        actual = self.backend_uri(room)
-        if actual and not (_same_stream_uri(actual, session.stream) or _same_stream_uri(actual, session.backend_uri)) and not session.finite:
-            if self.clock() - session.started > 8: self.cancel(session.room, expected=session)
-            return  # Never display metadata belonging to the previous source.
-        if session.finite:
-            avt = getattr(room, 'avt', {})
-            attributes = getattr(room, 'attributes', {})
-            track_uri = avt.get('CurrentTrackURI', '') if isinstance(avt, dict) else ''
-            if not track_uri and isinstance(attributes, dict): track_uri = attributes.get('media_content_id', '')
-            if track_uri and not (_same_stream_uri(track_uri, session.stream) or _same_stream_uri(track_uri, session.backend_uri)):
-                if self.clock() - session.started > 2: self.cancel(session.room, expected=session)
-                return  # A following queued song must not overwrite this episode's bookmark.
+        status = self._stream_status(session)
+        if status is False:
+            # During an acknowledged retune, the renderer can already show
+            # our next URI while the installed session still names the old one.
+            with self.lock:
+                if session.room in self._dispatching: return
+            if session.settled(self.clock()):
+                self._cancel_room(session.room, session)
+            return
+        with self.lock:
+            if (session.deferred or session.revoked or session.room in self._dispatching
+                    or not self._request_current(session.room, session.generation)):
+                return
+        if session.finite and not status: return
         track = room.track()
-        if session.finite and track and len(track) > 4 and track[4] and track[4] > 0:
-            session.duration = track[4]
         reported_state = getattr(room, 'transport', None)
-        avt = getattr(room, 'avt', {})
         failed = self._transport_failed(room)
-        if not session.revoked and reported_state in ('PLAYING', 'STOPPED', 'PAUSED_PLAYBACK', 'TRANSITIONING') \
-                and self.clock() - session.started > 2 and not failed:
-            state = 'STOPPED' if not session.finite and reported_state == 'PAUSED_PLAYBACK' else reported_state
-            if state != session.state:
-                session.state = state
-                self.changed(session.room)
-        if session.finite and not session.revoked:
-            session.last_position = room.position()
-            if self.clock() - session.bookmark_at > 20: self.save_bookmark(session)
-        data = item_data(session.item)
-        station = item_value(session.item, 'title')
+        position = room.position() if session.finite and self._owns_stream(session) else None
+        bookmark_due = (position is not None and self.clock() - session.bookmark_at > 20
+                        and self.store.settings().get('episode_resume', True))
+        # Both position() and the cross-process settings read may block.
+        # Recheck room and track before committing a new position.
+        if not self._destination_current(session):
+            self._cancel_room(session.room, session)
+            return
+        changed = False
+        with self.lock:
+            if (not self.is_current(session) or not self._request_current(session.room, session.generation)
+                    or session.room in self._dispatching):
+                return
+            if session.finite and (position is None or not self._owns_stream(session)):
+                return
+            if (reported_state in ('PLAYING', 'STOPPED', 'PAUSED_PLAYBACK', 'TRANSITIONING')
+                    and not failed and self.clock() - session.started > 2):
+                state = 'STOPPED' if not session.finite and reported_state == 'PAUSED_PLAYBACK' else reported_state
+                if state != session.state:
+                    session.state = state
+                    changed = True
+            if session.finite:
+                if track and len(track) > 4 and track[4] and track[4] > 0:
+                    session.duration = track[4]
+                session.last_position = position
+                if bookmark_due: self._commit_bookmark(session)
+            item = session.item
+        data = item_data(item)
+        station = item_value(item, 'title')
+        program = data.get('current_track') or data.get('program') or data.get('current_show') or ''
         title = artist = album = art = ''
         if track and track[0] not in (station, session.stream, 'Internet Radio', 'Radio'):
             title, artist, album, art = track[:4]
             if not artist and ' - ' in title: artist, title = title.split(' - ', 1)
+        supplied_title, supplied_artist, supplied_album = song_fields(data)
+        supplied_art = data.get('current_album_art') or data.get('playing_image') or data.get('song_image')
         if not title:
-            title, artist, album = data.get('current_song', ''), data.get('current_artist', ''), data.get('current_album', '')
-            if not title and data.get('playing') and ' - ' in data['playing']:
-                artist, title = data['playing'].split(' - ', 1)
-            art = data.get('current_album_art') or data.get('playing_image', '')
-        elif title and artist:
-            supplied_title, supplied_artist = data.get('current_song', ''), data.get('current_artist', '')
-            if not supplied_title and ' - ' in data.get('playing', ''):
-                supplied_artist, supplied_title = data['playing'].split(' - ', 1)
-            if (CoverLookup.normal(supplied_title), CoverLookup.normal(supplied_artist)) == \
-                    (CoverLookup.normal(title), CoverLookup.normal(artist)):
-                art = data.get('current_album_art') or data.get('playing_image') or art
+            title, artist, album, art = supplied_title, supplied_artist, supplied_album, supplied_art
+        elif (artist and CoverLookup.normal(supplied_title) == CoverLookup.normal(title)
+              and CoverLookup.normal(supplied_artist) == CoverLookup.normal(artist)):
+            art = supplied_art or art
         identity = (title or '', artist or '', album or '')
-        fallback = data.get('logo') or item_value(session.item, 'image') or 'radio:fallback'
+        fallback = self._station_art(item)
         if not art and session.cover_identity == identity and session.cover_art: image = session.cover_art
         elif art and art.startswith('/art/'):
             backend_art = getattr(getattr(room, 'backend', None), 'art', None)
@@ -652,27 +929,34 @@ class RadioPlayback:
             else: image = art
         else: image = self.art.path_for(art or fallback, revision=repr(identity) if title else session.item_id,
                                        fallback=fallback if art else None)
-        changed = False
         with self.lock:
-            if not self.is_current(session): return
-            if session.song_identity != identity or session.art != image:
+            if (not self.is_current(session) or session.item is not item or not self._destination_current(session)
+                    or not self._request_current(session.room, session.generation)):
+                return
+            if art:
+                session.cover_identity, session.cover_art = identity, image
+            if session.song_identity != identity or session.art != image or session.program != program:
+                session.program = program
                 session.song_identity = identity
                 session.title, session.artist, session.album = title or station, artist or '', album or ''
                 session.art = image; changed = True
         if changed:
             self.changed(session.room)
             settings = self.store.settings()
-            if title and artist and not art and settings.get('cover_lookup', True):
+            if (title and artist and not art and session.cover_identity != identity
+                    and settings.get('cover_lookup', True)):
                 threading.Thread(target=self.lookup_cover, args=(session, identity), daemon=True).start()
 
     def lookup_cover(self, session, identity):
         title, artist, album = identity
         url = self.covers.lookup(artist, title, album)
         if not url: return
-        fallback = item_data(session.item).get('logo') or item_value(session.item, 'image') or 'radio:fallback'
+        fallback = self._station_art(session.item)
         image = self.art.path_for(url, revision=repr(identity), fallback=fallback)
         with self.lock:
-            if not self.is_current(session) or session.song_identity != identity: return
+            if (not self.is_current(session) or session.song_identity != identity
+                    or session.cover_identity == identity and session.cover_art):
+                return
             session.art = image
             session.cover_identity, session.cover_art = identity, image
         self.changed(session.room)
@@ -686,11 +970,21 @@ class RadioPlayback:
 
     def _reconnect(self, session):
         with self.lock:
-            if not self.is_current(session) or not self._request_current(session.room, session.generation):
+            if (not self.is_current(session) or session.room in self._pending
+                    or not self._request_current(session.room, session.generation)
+                    or not self._destination_current(session)):
                 return
-            if session.retries >= len(RETRY_DELAYS):
+            status = self._stream_status(session)
+            # A backend may clear its media ID when the stream fails. Once
+            # startup has settled, honor Stop without retuning an unknown URI.
+            stopped = (status is None and getattr(session.renderer, 'transport', None) == 'STOPPED'
+                       and session.settled(self.clock()))
+            if stopped or session.retries >= len(RETRY_DELAYS):
                 session.state = 'STOPPED'
+                session.retry_at = 0
                 exhausted = True
+            elif status is not True:
+                return
             else:
                 exhausted = False
                 if not session.retry_at:
@@ -714,25 +1008,49 @@ class RadioPlayback:
             if exhausted: self.changed(session.room)
             raise
 
+    def _monitor(self, session):
+        self.refresh(session)
+        with self.lock:
+            if (not self.is_current(session) or session.room in self._dispatching
+                    or not self._destination_current(session)
+                    or not self._request_current(session.room, session.generation) or session.deferred):
+                return
+            now = self.clock()
+            profile = now - session.profile_at > 60 and not session.profile_pending
+            if profile:
+                session.profile_pending, session.profile_at = True, now
+        if profile:
+            threading.Thread(target=self.refresh_profile, args=(session,), daemon=True).start()
+        failed = self._transport_failed(session.renderer)
+        if not failed:
+            with self.lock:
+                session.retry_at = 0
+                if session.state == 'PLAYING' and self._owns_stream(session):
+                    if session.healthy_since is None:
+                        session.healthy_since = now
+                    elif now - session.healthy_since >= RECOVERY_SECONDS:
+                        session.retries = 0
+                else:
+                    session.healthy_since = None
+            return
+        with self.lock:
+            session.healthy_since = None
+            if not self.is_current(session) or session.state != 'PLAYING': return
+        if self.store.settings().get('automatic_reconnect', True):
+            self._reconnect(session)
+        else:
+            with self.lock:
+                if not self.is_current(session) or session.state != 'PLAYING': return
+                session.state = 'STOPPED'
+                session.retry_at = 0
+            self.changed(session.room)
+
     def run(self):
         while not self.stop_event.wait(2):
             with self.lock: sessions = list(self.sessions.values())
             for session in sessions:
                 try:
-                    self.refresh(session)
-                    with self.lock:
-                        if not self.is_current(session): continue
-                    if self.clock() - session.profile_at > 60 and not session.profile_pending:
-                        # The client's cache/TTL gates all actual upstream requests.
-                        with self.lock:
-                            session.profile_pending, session.profile_at = True, self.clock()
-                        threading.Thread(target=self.refresh_profile, args=(session,), daemon=True).start()
-                    room = self.room(session.room)
-                    if self._transport_failed(room):
-                        if session.state == 'PLAYING' and self.store.settings().get('automatic_reconnect', True):
-                            self._reconnect(session)
-                    else:
-                        session.retry_at = 0
+                    self._monitor(session)
                 except Exception as error: self.log({'event': 'radio-refresh-error', 'error': str(error)})
 
     def values(self, udn, values, base_url=''):
@@ -757,8 +1075,9 @@ class RadioPlayback:
             duration = (hms(session.duration) if session.duration and session.duration > 0 else
                         values.get('CurrentTrackDuration') or values.get('TrackDuration') or 'NOT_IMPLEMENTED') \
                 if session.finite else 'NOT_IMPLEMENTED'
-            room = self.room(udn)
-            if session.finite and room is not None: actions = room.transport_actions()
+            room = session.renderer
+            if session.deferred: actions = 'Play,Stop'
+            elif session.finite and room is not None: actions = room.transport_actions()
             else:
                 actions = 'Play' + (',Stop' if room is None or room.supports('stop') else '')
             updated = dict(values)
@@ -776,4 +1095,5 @@ class RadioPlayback:
                 for key in ('NumberOfTracks', 'NrTracks', 'CurrentTrack', 'Track', 'CurrentPlayMode', 'PlayMode'):
                     if key in values: updated[key] = values[key]
             if not session.finite: updated.update(RelTime='NOT_IMPLEMENTED', AbsTime='NOT_IMPLEMENTED')
+            elif session.deferred: updated.update(RelTime=hms(session.last_position), AbsTime=hms(session.last_position))
             return updated

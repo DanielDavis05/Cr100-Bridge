@@ -1,4 +1,5 @@
 """CR100 deep standby, ordinary Wi-Fi doze and the first channel scan on wake."""
+import errno
 import socket
 import struct
 import unittest
@@ -146,7 +147,7 @@ class ControllerStandby(unittest.TestCase):
 
     def test_failed_beacons_and_stale_clock_do_not_trigger_early_search(self):
         self.suspend()
-        with patch.object(self.radio, 'send', side_effect=BlockingIOError(11, 'busy')):
+        with patch.object(self.radio, 'send', side_effect=BlockingIOError(errno.EAGAIN, 'busy')):
             self.advance(1)
         self.assertEqual(self.station.tim_sent, 0)
         self.assertFalse(self.station.wake_probing)

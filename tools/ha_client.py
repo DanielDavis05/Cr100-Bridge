@@ -8,6 +8,7 @@ Protocol: https://developers.home-assistant.io/docs/api/websocket
 from __future__ import annotations
 
 import asyncio
+import copy
 import itertools
 import json
 import threading
@@ -62,6 +63,7 @@ class HomeAssistant:
         self.ids = itertools.count(1)
         self.pending = {}
         self.acknowledgements = {}
+        self.registry_reads = {}  # (connection generation, command) -> future, waiting callers
         self.ws = None
         self.closing = False
         self.close_lock = threading.Lock()
@@ -227,16 +229,48 @@ class HomeAssistant:
             if future.done() and not future.cancelled(): future.exception()
 
     # --- thread-safe API --------------------------------------------------------
+    def registry_read(self, payload, timeout):
+        """Share one outstanding list request, with independent caller timeouts."""
+        caller = object()
+        with self.close_lock:
+            if self.closing or not self.connected.is_set(): raise HAError('Home Assistant is not connected')
+            key = self.connection_generation, json.dumps(payload, sort_keys=True)
+            if key not in self.registry_reads:
+                request = asyncio.run_coroutine_threadsafe(self.request(payload), self.loop)
+                self.registry_reads[key] = request, set()
+            request, waiters = self.registry_reads[key]
+            waiters.add(caller)
+        try:
+            result = request.result(timeout)
+        except FutureTimeoutError:
+            raise HARequestTimeout(threading.Event()) from None
+        finally:
+            with self.close_lock:
+                waiters.remove(caller)
+                if not waiters:
+                    self.registry_reads.pop(key)
+                    request.cancel()
+        return copy.deepcopy(result)
+
     def call(self, payload, timeout=CALL_TIMEOUT):
-        if not self.connected.is_set(): raise HAError('Home Assistant is not connected')
+        command = payload['type']
+        if command.startswith('config/') and command.endswith('_registry/list'):
+            return self.registry_read(payload, timeout)
+        read_only = (command in ('get_states', 'media_player/browse_media')
+                     or (command == 'call_service' and payload.get('domain') == 'sonos'
+                         and payload.get('service') == 'get_queue'))
         acknowledged, attempted = threading.Event(), threading.Event()
-        request = asyncio.run_coroutine_threadsafe(
-            self.request(payload, acknowledged=acknowledged, attempted=attempted), self.loop)
+        with self.close_lock:
+            if self.closing or not self.connected.is_set(): raise HAError('Home Assistant is not connected')
+            operation = self.request(payload) if read_only else self.request(
+                payload, acknowledged=acknowledged, attempted=attempted)
+            request = asyncio.run_coroutine_threadsafe(operation, self.loop)
         try:
             return request.result(timeout)
         except FutureTimeoutError:
-            # Do not cancel: HA may already be executing the service. Consumers
-            # can retain target ownership until the actual result arrives.
+            # Reads can forget late replies. HA may already be executing a
+            # write, so keep its target ownership until the actual result.
+            if read_only: request.cancel()
             raise HARequestTimeout(acknowledged) from None
         except Exception as error:
             if attempted.is_set() and not acknowledged.is_set():

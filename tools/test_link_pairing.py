@@ -198,37 +198,45 @@ class LinkPairing(LinkHarness):
         link.service_pairing(start + link_pairing.HOME_DWELL + 0.001, next_beacon)
         self.assertEqual(link.tuned, 6)
 
-    def test_query_heard_on_a_visit_is_answered_on_that_visit(self):
+    def visit_and_answer(self, clock):
+        """Run through all paced replies without relying on scheduler latency."""
+        start = now = time.monotonic()
+        clock.monotonic = lambda: now
         link = self.link(freq=2437)
         self.request()
-        start = time.monotonic()
         link.service_pairing(start, None)
+        link.pairing.clock = clock.monotonic
         link.last_beacon_at = start - 0.05
         link.service_pairing(start, start + 0.06)
         self.assertEqual(self.tunes, [1])
         link.on_frame(query_frame())
-        settle(link, start + 0.06)
+        for _ in range(link_pairing.RESPONSE_COPIES):
+            now += 0.002
+            link.service_pairing(now, start + 0.06)
         self.assertEqual(self.tunes, [1])
+        return link, start, now
+
+    @patch.object(sl, 'time', wraps=time)
+    def test_query_heard_on_a_visit_is_answered_on_that_visit(self, clock):
+        link, start, _ = self.visit_and_answer(clock)
         kinds = [kind for kind, _ in netstart_messages(self.radio.sent)]
         self.assertEqual(kinds.count(netstart.RESPONSE), link_pairing.RESPONSE_COPIES)
         responses = [fields for kind, fields in netstart_messages(self.radio.sent) if kind == netstart.RESPONSE]
         self.assertEqual(struct.unpack('!I', responses[0][5])[0], 2437)   # the household's own channel
+        now = link.away_until
+        link.pairing.clock = clock.monotonic = lambda: now
+        link.service_pairing(now, start + 0.06)
+        self.assertEqual(self.tunes, [1, 6])
 
-    def test_window_ends_after_the_controller_stops_asking_and_returns_home(self):
-        link = self.link(freq=2437)
-        self.request()
-        start = time.monotonic()
-        link.service_pairing(start, None)
-        link.last_beacon_at = start - 0.05
-        link.service_pairing(start, start + 0.06)
-        link.on_frame(query_frame())
-        settle(link, start + 0.06)
+    @patch.object(sl, 'time', wraps=time)
+    def test_window_ends_after_the_controller_stops_asking_and_returns_home(self, clock):
+        link, start, now = self.visit_and_answer(clock)
         link.pairing.last_query -= link_pairing.LINGER
-        link.service_pairing(time.monotonic(), start + 0.06)
+        link.service_pairing(now, start + 0.06)
         self.assertIsNone(link.pairing)
         self.assertEqual(self.tunes, [1, 6])
         self.assertEqual(self.status()['state'], 'done')
-        link.service_pairing(time.monotonic() + 1, None)               # the same request is not reopened
+        link.service_pairing(now + 1, None)               # the same request is not reopened
         self.assertIsNone(link.pairing)
 
     def test_busy_recovery_and_partial_submission(self):

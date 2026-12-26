@@ -35,6 +35,8 @@ ART_SOURCES = 2048             # picture keys remembered: browse lists name many
 VOLUME_HOLD = 2.0              # s the CR100's own volume/mute wins over the backend's reports
 TRACK_URI = 'http://bridge.invalid/track.mp3'   # neutral: the CR100 needs no real stream URI
 LINE_IN_PREFIX = 'x-rincon-stream:'
+TRANSPORT_OPERATIONS = {'Play': 'play', 'Pause': 'pause', 'Stop': 'stop', 'Next': 'next',
+                        'Previous': 'previous'}
 
 # Physical settings are separate from ordinary transport/HA controls. A backend
 # must opt in to each route after discovering the actual native service support.
@@ -258,8 +260,11 @@ class Room:
     answers the CR100: UPnP variables, action translation, and volume that follows the
     CR100's own changes at once."""
 
+    routes_provider_to_group = False  # Override when the adapter pins member and leader itself.
+
     def __init__(self, backend, key, log=print):
         self.backend, self.key, self.log = backend, key, log
+        self.library_key = None     # the household's explicit Music menu source, if shared
         self.lock = threading.Lock()
         self.held = {}            # 'volume'/'mute' -> (value, monotonic time set by the CR100)
         self.sending = set()      # attributes with a sender thread running
@@ -401,8 +406,8 @@ class Room:
         """Play the queue from this track (1-based)."""
         self.unsupported('play_track')
 
-    def remove_track(self, number):
-        """Take this track (1-based) out of the queue."""
+    def remove_track(self, number, revision=None):
+        """Take this track (1-based) out of the queue at its displayed revision."""
         self.unsupported('remove_track')
 
     def use_queue(self):
@@ -610,7 +615,7 @@ class Room:
         }
 
     def item(self, uri, metadata):
-        node = self.content.resolve(uri, metadata) if self.content else None
+        node = self.content.resolve_for(self.library_key or self.key, uri, metadata) if self.content else None
         if node is None or node.ref is None: raise BackendError('Unknown item: %s' % uri)
         return node
 
@@ -638,11 +643,10 @@ class Room:
                 return {}
             if action == 'RemoveTrackFromQueue':
                 raise BackendError('Queue removal requires a controller Browse snapshot')
-            if action == 'Play': self.require('play'); self.play()
-            elif action == 'Pause': self.require('pause'); self.pause()
-            elif action == 'Stop': self.require('stop'); self.stop()
-            elif action == 'Next': self.require('next'); self.next()
-            elif action == 'Previous': self.require('previous'); self.previous()
+            if action in TRANSPORT_OPERATIONS:
+                operation = TRANSPORT_OPERATIONS[action]
+                self.require(operation)
+                getattr(self, operation)()
             elif action == 'Seek':
                 self.require('seek')
                 if args.get('Unit') not in ('REL_TIME', 'TIME_DELTA'): raise BackendError('Unsupported seek unit')

@@ -26,6 +26,7 @@ import urllib.parse
 import urllib.request
 
 from backends import BackendError
+from provider_playback import check_writes
 from spotify_client import _NoRedirect
 from spotify_folders import FOLDER_CLIENT_ID
 from sonos_upnp import soap as sonos_soap
@@ -490,7 +491,15 @@ class SpotifyConnect:
             raise SpotifyConnectError('Spotify did not provide related tracks.')
         return result
 
-    def play_track(self, base, uri, *, before_play=None):
+    def _check_write(self):
+        # Only receiver mutations enter the outer controller/route guards.
+        # Verifiers may themselves read receiver state.
+        check_writes()
+        if self._closed:
+            raise SpotifyConnectError('Spotify playback has stopped.')
+
+    def play_track(self, base, uri, *, before_activate=None, before_play=None):
+        """Start one finite track, allowing the owner to veto either receiver write."""
         base, uri = _base(base), _track(uri)
         with self._lock:
             self.prepare()
@@ -522,8 +531,13 @@ class SpotifyConnect:
                 code = exchange.get('access_token')
                 if not isinstance(code, str) or not code or len(code) > 16384:
                     raise SpotifyConnectError('Spotify could not activate playback on this speaker.')
-                if self._closed:
-                    raise SpotifyConnectError('Spotify playback has stopped.')
+            # Signing in can immediately resume the receiver's previous song.
+            # Resolve the command server before making that source change.
+            command = self._spclient() + '/connect-state/v1/player/command/from/' + self.device_id + '/to/' + receiver
+            if activated:
+                if before_activate:
+                    before_activate()
+                self._check_write()
                 result = self._request('POST', base + '/spotifyzc', fields={
                     'action': 'addUser', 'version': version, 'tokenType': 'authorization_code', 'clientKey': '',
                     'loginId': self._account, 'userName': self._account, 'blob': code,
@@ -538,9 +552,9 @@ class SpotifyConnect:
                                                 'shuffling_context': False}}}}
             if self._closed:
                 raise SpotifyConnectError('Spotify playback has stopped.')
-            command = self._spclient() + '/connect-state/v1/player/command/from/' + self.device_id + '/to/' + receiver
             if before_play:
                 before_play()
+            self._check_write()
             self._request('POST', command, body=body, token=native_token)
             return {'device_id': receiver, 'activated': activated}
 
@@ -579,6 +593,7 @@ class SpotifyConnect:
             code = exchange.get('access_token')
             if not isinstance(code, str) or not code or len(code) > 16384:
                 raise SpotifyConnectError('Spotify could not activate playback on this speaker.')
+            self._check_write()
             result = self._request('POST', _zeroconf(url), fields={
                 'action': 'addUser', 'version': info['version'], 'tokenType': 'authorization_code', 'clientKey': '',
                 'loginId': self._account, 'userName': self._account, 'blob': code,
@@ -611,12 +626,12 @@ class SpotifyConnect:
                 'context': {'uri': context, 'url': 'context://' + context if context else '',
                             'pages': [{'tracks': [{'uri': uri} for uri in uris]}], 'metadata': {}},
                 'play_origin': {'feature_identifier': 'cr100-bridge'}, 'options': options}}
-            if self._closed:
-                raise SpotifyConnectError('Spotify playback has stopped.')
             endpoint = self._spclient() + '/connect-state/v1/player/command/from/' + self.device_id + '/to/' + info['deviceID']
+            self._check_write()
             self._request('POST', endpoint, body=body, token=native_token)
             # A receiver already holding this track (Bose SoundTouch, measured) resumes
             # it where it last was and ignores play's seek_to; a separate seek is honoured.
+            self._check_write()
             self._request('POST', endpoint, body={'command': {'endpoint': 'seek_to', 'value': seek}}, token=native_token)
             return {'device_id': info['deviceID'], 'activated': activated}
 
@@ -634,9 +649,10 @@ class SpotifyConnect:
 
     def _send_command(self, receiver, command):
         self.prepare()
-        return self._request('POST', self._spclient() + '/connect-state/v1/player/command/from/'
-                             + self.device_id + '/to/' + receiver, body={'command': command},
-                             token=self._token())
+        url = self._spclient() + '/connect-state/v1/player/command/from/' + self.device_id + '/to/' + receiver
+        token = self._token()
+        self._check_write()
+        return self._request('POST', url, body={'command': command}, token=token)
 
     def queue_state(self):
         """Read the signed-in account's Connect state without registering a player."""

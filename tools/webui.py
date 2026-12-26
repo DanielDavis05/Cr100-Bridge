@@ -52,14 +52,16 @@ from pathlib import Path
 import room_icons
 from firmware_catalog import FirmwareCatalog, withdrawal_warning
 from bridge_config import (ConfigError as ApiError, LIBRARY_KEYS, MAX_ROOM_NAME, MAX_SLOTS,
-                           apply_airplay_settings, apply_rooms, reconcile_sonos_rooms, room_key,
-                           room_key_ref, update_config_file, write_json)
+                           apply_airplay_settings, apply_rooms, library_key, preferred_library_key, reconcile_sonos_rooms,
+                           room_key, room_key_ref, room_settings, selection_key, sonos_hosts, speaker_revision,
+                           update_config_file, write_json)
 from controller_state import (controller_records, merge_controller, normalize_mac, normalize_state,
                               remove_controller, state_transaction)
 from controller_remote import ACTIONS as REMOTE_ACTIONS, MENUS as REMOTE_MENUS, ControllerRemote, RemoteCommandError
 from controller_visibility import (BRIDGE_COMPONENT, configured_components, validate_selection,
                                    room_component_key, visible_components)
 from music_service_registry import provider_settings
+from spotify_controllers import ControllerRegistry
 
 _HERE = Path(__file__).resolve().parent
 STATIC_DIR = _HERE / 'webui'
@@ -118,10 +120,25 @@ def _candidate_file(path, expected_sha=None):
         return None
 
 
+def firmware_upload_name(headers):
+    """Decode the uploader's display name. Each workflow writes its own fixed temporary path."""
+    try:
+        name = urllib.parse.unquote(headers.get('X-Firmware-Name', 'firmware.upd'), errors='strict')
+    except UnicodeError:
+        raise ApiError(400, 'Choose a valid firmware filename.') from None
+    if len(name) > 255 or not name.isprintable():
+        raise ApiError(400, 'Choose a firmware filename up to 255 characters.')
+    name = name.replace('\\', '/').rsplit('/', 1)[-1]
+    if not name.lower().endswith('.upd'):
+        raise ApiError(400, 'Choose a .upd controller firmware file.')
+    return name
+
+
 LINK_FRESH = 30                # s: a stats line older than this means the radio link is not running
 CONNECTED_WITHIN = 20          # s since the CR100 was last heard
 AWAY_AFTER = 120               # s searching or silent: asleep (standby) or out of range
 DETAILS_POLL = 30              # s between /status reads of each connected CR100
+DETAILS_TTL = 2 * DETAILS_POLL
 STATUS_TIMEOUT = 3
 HA_TEST_WAIT = 8
 SONOS_FRESH = 10               # s a read of the Sonos household is reused
@@ -129,7 +146,8 @@ SOURCES = {'ha': 'Home Assistant', 'sonos': 'Sonos'}
 MAX_HOSTS = 16
 SPOTIFY_SIGN_IN_TTL = 900
 LINK_EVENTS = ('associated', 'resumed', 'cr100-searching', 'link-heard', 'link-silent', 'radio-lost',
-               'radio-reopened', 'disassoc', 'deauth')
+               'radio-reopened', 'disassoc', 'deauth', 'controller-added', 'controller-rekeyed',
+               'controller-key-confirmed', 'controller-previous-key')
 FREQ_CHANNEL = {2412: 1, 2437: 6, 2462: 11}
 
 
@@ -316,10 +334,14 @@ class Bridge:
         self.token_exchange = token_exchange or default_token_exchange
         self.profile_fetch = profile_fetch or default_profile_fetch
         self.ha, self.ha_info, self.registry = None, {}, (None, {})
-        self.sonos_cache, self.sonos_lock = (0, None), threading.Lock()
+        self.sonos_generation, self.sonos_cache, self.sonos_pending = 0, (None, 0, None), {}
         self.smapi_discover = smapi_discover
         self.smapi_cache, self.smapi_lock = (0, '', None), threading.Lock()
-        self.details, self.known_ips = {}, {}
+        self.controller_registry = ControllerRegistry(self.state_path, self.run_dir / 'leases' if self.run_dir else None)
+        self.details, self.details_lock = {}, threading.Lock()
+        # Imports and Forget invalidate outstanding reads and profile edits,
+        # even when the same MAC and IP are paired again before they finish.
+        self.pairing_generation = 0
         self.spotify_pending = None
         self.spotify_generation = 0
         self.spotify_folder_pending = None
@@ -335,6 +357,7 @@ class Bridge:
         self._bridge_release_updater = None
         self.bridge_update_lock = threading.Lock()
         self.bridge_update_job = {}
+        self._bridge_update_token = None
         self._stock_bootstrap_management = None
         self.default_cfw_path = None
         self._firmware_catalog = FirmwareCatalog(self.config_path.parent / 'firmware-catalog')
@@ -391,13 +414,21 @@ class Bridge:
                     slot = configured.get(room['key'])
                     rooms.append({**room, 'udn': 'RINCON_' + player_mac(slot).replace(':', '').upper() + '01400'
                                   if slot is not None else ''})
-                return {**service.snapshot(), 'sources': service.sources(),
-                        'rooms': rooms}
-            if command == 'save': return {'alarm': service.save(body, expected_revision=body.get('revision'))}
-            if command == 'delete': service.delete(body.get('id')); return {'deleted': True}
+                return {**service.snapshot(), 'rooms': rooms}
+            alarm_id, revision = body.get('id'), body.get('revision')
+            if command in ('delete', 'snooze', 'stop', 'test') or (command == 'save' and alarm_id is not None):
+                if type(alarm_id) is not int or alarm_id < 1 or type(revision) is not int or revision < 1:
+                    raise ApiError(400, 'Choose an alarm and its displayed revision. Refresh and try again.')
+            if command == 'save': return {'alarm': service.save(body, expected_revision=revision)}
+            if command == 'delete':
+                service.delete(alarm_id, expected_revision=revision)
+                return {'deleted': True}
             if command in ('snooze', 'stop', 'test'):
-                return service.command(command, room=body.get('room'), alarm_id=body.get('id'),
-                                       run_id=body.get('run_id'), request_id=body.get('request_id'))
+                run_id = body.get('run_id')
+                if command != 'test' and (not isinstance(run_id, str) or not run_id.strip()):
+                    raise ApiError(400, 'Choose the displayed alarm occurrence. Refresh and try again.')
+                return service.command(command, room=body.get('room'), alarm_id=alarm_id,
+                                       expected_revision=revision, run_id=run_id, request_id=body.get('request_id'))
             raise ValueError('Unknown alarm operation')
         except AlarmError as error:
             raise ApiError(409 if error.code == 409 else 400, str(error)) from error
@@ -420,6 +451,8 @@ class Bridge:
         return {'applied': True, 'message': 'Saved. The controller shows the change in a few seconds.'}
 
     def start(self):
+        # The updater resumes interrupted activation even if nobody opens the web UI.
+        if self.managed: self.bridge_release_updater()
         if self.source() == 'ha': self.connect_ha()
         threading.Thread(target=self.poll_controllers, name='controller-poll', daemon=True).start()
         self.remote.start()
@@ -552,6 +585,7 @@ class Bridge:
         if source not in SOURCES: raise ApiError(400, 'Choose Home Assistant or Sonos.')
         unchanged = {'applied': False, 'message': 'The controller already uses %s.' % SOURCES[source]}
         if source == self.source(): return unchanged
+        hosts = self.sonos_hosts() if source == 'sonos' else None
         listing = self.listing(source)
         platforms = self.platforms() if source == 'ha' else {}
         defaults = [key for key in listing if source == 'sonos' or platforms.get(key) == 'sonos'][:MAX_SLOTS]
@@ -563,11 +597,15 @@ class Bridge:
             # that owns the rooms in this locked snapshot.
             current = self.source(config)
             if current == source: return
+            if source == 'sonos' and hosts != self.sonos_hosts(config):
+                raise ApiError(409, 'The Sonos addresses changed. Refresh the speaker list and try again.')
             # Remember the outgoing rooms' slots, so the new source's speakers take unused ones
             # and every speaker keeps its player identity on the controller across switches.
-            slots = config.setdefault('player_slots', {})
+            slots = config['player_slots'] = room_settings(config, 'player_slots')
             for index, room in enumerate(config.get('rooms', [])):
-                if room_key_ref(room): slots.setdefault(room_key(room), int(room.get('slot', index)))
+                if room_key_ref(room):
+                    key = room_key(room)
+                    slots[key] = int(room.get('slot', slots.get(key, index)))
             stash = config.setdefault('stashed_sources', {})
             menu = config.get('music_menu') or {}
             stash[current] = {'rooms': config.get('rooms', []), 'music_menu': {k: menu[k] for k in LIBRARY_KEYS if k in menu}}
@@ -583,7 +621,8 @@ class Bridge:
                 config['rooms'] = []
                 if menu: config['music_menu'] = menu
                 else: config.pop('music_menu', None)
-                self.apply_rooms(config, [{'key': key} for key in defaults], None, source, listing, platforms)
+                self.apply_rooms(config, [{'key': key} for key in defaults], preferred_library_key(config),
+                                 source, listing, platforms)
 
         # Keep connection changes in commit order without holding the file
         # lock while waiting for the outgoing HA client to stop.
@@ -597,46 +636,70 @@ class Bridge:
 
     # Sonos -------------------------------------------------------------------------
     def sonos_hosts(self, config=None):
-        hosts = ((config if config is not None else self.config()).get('sonos') or {}).get('hosts') or []
-        return [hosts] if isinstance(hosts, str) else list(hosts)
+        return sonos_hosts((config if config is not None else self.config()).get('sonos'))
+
+    @staticmethod
+    def _read_sonos_household(hosts, *, discover_fallback):
+        import sonos_upnp
+        try:
+            _, groups, zones = sonos_upnp.household(hosts, STATUS_TIMEOUT, discover_fallback=discover_fallback)
+            listed = []
+            for coordinator, members in groups:
+                state, playing = sonos_playing(zones[coordinator]['base'])
+                for uuid in members:
+                    listed.append({'uuid': uuid, 'name': zones[uuid]['name'], 'base': zones[uuid]['base'],
+                                   'state': state, 'playing': playing,
+                                   'group': [zones[u]['name'] for u in members] if len(members) > 1 else []})
+            return {'error': None, 'zones': listed}
+        except (sonos_upnp.UPnPFault, OSError) as error:
+            return {'error': 'No Sonos speakers answered (%s). Check that the bridge is on their network, '
+                             'or add a speaker\'s address.' % error, 'zones': []}
+
+    def _sonos_key(self):
+        return self.sonos_generation, tuple(self.sonos_hosts())
 
     def sonos_household(self, fresh=False, hosts=None):
-        """The Sonos household as this page shows it: zones with what each group plays. The
-        configured one is re-read at most every SONOS_FRESH s; other hosts (a test) every time."""
-        import sonos_upnp
-        with self.sonos_lock:
-            cached_at, cached = self.sonos_cache
-            if hosts is None and not fresh and cached is not None and time.monotonic() - cached_at < SONOS_FRESH:
-                return cached
+        """Share one configured discovery per generation. Explicit address tests are independent."""
+        if hosts is not None:
+            return self._read_sonos_household(hosts, discover_fallback=False)
+        while True:
+            with self.config_lock:
+                key = self._sonos_key()
+                cached_key, cached_at, cached = self.sonos_cache
+                if not fresh and key == cached_key and time.monotonic() - cached_at < SONOS_FRESH:
+                    return cached
+                pending = self.sonos_pending.get(key)
+                if pending is None:
+                    self.sonos_pending[key] = threading.Event()
+            fresh = False
+            if pending is not None:
+                pending.wait()
+                continue
             try:
-                _, groups, zones = sonos_upnp.household(self.sonos_hosts() if hosts is None else hosts,
-                                                       STATUS_TIMEOUT, discover_fallback=hosts is None)
-            except sonos_upnp.UPnPFault as error:
-                result = {'error': 'No Sonos speakers answered (%s). Check that the bridge is on their network, '
-                                   'or add a speaker\'s address.' % error, 'zones': []}
-            else:
-                listed = []
-                for coordinator, members in groups:
-                    state, playing = sonos_playing(zones[coordinator]['base'])
-                    for uuid in members:
-                        listed.append({'uuid': uuid, 'name': zones[uuid]['name'], 'base': zones[uuid]['base'],
-                                       'state': state, 'playing': playing,
-                                       'group': [zones[u]['name'] for u in members] if len(members) > 1 else []})
-                result = {'error': None, 'zones': listed}
-            if hosts is None: self.sonos_cache = (time.monotonic(), result)
-            return result
+                result = self._read_sonos_household(list(key[1]), discover_fallback=True)
+                with self.config_lock:
+                    if key == self._sonos_key():
+                        self.sonos_cache = (key, time.monotonic(), result)
+                        return result
+            finally:
+                with self.config_lock:
+                    self.sonos_pending.pop(key).set()
 
     def sonos_known(self):
         """The last read of the Sonos household without waiting for the network; a stale one
         starts a fresh read in the background."""
-        cached_at, cached = self.sonos_cache
-        if (cached is None or time.monotonic() - cached_at >= SONOS_FRESH) and not self.sonos_lock.locked():
+        with self.config_lock:
+            key = self._sonos_key()
+            cached_key, cached_at, cached = self.sonos_cache
+            if key != cached_key: cached = None
+            refresh = key not in self.sonos_pending and (cached is None or time.monotonic() - cached_at >= SONOS_FRESH)
+        if refresh:
             threading.Thread(target=self.sonos_household, name='sonos-read', daemon=True).start()
         return cached or {'error': 'The Sonos speakers have not been read yet.', 'zones': []}
 
     def sonos(self):
-        hosts, household = self.sonos_hosts(), self.sonos_household()
-        return {'hosts': hosts, 'connected': not household['error'], 'error': household['error'],
+        household = self.sonos_household()
+        return {'hosts': self.sonos_hosts(), 'connected': not household['error'], 'error': household['error'],
                 'speakers': sorted(z['name'] for z in household['zones'])}
 
     def test_sonos(self, hosts):
@@ -648,8 +711,11 @@ class Bridge:
 
     def save_sonos(self, hosts):
         hosts = check_hosts(hosts)
-        self.update_config(lambda config: config.setdefault('sonos', {}).update(hosts=hosts))
-        self.sonos_cache = (0, None)
+        def change(config):
+            config.setdefault('sonos', {}).update(hosts=hosts)
+            self.sonos_generation += 1
+            self.sonos_cache = (None, 0, None)
+        self.update_config(change)
         if self.source() == 'sonos': return self.reload_players()
         return {'applied': False, 'message': 'Saved. Sonos is used once you choose it as the speaker source.'}
 
@@ -753,12 +819,12 @@ class Bridge:
         config = self.config()
         source = self.source(config)
         rows, shown = [], set()
-        hidden_icons = config.get('room_icons') or {}   # chosen while shown, kept while hidden
-        hidden_airplay = config.get('room_airplay') or {}
+        hidden_icons = room_settings(config, 'room_icons')
+        hidden_airplay = room_settings(config, 'room_airplay')
         airplay_info = self.airplay_status(config)
         airplay_devices = {d.get('room_key'): d for d in airplay_info.get('devices') or () if isinstance(d, dict)}
         airplay_sessions = airplay_info.get('sessions') or {}
-        menu = config.get('music_menu') or {}
+        library = library_key(config)
         if source == 'sonos':
             zones = {'sonos:' + z['uuid']: z for z in self.sonos_household()['zones']}
             for room in config.get('rooms', []):
@@ -772,12 +838,11 @@ class Bridge:
                 if key not in shown:
                     rows.append(sonos_row(key, zones[key], {}, False, hidden_icons.get(key),
                                           airplay=bool(hidden_airplay.get(key))))
-            library = 'sonos:' + menu['library']['id'] if (menu.get('library') or {}).get('backend') == 'sonos' else None
         else:
             states, platforms = self.media_players(), self.platforms()
             for room in config.get('rooms', []):
-                entity = room.get('entity')
                 key = room_key(room)
+                entity = key if key.startswith('media_player.') else None
                 shown.add(key)
                 rows.append(self.speaker_row(key, entity, states.get(entity), platforms, room.get('name'), True,
                                              room.get('icon'), airplay=bool(room.get('airplay')),
@@ -788,8 +853,9 @@ class Bridge:
                     rows.append(self.speaker_row(entity, entity, states[entity], platforms, None, False,
                                                  hidden_icons.get(entity),
                                                  airplay=bool(hidden_airplay.get(entity))))
-            library = menu.get('library_entity')
         return {'speakers': rows, 'library': library, 'library_entity': library, 'source': source,
+                'preferred_library': preferred_library_key(config),
+                'revision': speaker_revision(config),
                 'speaker_health': self.speaker_health(config),
                 'airplay': airplay_info,
                 'source_label': SOURCES[source], 'source_connected': self.source_connected(source),
@@ -815,20 +881,38 @@ class Bridge:
         wanted = payload.get('rooms')
         if not isinstance(wanted, list): raise ApiError(400, 'Expected a list of rooms.')
         if len(wanted) > MAX_SLOTS: raise ApiError(400, 'The controller can show at most %d speakers.' % MAX_SLOTS)
-        source = self.source()
+        before = self.config()
+        source = self.source(before)
         stale = 'The speaker source changed. Refresh the speaker list and try again.'
         if payload.get('source', source) != source: raise ApiError(409, stale)
+        expected = speaker_revision(before)
+        changed = 'The speaker list changed. Refresh the speaker list and try again.'
+        if payload.get('revision', expected) != expected: raise ApiError(409, changed)
         listing, platforms = self.listing(source), self.platforms() if source == 'ha' else {}
-        library = payload.get('library', payload.get('library_entity')) or None
+        submitted_keys = {selection_key(item['key']) for item in wanted
+                          if isinstance(item, dict) and isinstance(item.get('key'), str)}
         airplay_settings = payload.get('airplay_settings')
         def apply_all(config):
             if self.source(config) != source: raise ApiError(409, stale)
-            self.apply_rooms(config, wanted, library, source, listing, platforms)
+            # Compare inside the same file lock used by network reconciliation.
+            # Legacy combined forms and automatic Sonos selections can omit a
+            # room the editor never saw. Require a fresh view for removals.
+            if expected != speaker_revision(config) or (
+                    (source == 'sonos' or airplay_settings is not None) and 'revision' not in payload and
+                    any(room_key(room) not in submitted_keys for room in config.get('rooms', []))):
+                raise ApiError(409, changed)
+            previous = preferred_library_key(config)
+            if source == 'ha' and previous not in submitted_keys: previous = None
+            library = payload.get('library', payload.get('library_entity', previous))
+            if library is not None and not isinstance(library, str):
+                raise ApiError(400, 'Choose a library speaker.')
+            self.apply_rooms(config, wanted, library or None, source, listing, platforms)
             if airplay_settings is not None:
                 apply_airplay_settings(config, airplay_settings)
-        self.update_config(apply_all)
+        saved = self.update_config(apply_all)
         self.log({'event': 'speakers-saved', 'rooms': [r.get('key') for r in wanted]})
-        return self.reload_players()
+        return {**self.reload_players(), 'revision': speaker_revision(saved), 'library': library_key(saved),
+                'preferred_library': preferred_library_key(saved)}
 
     @staticmethod
     def apply_rooms(config, wanted, library, source, listing, platforms, automatic=False):
@@ -995,6 +1079,9 @@ class Bridge:
                     new_state = normalize_state({'bssid': bssid, 'uuid': uuid, 'freq': freq,
                                                  'household': household, 'controllers': records})
                 write_json(self.state_path, new_state, mode=0o600)
+                with self.details_lock:
+                    self.pairing_generation += 1
+                    self.details.clear()
             if names:
                 def update_names(config):
                     profiles = config.get('controllers')
@@ -1024,6 +1111,27 @@ class Bridge:
     def controller_macs(self, state):
         return [controller['mac'] for controller in controller_records(state)]
 
+    def _controller_for_edit(self, mac):
+        with self.config_lock:
+            generation = self.pairing_generation
+        return self.spotify_controller(mac), generation
+
+    def _update_controller_config(self, mac, generation, change):
+        def update(config):
+            if mac not in self.controller_macs(self.state()):
+                raise ApiError(404, 'No such controller.')
+            if generation != self.pairing_generation:
+                raise ApiError(409, 'Controller pairing changed. Refresh the controller list and try again.')
+            change(config)
+        return self.update_config(update)
+
+    @staticmethod
+    def _controller_profile(config, mac):
+        if config.get('controllers') is None: config['controllers'] = {}
+        profiles = config['controllers']
+        if profiles.get(mac) is None: profiles[mac] = {}
+        return profiles[mac]
+
     def forget_controller(self, mac):
         """Remove one controller and everything kept for it. The running link drops it within a second.
 
@@ -1035,6 +1143,16 @@ class Bridge:
         except ValueError: raise ApiError(400, 'Choose a valid controller.') from None
         busy = 'Wait for pairing to finish before forgetting a controller.'
         if self.pairing_status().get('running'): raise ApiError(409, busy)
+        def drop_settings(config):
+            if isinstance(config.get('controllers'), dict): config['controllers'].pop(mac, None)
+            # A dormant legacy provider may become active again if the user
+            # removes an explicit music_services list later.
+            for settings in (provider_settings(config, 'spotify'), config.get('spotify_music_service')):
+                if not isinstance(settings, dict): continue
+                menus = settings.get('controller_menus')
+                if isinstance(menus, dict): menus.pop(mac, None)
+
+        failed = []
         with self.config_lock, self._pair_lock(busy), state_transaction(self.state_path):
             try:
                 changed = remove_controller(self.state(), mac)
@@ -1042,26 +1160,35 @@ class Bridge:
                 raise ApiError(404, 'No such controller.') from None
             except (ValueError, TypeError) as error:
                 raise ApiError(400, str(error)) from error
+            # Keep pairing serialized through cleanup and the player reload.
+            # If saving the profile fails the controller is still available to retry.
+            try:
+                update_config_file(self.config_path, drop_settings)
+            except Exception as error:
+                self.log({'event': 'forget-settings-failed', 'mac': mac, 'error': repr(error)})
+                raise ApiError(500, 'Could not clear the settings. The controller is still paired.') from error
             write_json(self.state_path, changed, mode=0o600)
-
-        def drop_settings(config):
-            if isinstance(config.get('controllers'), dict): config['controllers'].pop(mac, None)
-            menus = provider_settings(config, 'spotify').get('controller_menus')
-            if isinstance(menus, dict): menus.pop(mac, None)
-        try: self.update_config(drop_settings)
-        except Exception as error: self.log({'event': 'forget-settings-failed', 'mac': mac, 'error': repr(error)})
-        self.details.pop(mac, None)
-        self.known_ips.pop(mac, None)
-        try: self.updates().invalidate_firmware_identity(mac)
-        except Exception as error: self.log({'event': 'forget-firmware-identity-failed', 'mac': mac, 'error': repr(error)})
-        try: self.updates().cancel_controller(mac, reason='The controller was forgotten.')
-        except Exception as error: self.log({'event': 'forget-update-cancel-failed', 'mac': mac, 'error': repr(error)})
+            with self.details_lock:
+                self.pairing_generation += 1
+                self.details.pop(mac, None)
+            for step, label, cleanup in (
+                    ('firmware-identity', 'firmware identity', lambda: self.updates().invalidate_firmware_identity(mac)),
+                    ('update-cancel', 'firmware offer', lambda: self.updates().cancel_controller(
+                        mac, reason='The controller was forgotten.'))):
+                try:
+                    cleanup()
+                except Exception as error:
+                    failed.append(label)
+                    self.log({'event': 'forget-' + step + '-failed', 'mac': mac, 'error': repr(error)})
+            reload = self.reload_players()
         remaining = len(changed['controllers'])
         self.log({'event': 'controller-forgotten', 'mac': mac, 'remaining': remaining})
-        return {'mac': mac, 'remaining': remaining,
-                'message': ('Forgotten. The bridge stops answering it within a few seconds. Pair it again '
-                            'to bring it back.') if remaining else
-                           ('Forgotten. No controllers are paired now; pair one to use the bridge again.')}
+        if failed:
+            raise ApiError(500, 'Controller forgotten, but could not clear the %s.' % ' and '.join(failed))
+        message = ('Forgotten. The bridge stops answering it within a few seconds. Pair it again to bring it back.'
+                   if remaining else 'Forgotten. No controllers are paired now; pair one to use the bridge again.')
+        if not reload['applied']: message += ' Player settings apply when the speaker service next starts.'
+        return {'mac': mac, 'remaining': remaining, 'applied': reload['applied'], 'message': message}
 
     def link_status(self):
         """The radio link's latest stats line and recent events, from its log."""
@@ -1089,20 +1216,19 @@ class Bridge:
         return {'running': age < LINK_FRESH, 'stations': stations, 'events': timeline}
 
     def leases(self):
-        found = {}
-        if self.run_dir and (self.run_dir / 'leases').exists():
-            for line in (self.run_dir / 'leases').read_text().splitlines():
-                parts = line.split()
-                if len(parts) >= 3: found[parts[1].lower()] = parts[2]
-        try:
-            neighbours = subprocess.run(['ip', 'neigh', 'show', 'dev', 'sonos0'], capture_output=True,
-                                        text=True, timeout=2).stdout
-            for address, mac in re.findall(r'^(\S+) lladdr (\S+)', neighbours, re.M):
-                found.setdefault(mac.lower(), address)
-        except (OSError, subprocess.SubprocessError):
-            pass
-        for mac, address in found.items(): self.known_ips[mac] = address
-        return dict(self.known_ips)
+        """Only current controller routes. A previous address is never a polling target."""
+        return {mac: ip for ip, mac in self.controller_registry.addresses(fresh=True).items()}
+
+    def _current_details(self, mac, ip):
+        with self.details_lock:
+            details = self.details.get(mac)
+            if not details: return {}
+            observed = details.get('details_at')
+            if (not ip or ip != details.get('_address') or observed is None
+                    or not 0 <= time.time() - observed < DETAILS_TTL):
+                self.details.pop(mac, None)
+                return {}
+            return {key: value for key, value in details.items() if key != '_address'}
 
     def controllers(self):
         state, config = self.state(), self.config()
@@ -1113,7 +1239,7 @@ class Bridge:
         for index, mac in enumerate(macs):
             station = link['stations'].get(mac)
             status, label = controller_status(link['running'], station)
-            details = self.details.get(mac, {})
+            details = self._current_details(mac, ips.get(mac))
             result.append({'mac': mac, 'name': (names.get(mac) or {}).get('name') or
                            ('Controller' if index == 0 else 'Controller %d' % (index + 1)),
                            'status': status, 'status_label': label, 'ip': ips.get(mac),
@@ -1132,31 +1258,29 @@ class Bridge:
         payload = {'controllers': result, 'household': state.get('household'),
                 'speaker_health': self.speaker_health(config, wait=False),
                 'channel': FREQ_CHANNEL.get(state.get('freq')), 'radio_running': link['running'],
-                'multi_controller': True, 'pairing': self.pairing_status()}
+                'multi_controller': True, 'max_name_length': MAX_ROOM_NAME, 'pairing': self.pairing_status()}
         runtime = self.player_runtime()
         if runtime.get('ready') and isinstance(runtime.get('smart_devices'), dict):
             payload['smart_devices'] = runtime['smart_devices']
         return payload
 
     def rename_controller(self, mac, name):
-        name = (name or '').strip()
+        name = name.strip() if isinstance(name, str) else ''
         if not 0 < len(name) <= MAX_ROOM_NAME: raise ApiError(400, 'Give the controller a name up to %d characters.'
                                                                % MAX_ROOM_NAME)
-        if mac.lower() not in self.controller_macs(self.state()): raise ApiError(404, 'No such controller.')
-        self.update_config(lambda c: c.setdefault('controllers', {}).setdefault(mac.lower(), {}).update(name=name))
+        controller, generation = self._controller_for_edit(mac)
+        mac = controller['mac']
+        self._update_controller_config(mac, generation, lambda c: self._controller_profile(c, mac).update(name=name))
         return {'message': 'Renamed.'}
 
     def save_controller_reconnect(self, mac, payload):
-        controller = self.spotify_controller(mac)
+        controller, generation = self._controller_for_edit(mac)
         if not isinstance(payload, dict) or type(payload.get('enabled')) is not bool:
             raise ApiError(400, 'Reconnect attempts must be enabled or paused.')
         enabled = payload['enabled']
         def update(config):
-            if config.get('controllers') is None: config['controllers'] = {}
-            profiles = config['controllers']
-            if profiles.get(controller['mac']) is None: profiles[controller['mac']] = {}
-            profiles[controller['mac']]['auto_reconnect'] = enabled
-        self.update_config(update)
+            self._controller_profile(config, controller['mac'])['auto_reconnect'] = enabled
+        self._update_controller_config(controller['mac'], generation, update)
         return {'controller': controller, 'auto_reconnect': enabled,
                 'message': 'Saved. Applies within a few seconds while the bridge is running.'}
 
@@ -1209,7 +1333,16 @@ class Bridge:
 
     def controller_firmware(self, mac, command=None, payload=None, upload=None, filename=None):
         controller = self.spotify_controller(mac)
-        current = (self.details.get(controller['mac']) or {}).get('firmware')
+        current = self._current_details(controller['mac'], self.leases().get(controller['mac'])).get('firmware')
+        if command in ('install', 'cancel', 'prompt'):
+            payload = payload or {}
+            selection_id, expected = payload.get('selection_id'), payload.get('sha256')
+            if command == 'install' and type(payload.get('force', False)) is not bool:
+                raise ApiError(400, 'Force update must be true or false.')
+            if not isinstance(selection_id, str) or not selection_id.strip() or expected is None:
+                raise ApiError(409, 'Review the current firmware selection before continuing.')
+            if not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected):
+                raise ApiError(400, 'Review the firmware SHA-256 before continuing.')
         try:
             manager = self.updates()
             if command == 'bridge-package':
@@ -1225,25 +1358,23 @@ class Bridge:
                                                   current_version=current, arm=False, source=command,
                                                   expected_sha256=package.get('sha256') if command == 'latest' else None)
             elif command == 'install':
-                force = (payload or {}).get('force', False)
-                if not isinstance(force, bool):
-                    raise ApiError(400, 'Force update must be true or false.')
-                expected = (payload or {}).get('sha256')
-                if expected is not None and (not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected)):
-                    raise ApiError(400, 'Review the uploaded firmware before installing it.')
-                status = manager.arm_controller(controller['mac'], force_prompt=force,
+                status = manager.arm_controller(controller['mac'], force_prompt=payload.get('force', False),
                                                 current_version=current, expected_sha256=expected,
-                                                allow_unverified=(payload or {}).get('allow_unverified', False))
+                                                expected_selection_id=selection_id,
+                                                allow_unverified=payload.get('allow_unverified', False))
             elif command == 'cancel':
-                status = manager.cancel_controller(controller['mac'])
+                status = manager.cancel_controller(controller['mac'], expected_selection_id=selection_id,
+                                                   expected_sha256=expected)
             elif command == 'prompt':
                 status = manager.status(controller['mac'])
-                if not status['armed'] or status.get('sha256') != (payload or {}).get('sha256'):
+                if (not status['armed'] or status.get('sha256') != expected
+                        or status.get('selection_id') != selection_id):
                     raise ApiError(409, 'Offer the reviewed firmware before opening its update prompt.')
                 self.remote.show_update_prompt(controller['mac'])
             else:
                 status = manager.status(controller['mac'])
-            return {'controller': controller, 'current_version': current, 'firmware': self._with_withdrawal_warning(status),
+            return {'controller': controller, 'current_version': current,
+                    'firmware': {'selection_id': None, **self._with_withdrawal_warning(status)},
                     'update_prompt_ready': self.remote.supports_update_prompt(controller['mac']),
                     'firmware_identity': self.firmware_identity(controller['mac']),
                     'default_cfw': self.default_cfw()}
@@ -1313,10 +1444,35 @@ class Bridge:
                 self._bridge_release_updater = BridgeReleaseUpdater(self.config_path)
             return self._bridge_release_updater
 
+    def _reconcile_bridge_update(self, updater):
+        """Read the restart worker's receipt under bridge_update_lock, keeping its token private."""
+        job = self.bridge_update_job
+        if job and job.get('status') != 'restarting': return
+        token = self._bridge_update_token
+        if job and not token: return
+        receipt = updater.activation_status(token) if job else updater.activation_status()
+        if (not isinstance(receipt, dict) or receipt.get('origin') != 'web'
+                or receipt.get('status') not in ('restarting', 'completed', 'failed')
+                or not isinstance(receipt.get('token'), str) or not receipt['token']
+                or not isinstance(receipt.get('target_commit'), str) or type(receipt.get('percent')) is not int
+                or (job and (receipt['token'] != token or receipt.get('target_commit') != job.get('target_commit')))):
+            return
+        self._bridge_update_token = receipt['token']
+        public = {key: receipt[key] for key in ('status', 'percent', 'target_commit')}
+        if receipt.get('error'):
+            public['error'] = str(receipt['error']).replace(receipt['token'], '[redacted]')[:256]
+        self.bridge_update_job = public
+
+    def _require_bridge_idle(self, updater):
+        self._reconcile_bridge_update(updater)
+        if self.bridge_update_job.get('status') in ('downloading', 'installing', 'restarting'):
+            raise ApiError(409, 'A bridge update is already in progress.')
+
     def bridge_info(self):
         from build_info import read
         updater = self.bridge_release_updater()
         with self.bridge_update_lock:
+            self._reconcile_bridge_update(updater)
             job = dict(self.bridge_update_job)
         return {'build': read(updater.current_root), **updater.channel_status(),
                 'updates_enabled': self.managed, 'update': job}
@@ -1327,8 +1483,7 @@ class Bridge:
         updater = self.bridge_release_updater()
         try:
             with self.bridge_update_lock:
-                if self.bridge_update_job.get('status') in ('downloading', 'installing', 'restarting'):
-                    raise ApiError(409, 'A bridge update is already in progress.')
+                self._require_bridge_idle(updater)
                 updater.set_channel(channel, after_merge=after_merge)
         except ValueError as error:
             raise ApiError(400, str(error)) from error
@@ -1354,9 +1509,10 @@ class Bridge:
                 or (branch is not None and branch != offer.get('branch'))
                 or (repo is not None and repo != offer.get('repo'))):
             raise ApiError(409, 'The update has changed. Check for updates again.')
+        updater = self.bridge_release_updater()
         with self.bridge_update_lock:
-            if self.bridge_update_job.get('status') in ('downloading', 'installing', 'restarting'):
-                raise ApiError(409, 'A bridge update is already in progress.')
+            self._require_bridge_idle(updater)
+            self._bridge_update_token = None
             self.bridge_update_job = {'status': 'downloading', 'percent': 0, 'target_commit': target}
             worker = threading.Thread(target=self._install_bridge_release, args=(offer,),
                                       name='web-bridge-update', daemon=True)
@@ -1370,10 +1526,13 @@ class Bridge:
     def _install_bridge_release(self, offer):
         updater = self.bridge_release_updater()
         token = secrets.token_urlsafe(24)
+        with self.bridge_update_lock:
+            self._bridge_update_token = token
 
         def progress(status, percent):
             with self.bridge_update_lock:
-                self.bridge_update_job.update(status=status, percent=percent)
+                if self._bridge_update_token == token:
+                    self.bridge_update_job.update(status=status, percent=percent)
 
         try:
             updater.download(token, offer, lambda percent: progress('downloading', percent))
@@ -1381,9 +1540,11 @@ class Bridge:
             progress('restarting', 100)
             updater.schedule_restart()
         except Exception as error:
-            self.log({'event': 'web-bridge-update-failed', 'error': repr(error)})
+            message = (str(error) or 'Bridge update failed.').replace(token, '[redacted]')[:256]
+            self.log({'event': 'web-bridge-update-failed', 'error': message})
             with self.bridge_update_lock:
-                self.bridge_update_job.update(status='failed', error=(str(error) or 'Bridge update failed.')[:256])
+                if self._bridge_update_token == token:
+                    self.bridge_update_job.update(status='failed', error=message)
         finally:
             # Manual updates have a single participant and no coordinator to retire the job.
             updater.discard(token)
@@ -1510,7 +1671,7 @@ class Bridge:
         return {'action': action, 'ok': all(row['ok'] for row in results), 'results': results}
 
     def save_controller_components(self, mac, payload):
-        controller = self.spotify_controller(mac)
+        controller, generation = self._controller_for_edit(mac)
         if not isinstance(payload, dict) or 'visible_components' not in payload:
             raise ApiError(400, 'Choose components, or use the household selection.')
         runtime = self.player_runtime()
@@ -1518,13 +1679,10 @@ class Bridge:
             known = {item['key'] for item in self.component_inventory(config, controller['mac'], runtime)}
             try: selection = validate_selection(payload['visible_components'], known)
             except ValueError as error: raise ApiError(400, str(error)) from None
-            if config.get('controllers') is None: config['controllers'] = {}
-            profiles = config['controllers']
-            if profiles.get(controller['mac']) is None: profiles[controller['mac']] = {}
-            profile = profiles[controller['mac']]
+            profile = self._controller_profile(config, controller['mac'])
             if selection is None: profile.pop('visible_components', None)
             else: profile['visible_components'] = selection
-        self.update_config(update)
+        self._update_controller_config(controller['mac'], generation, update)
         return {**self.reload_players(), **self.controller_components(controller['mac'])}
 
     def poll_controllers(self):
@@ -1533,17 +1691,39 @@ class Bridge:
             except Exception as error: self.log({'event': 'controller-poll-failed', 'error': repr(error)})
 
     def refresh_details(self):
+        with self.details_lock:
+            generation = self.pairing_generation
         link, ips = self.link_status(), self.leases()
         for mac in self.controller_macs(self.state()):
             station, ip = link['stations'].get(mac), ips.get(mac)
-            if not ip or not station or (station.get('last_heard_s') or 1e9) > 60: continue
+            self._current_details(mac, ip)
+            heard = station.get('last_heard_s') if station else None
+            if not link['running'] or not ip or heard is None or heard > 60: continue
             details = read_cr100_status(ip)
-            if details: self.details[mac] = {**details, 'details_at': round(time.time())}
+            # Multiple /status reads may span a lease change or a forget.
+            ips = self.leases()
+            with self.details_lock:
+                if generation != self.pairing_generation: return
+                if ips.get(mac) != ip:
+                    self.details.pop(mac, None)
+                elif details:
+                    self.details[mac] = {**details, '_address': ip, 'details_at': time.time()}
 
     # Spotify ---------------------------------------------------------------------
     def spotify_settings(self):
         settings = provider_settings(self.config(), 'spotify')
         return settings, resolve(self.config_path, settings.get('token_file'), 'spotify-token.json')
+
+    @staticmethod
+    def _spotify_for_write(config):
+        """Adding a menu or preference must not implicitly register a service."""
+        current = provider_settings(config, 'spotify')
+        if current: return current
+        if 'music_services' not in config and config.get('spotify_music_service') is None:
+            config.pop('spotify_music_service', None)
+        settings = provider_settings(config, 'spotify', create=True)
+        settings['enabled'] = False
+        return settings
 
     def spotify(self):
         from spotify_auth import DEFAULT_REDIRECT_URI, status
@@ -1563,6 +1743,7 @@ class Bridge:
                 'mode': str(settings.get('mode') or 'bridge').strip().lower(),
                 'client_id': client_id, 'redirect_uri': settings.get('redirect_uri', DEFAULT_REDIRECT_URI),
                 'authorized': authorized, 'account': account,
+                'account_revision': hashlib.sha256(('web-spotify:' + grant).encode()).hexdigest() if grant else None,
                 'autoplay': settings.get('autoplay') is True,
                 'autoplay_connected': playback_status.get('authorized', False)
                                       and 'streaming' in playback_status.get('scopes', ()),
@@ -1603,15 +1784,15 @@ class Bridge:
 
     def save_spotify_menu(self, mac, payload):
         from spotify_menu import validate_items
-        controller = self.spotify_controller(mac)
+        controller, generation = self._controller_for_edit(mac)
         try:
             items = validate_items(payload.get('items'))
         except (ValueError, TypeError) as error:
             raise ApiError(400, str(error)) from None
         def change(config):
-            settings = provider_settings(config, 'spotify', create=True)
+            settings = self._spotify_for_write(config)
             settings.setdefault('controller_menus', {})[controller['mac']] = {'items': items}
-        self.update_config(change)
+        self._update_controller_config(controller['mac'], generation, change)
         return {**self.reload_players(), 'controller': controller, 'items': items}
 
     # controller preview ------------------------------------------------------------
@@ -1823,40 +2004,43 @@ class Bridge:
         return result
 
     def save_spotify(self, payload):
-        if 'autoplay' in payload and not isinstance(payload['autoplay'], bool):
-            raise ApiError(400, 'Autoplay must be on or off.')
-        previous, _ = self.spotify_settings()
-        previous_mode = str(previous.get('mode') or 'bridge').strip().lower()
+        if not isinstance(payload, dict):
+            raise ApiError(400, 'Expected a Spotify settings object.')
+        patch = {}
+        for key in ('enabled', 'autoplay'):
+            if key in payload:
+                if not isinstance(payload[key], bool):
+                    raise ApiError(400, '%s must be on or off.' % key.title())
+                patch[key] = payload[key]
         if 'mode' in payload:
             mode = str(payload.get('mode') or '').strip().lower()
             if mode not in ('bridge', 'sonos'):
                 raise ApiError(400, 'Spotify mode must be bridge or sonos.')
-        else:
-            mode = previous_mode
-        # An Autoplay-only request is a live preference update. Older setup
-        # requests retain their original replacement/default semantics.
-        defaults = previous if 'autoplay' in payload or 'mode' in payload else {}
-        client_id = (payload.get('client_id', defaults.get('client_id')) or '').strip()
-        name = (payload.get('name', defaults.get('name')) or '').strip() or 'Spotify'
-        if client_id and not re.fullmatch(r'[0-9a-fA-F]{32}', client_id):
-            raise ApiError(400, 'A Spotify Client ID is 32 letters and digits, from the Spotify developer dashboard.')
-        if len(name) > 24: raise ApiError(400, 'Keep the service name to 24 characters.')
-        enabled = bool(payload.get('enabled', defaults.get('enabled', bool(defaults))))
-        live_preference_only = ('autoplay' in payload
-            and mode == previous_mode
-            and enabled == (bool(previous) and previous.get('enabled', True))
-            and name == previous.get('name', 'Spotify') and client_id == previous.get('client_id', ''))
+            patch['mode'] = mode
+        if 'client_id' in payload:
+            client_id = str(payload.get('client_id') or '').strip()
+            if client_id and not re.fullmatch(r'[0-9a-fA-F]{32}', client_id):
+                raise ApiError(400, 'A Spotify Client ID is 32 letters and digits, from the Spotify developer dashboard.')
+            patch['client_id'] = client_id
+        if 'name' in payload:
+            name = str(payload.get('name') or '').strip() or 'Spotify'
+            if len(name) > 24: raise ApiError(400, 'Keep the service name to 24 characters.')
+            patch['name'] = name
+        if not patch: return {'applied': True, 'message': 'No Spotify settings changed.'}
+        live_preference_only = client_changed = False
         def change(config):
-            settings = provider_settings(config, 'spotify', create=True)
-            settings.update(enabled=enabled, name=name, client_id=client_id)
-            if 'mode' in payload or 'mode' in settings:
-                settings['mode'] = mode
-            if 'autoplay' in payload:
-                settings['autoplay'] = payload['autoplay']
+            nonlocal live_preference_only, client_changed
+            settings = self._spotify_for_write(config)
+            # Read the latest controller edits in the same transaction as the
+            # patch. Never write a pre-lock snapshot back over another writer.
+            current = {'enabled': True, 'mode': 'bridge', 'name': 'Spotify', 'client_id': '', **settings}
+            client_changed = 'client_id' in patch and patch['client_id'] != current['client_id']
+            live_preference_only = 'autoplay' in patch and all(
+                key == 'autoplay' or current[key] == value for key, value in patch.items())
+            settings.update(patch)
         with self.spotify_resource_lock:
-            current, _ = self.spotify_settings()
             self.update_config(change)
-            if current.get('client_id', '') != client_id:
+            if client_changed:
                 self._invalidate_spotify_login()
         if live_preference_only:
             # The provider reads this flag in place. Restarting its player
@@ -1956,7 +2140,7 @@ class Bridge:
         from sonos_queue_art import _device_base
         from sonos_smapi import _host_from_url
         by_id = {d.get('id'): d for d in devices if isinstance(d, dict)}
-        preferred = (config.get('music_menu') or {}).get('library_entity')
+        preferred = library_key(config)
         candidates = []
         for entry in entities:
             if not isinstance(entry, dict) or entry.get('platform') != 'sonos':
@@ -1978,7 +2162,7 @@ class Bridge:
         explicit = _host_from_url(smapi.get('host', ''))
         if explicit:
             return explicit, 'configured'
-        source = self.source()
+        source = self.source(config)
         if source == 'ha':
             ha_ip = self._ha_sonos_speaker_ip(config)
             if ha_ip:
@@ -1992,7 +2176,7 @@ class Bridge:
         return resolve_sonos_speaker(config, allow_ssdp=fresh and self.smapi_discover is None)
 
     def music_services(self, fresh=False):
-        from sonos_smapi import SPOTIFY_UPSTREAM_ID, discover_sonos_services
+        from sonos_smapi import SPOTIFY_UPSTREAM_IDS, discover_sonos_services
         config = self.config()
         smapi = config.get('sonos_smapi') or {}
         sp_settings = provider_settings(config, 'spotify')
@@ -2000,7 +2184,8 @@ class Bridge:
         sp_enabled = bool(sp_settings) and sp_settings.get('enabled', True)
         disabled = {int(v) for v in (smapi.get('disabled_services') or []) if str(v).isdecimal()}
         speaker_ip, speaker_source = self._smapi_speaker(config, fresh=fresh)
-        discovered, error = [], None
+        discovered = []
+        error = None if speaker_ip else 'No Sonos speakers answered. Check the network or enter a speaker address.'
         speaker_name = ''
         if speaker_ip:
             with self.smapi_lock:
@@ -2020,7 +2205,7 @@ class Bridge:
             sid = int(entry['id'])
             if not speaker_name and entry.get('speaker_name'):
                 speaker_name = entry['speaker_name']
-            is_spotify = sid == SPOTIFY_UPSTREAM_ID
+            is_spotify = sid in SPOTIFY_UPSTREAM_IDS
             services.append({
                 'id': sid,
                 'name': entry['name'],
@@ -2034,7 +2219,7 @@ class Bridge:
             'enabled': bool(smapi.get('enabled', False)),
             'host': smapi.get('host', ''),
             'disabled_services': sorted(disabled),
-            'backend': self.source(),
+            'backend': self.source(config),
             'spotify_mode': sp_mode,
             'spotify_enabled': sp_enabled,
             'speaker_ip': speaker_ip,
@@ -2047,32 +2232,53 @@ class Bridge:
     def save_music_services(self, payload):
         if not isinstance(payload, dict):
             raise ApiError(400, 'Expected a music services settings object.')
-        enabled = bool(payload.get('enabled', False))
+        if 'enabled' in payload and not isinstance(payload['enabled'], bool):
+            raise ApiError(400, 'Music service forwarding must be on or off.')
         host = str(payload.get('host') or '').strip()
         if host:
             if any(ch.isspace() for ch in host) or '/' in host or len(host) > 253:
                 raise ApiError(400, 'Enter a Sonos speaker IP address or hostname, without http:// or paths.')
-        raw_disabled = payload.get('disabled_services', [])
-        if not isinstance(raw_disabled, list):
+        if 'disabled_services' in payload and 'service_changes' in payload:
+            raise ApiError(400, 'Choose either individual service changes or a replacement list.')
+        replacement = payload.get('disabled_services', [])
+        changes = payload.get('service_changes', {})
+        if not isinstance(replacement, list):
             raise ApiError(400, 'disabled_services must be a list of service IDs.')
-        disabled = []
-        for value in raw_disabled:
-            if isinstance(value, bool) or not str(value).isdecimal() or int(value) <= 0:
-                raise ApiError(400, 'Each disabled service ID must be a positive integer.')
-            disabled.append(int(value))
-        disabled = sorted(set(disabled))
+        if not isinstance(changes, dict) or not all(type(enabled) is bool for enabled in changes.values()):
+            raise ApiError(400, 'service_changes must map service IDs to true or false.')
+
+        def service_id(value):
+            if str(value).isdecimal():
+                try:
+                    sid = int(value)
+                    if sid > 0: return sid
+                except ValueError:
+                    pass
+            raise ApiError(400, 'Each service ID must be a positive integer.')
+
+        replacement_ids = {service_id(value) for value in replacement}
+        patch = {service_id(value): enabled for value, enabled in changes.items()}
+        if len(patch) != len(changes):
+            raise ApiError(400, 'Each service can have only one change.')
+        if not patch and not payload.keys() & {'enabled', 'host', 'disabled_services'}:
+            return {'applied': True, 'message': 'No music service settings changed.'}
 
         def change(config):
             smapi = dict(config.get('sonos_smapi') or {})
-            smapi['enabled'] = enabled
-            if host:
-                smapi['host'] = host
-            else:
-                smapi.pop('host', None)
-            if disabled:
-                smapi['disabled_services'] = disabled
-            else:
-                smapi.pop('disabled_services', None)
+            if 'enabled' in payload:
+                smapi['enabled'] = payload['enabled']
+            if 'host' in payload:
+                if host: smapi['host'] = host
+                else: smapi.pop('host', None)
+            if patch or 'disabled_services' in payload:
+                # Merge individual switches with the latest list under the
+                # shared file lock, including services absent from this view.
+                disabled = {service_id(v) for v in smapi.get('disabled_services') or ()} if patch else replacement_ids
+                for sid, enabled in patch.items():
+                    if enabled: disabled.discard(sid)
+                    else: disabled.add(sid)
+                if disabled: smapi['disabled_services'] = sorted(disabled)
+                else: smapi.pop('disabled_services', None)
             config['sonos_smapi'] = smapi
 
         self.update_config(change)
@@ -2389,7 +2595,7 @@ def make_handler(bridge, auth, log):
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/latest')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'latest'))
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/bridge-package')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'bridge-package'))
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/install')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'install', b))
-    route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/cancel')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'cancel'))
+    route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/cancel')(lambda h, b, m: bridge.controller_firmware(m.group(1), 'cancel', b))
     route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware/prompt')(
         lambda h, b, m: bridge.controller_firmware(m.group(1), 'prompt', b))
     route('GET', r'/api/controllers/([0-9a-fA-F:]{17})/bootstrap')(lambda h, b, m: bridge.stock_bootstrap(m.group(1)))
@@ -2406,12 +2612,7 @@ def make_handler(bridge, auth, log):
     @route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/firmware', binary=True)
     def upload_firmware(handler, body, match):
         mac = bridge.spotify_controller(match.group(1))['mac']
-        filename = urllib.parse.unquote(handler.headers.get('X-Firmware-Name', 'firmware.upd'))
-        if len(filename) > 255 or any(ord(character) < 32 for character in filename):
-            raise ApiError(400, 'Choose a firmware filename up to 255 characters.')
-        filename = filename.replace('\\', '/').rsplit('/', 1)[-1]
-        if not filename.lower().endswith('.upd'):
-            raise ApiError(400, 'Choose a .upd controller firmware file.')
+        filename = firmware_upload_name(handler.headers)
         with tempfile.TemporaryDirectory(prefix='cr100-firmware-') as directory:
             path = Path(directory) / 'upload.upd'
             handler.read_firmware(path)
@@ -2420,12 +2621,7 @@ def make_handler(bridge, auth, log):
     @route('POST', r'/api/controllers/([0-9a-fA-F:]{17})/bootstrap', binary=True)
     def upload_bootstrap(handler, body, match):
         mac = bridge.spotify_controller(match.group(1))['mac']
-        filename = urllib.parse.unquote(handler.headers.get('X-Firmware-Name', 'firmware.upd'))
-        if len(filename) > 255 or any(ord(character) < 32 for character in filename):
-            raise ApiError(400, 'Choose a firmware filename up to 255 characters.')
-        filename = filename.replace('\\', '/').rsplit('/', 1)[-1]
-        if not filename.lower().endswith('.upd'):
-            raise ApiError(400, 'Choose a .upd controller firmware file.')
+        filename = firmware_upload_name(handler.headers)
         encoded_key = handler.headers.get('X-Public-Key')
         key_bytes = None
         if encoded_key is not None:

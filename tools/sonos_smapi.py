@@ -18,7 +18,6 @@ from dataclasses import dataclass
 import hashlib
 import html
 import http.client
-import io
 import ipaddress
 import os
 import re
@@ -32,10 +31,13 @@ import xml.etree.ElementTree as ET
 
 from backends import BackendError
 import sonos_upnp
-from provider_playback import QueueItem
-from smapi_service import SmapiFault, SmapiService, text
+from provider_playback import (PlaybackTargetChanged, QueueItem, SpotifyPlaybackAdapter, checked_items,
+                               play_queue, try_encodings)
+from smapi_service import ART_BYTES, IssuedItems, SmapiFault, SmapiService, artwork_jpeg, text
 
-SPOTIFY_UPSTREAM_ID = 12
+# A Sonos service type encodes the upstream service ID in its high byte.
+SPOTIFY_UPSTREAM_IDS = frozenset(service_type // 256 for service_type in SpotifyPlaybackAdapter.services)
+SPOTIFY_UPSTREAM_ID = 12  # Existing callers that explicitly select the US account.
 DEFAULT_BASE_PORT = 8410
 DEFAULT_BASE_SERVICE_ID = 160
 RESERVED_SERVICE_IDS = frozenset((240, 244, 254))
@@ -43,8 +45,6 @@ POLL_INTERVAL = 300
 PAGE_LIMIT = 50
 TOKEN_LIMIT = 4000
 ART_LIMIT = 128
-ART_BYTES = 4 * 1024 * 1024
-ART_PIXELS = 16_000_000
 # is_private also covers special-use ranges outside LAN unicast space.
 ART_LOCAL_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
     '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7',
@@ -89,106 +89,278 @@ class NativeSmapiPlan:
     expand_tracks: Callable[[], tuple[QueueItem, ...]] | None = None
 
 
-def _queue_state(base, index=0, count=1):
-    # AVTransport and HA's event caches can describe a stream or an earlier queue.
+@dataclass(frozen=True)
+class _Queue:
+    revision: int
+    rows: tuple
+
+
+def _number(value):
+    # Counts, positions and revisions are ui4. Never coerce an invalid position.
+    if not re.fullmatch(r'[0-9]{1,10}', str(value)) or int(value) > 0xffffffff:
+        raise ValueError('Invalid Sonos queue number')
+    return int(value)
+
+
+def queue_page(base, index, count):
+    """Read a fresh queue page as (total, revision, rows) with the URI first in each row."""
     try:
         state = sonos_upnp.soap(base, 'ContentDirectory', 'Browse', [
             ('ObjectID', 'Q:0'), ('BrowseFlag', 'BrowseDirectChildren'), ('Filter', '*'),
             ('StartingIndex', index), ('RequestedCount', count), ('SortCriteria', '')])
-        return int(state['TotalMatches']), int(state['UpdateID']), state.get('Result', '')
-    except (sonos_upnp.UPnPFault, KeyError, TypeError, ValueError) as error:
+        total, revision = _number(state['TotalMatches']), _number(state['UpdateID'])
+        rows = sonos_upnp.parse_didl(state['Result'], strict=True)
+        if ('NumberReturned' in state and _number(state['NumberReturned']) != len(rows)
+                or len(rows) > count or index + len(rows) > total or not rows and index < total):
+            raise ValueError('Incomplete Sonos queue page')
+        identities = []
+        for number, row in enumerate(rows, index + 1):
+            # Q:0/n and artwork URLs are positional. Neither identifies the
+            # recording after an insertion or deletion shifts the remaining rows.
+            if row['container'] or not row['res'] or (
+                    row['id'].startswith('Q:0/') and row['id'] != 'Q:0/%d' % number):
+                raise ValueError('Unidentifiable Sonos queue row')
+            identities.append(tuple(row[k] for k in ('res', 'res_md', 'title', 'artist', 'album', 'duration')))
+        return total, revision, tuple(identities)
+    except (sonos_upnp.UPnPFault, OSError, KeyError, AttributeError, TypeError, ValueError) as error:
         raise BackendError('Could not verify the Sonos queue') from error
 
 
-def _remove_range(call, first, count, update):
-    call('RemoveTrackRangeFromQueue', [('UpdateID', update), ('StartingIndex', first),
-                                       ('NumberOfTracks', count)])
-
-
-def _rollback_tracks(base, call, original, first, attempted):
-    # An unanswered add may have committed. Only remove rows we can still
-    # identify, using the read's revision to guard against a subsequent edit.
-    matched = 0
-    revision = None
+def _queue_snapshot(base):
+    """Read every occurrence at one revision, including on speakers that cap page sizes."""
+    rows = []
+    expected = None
     while True:
-        total, update, xml = _queue_state(base, first - 1 + matched,
-                                          min(EXPAND_PAGE_SIZE, len(attempted) - matched))
-        if revision is not None and update != revision:
-            return
-        revision = update
-        added = total - original
-        if added <= matched or added > len(attempted):
-            return
-        rows = sonos_upnp.parse_didl(xml)[:added - matched]
-        if not rows or any(row['res'] != attempted[matched + i].uri for i, row in enumerate(rows)):
-            return
-        matched += len(rows)
-        if matched == added:
-            _remove_range(call, first, added, update)
-            return
+        total, revision, page = queue_page(base, len(rows), EXPAND_PAGE_SIZE)
+        if expected is not None and expected != (total, revision):
+            raise BackendError('Sonos queue changed during Browse')
+        expected = total, revision
+        rows.extend(page)
+        if len(rows) == total:
+            return _Queue(revision, tuple(rows))
 
 
-def enqueue_native_plan(plan, base, call, *, as_next=False, desired=0, replace=False):
-    """Stage a replacement at the tail, then drop the old prefix in one action."""
-    def add(item, position, next_track):
-        response = call('AddURIToQueue', [
-            ('EnqueuedURI', item.uri), ('EnqueuedURIMetaData', item.metadata),
-            ('DesiredFirstTrackNumberEnqueued', position), ('EnqueueAsNext', int(next_track))])
+def _same_track(item, row):
+    if item.uri == row[0]:
+        return True
+    # Stock speakers can expand a short Spotify share URI into a native
+    # track URI with an account descriptor. Do not strip arbitrary URL queries.
+    share = unquote(item.uri)
+    if not re.fullmatch(r'spotify:track:[A-Za-z0-9]{22}', share):
+        return False
+    return bool(re.fullmatch(r'(?:(?:x-sonos-spotify|x-sonos-http):)?' + re.escape(share)
+                             + r'(?:\.mp3)?(?:\?.*)?', unquote(row[0])))
+
+
+def _next_revision(previous, response):
+    # AVTransport.AddURIToQueue returns positions but no NewUpdateID on S1.
+    # In that case each accepted queue action must account for exactly one edit.
+    try:
+        if 'NewUpdateID' in response:
+            updated = _number(response['NewUpdateID'])
+            if updated == previous:
+                raise ValueError('Unchanged revision')
+            return updated
+        return (previous + 1) & 0xffffffff
+    except (TypeError, ValueError) as error:
+        raise BackendError('Invalid Sonos queue revision') from error
+
+
+def remove_queue_range(call, first, count, update):
+    # Zero disables the renderer's conditional write.
+    try:
+        update = _number(update)
+    except ValueError as error:
+        raise BackendError('Invalid Sonos queue revision') from error
+    if not update:
+        raise BackendError('Cannot condition a Sonos removal on a zero revision')
+    return call('RemoveTrackRangeFromQueue', [('UpdateID', update), ('StartingIndex', first),
+                                              ('NumberOfTracks', count)])
+
+
+def _verify_insertion(before, after, first, count, revision, items):
+    start = first - 1
+    staged = after.rows[start:start + count]
+    if (after.revision != revision or not 0 <= start <= len(before.rows)
+            or len(staged) != count or after.rows[:start] != before.rows[:start]
+            or after.rows[start + count:] != before.rows[start:]
+            or items is not None and (len(items) != count or not all(
+                _same_track(item, row) for item, row in zip(items, staged)))):
+        raise BackendError('Sonos queue changed during insertion')
+    return staged
+
+
+class QueueReceipt(dict):
+    """Only the three AVTransport fields go on the wire. Policies can use the verified snapshot."""
+    def __init__(self, first, count, base, queue):
+        super().__init__(FirstTrackNumberEnqueued=str(first), NumTracksAdded=str(count),
+                         NewQueueLength=str(len(queue.rows)))
+        self.queue_base = base
+        self.queue_revision = str(queue.revision)
+        self.queue_rows = tuple(row[0] for row in queue.rows)
+
+
+class _UnconfirmedAdd(BackendError):
+    """The request might have committed, including after a malformed response."""
+    def __init__(self, item):
+        super().__init__('Sonos did not confirm the queue addition. Check the queue before retrying.')
+        self.item = item
+
+
+def _check_stage(base, before, first, revision, accepted):
+    """Before continuing a batch, probe its last accepted occurrence at the expected revision."""
+    index = first + len(accepted) - 2 if accepted else 0
+    total, current, page = queue_page(base, index, 1)
+    if (current != revision or total != len(before.rows) + len(accepted)
+            or (not accepted and page != before.rows[:1])
+            or (accepted and (not page or not _same_track(accepted[-1], page[0])))):
+        raise BackendError('Sonos queue changed while staging tracks')
+
+
+def _add(call, candidates, position, as_next, before_retry):
+    def send(item):
         try:
-            first, added, length = (int(response[key]) for key in
-                                    ('FirstTrackNumberEnqueued', 'NumTracksAdded', 'NewQueueLength'))
-        except (KeyError, TypeError, ValueError) as error:
-            raise BackendError('Incomplete Sonos queue response') from error
-        if first < 1 or added < 1 or first + added - 1 > length:
-            raise BackendError('Invalid Sonos queue response')
-        return first, added, length
-
-    rejection = BackendError('No playable Sonos item')
-    original = _queue_state(base)[0] if replace else None
-    for item in plan.candidates:
-        try:
-            first, added, length = add(item, desired, as_next)
-            break
+            return call('AddURIToQueue', [
+                ('EnqueuedURI', item.uri), ('EnqueuedURIMetaData', item.metadata),
+                ('DesiredFirstTrackNumberEnqueued', position), ('EnqueueAsNext', int(as_next))])
+        except PlaybackTargetChanged:
+            raise
         except BackendError as error:
-            if not sonos_upnp.container_rejected(error):
+            if isinstance(error.__cause__, sonos_upnp.UPnPFault) and error.__cause__.code is not None:
                 raise
-            rejection = error
-    else:
-        if not plan.candidates:
-            raise rejection
-        tracks = tuple(plan.expand_tracks()) if callable(plan.expand_tracks) else ()
-        if not tracks:
-            raise rejection
-        if original is None:
-            original = _queue_state(base)[0]
-        first = desired or original + 1
-        added = 0
-        try:
-            for offset, item in enumerate(tracks):
-                position, count, length = add(item, first + offset if as_next else 0, as_next and not offset)
-                if not offset and as_next:
-                    first = position
-                if position != first + offset or count != 1 or length != original + offset + 1:
-                    raise BackendError('Sonos queue changed during insertion')
-                added += 1
-        except BackendError:
+            raise _UnconfirmedAdd(item) from error
+
+    item, response = try_encodings(candidates, 'AddURIToQueue', send, before_retry=before_retry)
+    try:
+        first, added, length = (_number(response[key]) for key in
+                                ('FirstTrackNumberEnqueued', 'NumTracksAdded', 'NewQueueLength'))
+        if not first or not added or first + added - 1 > length:
+            raise ValueError('Invalid Sonos queue position')
+    except (KeyError, TypeError, ValueError) as error:
+        raise _UnconfirmedAdd(item) from error
+    return item, first, added, length, response
+
+
+def _finish_queue(base, call, before, first, count, revision, items, replace, queue_uri):
+    after = _queue_snapshot(base)
+    staged = _verify_insertion(before, after, first, count, revision, items)
+    if not replace:
+        return QueueReceipt(first, count, base, after)
+    if first != len(before.rows) + 1:
+        raise BackendError('Sonos did not stage the replacement at the end of the queue')
+    if before.rows:
+        removed = remove_queue_range(call, 1, len(before.rows), after.revision)
+        revision = _next_revision(after.revision, removed)
+        after = _queue_snapshot(base)
+        if after != _Queue(revision, staged):
+            raise BackendError('Sonos queue changed during replacement')
+    if queue_uri:
+        def verify():
+            if (queue_page(base, 0, 1) != (count, revision, staged[:1])
+                    or call('GetMediaInfo', ()).get('CurrentURI') != queue_uri):
+                raise BackendError('Sonos queue or source changed before playback')
+        play_queue(call, 1, queue_uri, verify=verify)
+    return QueueReceipt(1, count, base, after)
+
+
+def _rollback_tracks(base, call, before, first, revision, confirmed, pending):
+    """Remove only this exact insertion, never other controllers' later edits."""
+    after = _queue_snapshot(base)
+    if pending is not None and len(after.rows) == len(before.rows) + len(confirmed) + 1:
+        revision = _next_revision(revision, {})
+        confirmed = [*confirmed, pending]
+    if confirmed:
+        _verify_insertion(before, after, first, len(confirmed), revision, confirmed)
+        remove_queue_range(call, first, len(confirmed), after.revision)
+
+
+def enqueue_native_tracks(tracks, base, call, *, replace=False, queue_uri=None, as_next=False,
+                          desired=0, confirmed=None, before=None):
+    """Stage an ordered sequence of tracks, each with its own encoding alternatives."""
+    tracks = tuple(checked_items(options) for options in tracks)
+    if not tracks:
+        raise BackendError('Incomplete Sonos track list')
+    expanded = before is not None
+    before = before or _queue_snapshot(base)
+    first = desired if as_next and desired else len(before.rows) + 1
+    revision, accepted = before.revision, []
+
+    def check_stage():
+        _check_stage(base, before, first, revision, accepted)
+
+    try:
+        for offset, candidates in enumerate(tracks):
+            if offset or expanded:
+                check_stage()
+            position = first + offset if as_next and (offset or desired) else 0
+            item, start, added, length, response = _add(call, candidates, position, as_next and not offset,
+                                                        check_stage)
+            if not offset and as_next and not desired:
+                first = start
+            if start != first + offset or added != 1 or length != len(before.rows) + offset + 1:
+                raise _UnconfirmedAdd(item)
+            revision = _next_revision(revision, response)
+            accepted.append(item)
+            if confirmed: confirmed(len(accepted))
+    except PlaybackTargetChanged:
+        raise
+    except BackendError as error:
+        pending = error.item if isinstance(error, _UnconfirmedAdd) else None
+        if accepted or pending:
             try:
-                _rollback_tracks(base, call, original, first, tracks[:offset + 1])
+                _rollback_tracks(base, call, before, first, revision, accepted, pending)
             except BackendError as cleanup:
                 raise BackendError('Could not confirm removal of partially queued tracks') from cleanup
-            raise
+        raise
+    return _finish_queue(base, call, before, first, len(accepted), revision, accepted, replace, queue_uri)
 
-    if replace:
-        if first != original + 1 or length != original + added:
-            raise BackendError('Sonos queue changed during replacement')
-        if original:
-            total, update, _ = _queue_state(base)
-            if total != length:
-                raise BackendError('Sonos queue changed during replacement')
-            _remove_range(call, 1, original, update)
-            first, length = 1, added
-    return {'FirstTrackNumberEnqueued': str(first), 'NumTracksAdded': str(added),
-            'NewQueueLength': str(length)}
+
+def enqueue_native_plan(plan, base, call, *, as_next=False, desired=0, replace=False, queue_uri=None):
+    """Append first, then conditionally remove the verified prefix and play on the same target."""
+    before = _queue_snapshot(base)
+
+    def check_before():
+        _check_stage(base, before, 1, before.revision, ())
+
+    # A failed provider lookup after a successful Add would strand a whole
+    # collection behind the old queue. Resolve it once, before any mutation.
+    expected = None
+    if replace and callable(plan.expand_tracks):
+        expected = checked_items(plan.expand_tracks())
+        check_before()
+    try:
+        item, first, count, length, response = _add(call, plan.candidates, desired, as_next, check_before)
+        if (length != len(before.rows) + count or (not as_next and first != len(before.rows) + 1)
+                or (desired and first != desired)):
+            raise _UnconfirmedAdd(item)
+    except _UnconfirmedAdd as error:
+        # A complete, uniquely placed track can be acknowledged from Browse.
+        # Never infer a container's contents or authorize a destructive commit
+        # from a lost reply.
+        after = _queue_snapshot(base)
+        if replace or plan.expand_tracks or error.item.uri.startswith(('x-rincon-cpcontainer:', 'x-rincon-playlist:')):
+            raise
+        first = desired or len(before.rows) + 1
+        _verify_insertion(before, after, first, 1, _next_revision(before.revision, {}), (error.item,))
+        return QueueReceipt(first, 1, base, after)
+    except BackendError as error:
+        if not sonos_upnp.container_rejected(error, 'AddURIToQueue') or not callable(plan.expand_tracks):
+            raise
+        # Resolve and validate the complete collection before adding any children.
+        tracks = tuple((item,) for item in (expected or checked_items(plan.expand_tracks())))
+        return enqueue_native_tracks(tracks, base, call, replace=replace, queue_uri=queue_uri,
+                                     as_next=as_next, desired=desired, before=before)
+
+    revision = _next_revision(before.revision, response)
+    if expected is not None:
+        items = expected
+    elif plan.expand_tracks or item.uri.startswith(('x-rincon-cpcontainer:', 'x-rincon-playlist:')):
+        # For opaque native collections only the renderer knows the child URIs.
+        # Bind the complete returned suffix to this single acknowledged revision.
+        items = None
+    else:
+        items = (item,)
+    return _finish_queue(base, call, before, first, count, revision, items, replace, queue_uri)
 
 
 def _host_from_url(value):
@@ -449,10 +621,21 @@ def _is_truthy(value):
 
 
 def _provider_allows_playback(item):
-    raw = getattr(item, 'raw', None) or {}
-    return all(_is_truthy(fields['canPlay'])
-               for fields in (raw, raw.get('trackMetadata'), raw.get('streamMetadata'))
-               if isinstance(fields, dict) and 'canPlay' in fields)
+    """An explicit denial anywhere on this item overrides its type and other flags."""
+    raw = getattr(item, 'raw', None)
+    if not isinstance(raw, dict):
+        raw = {}
+    # SoCo keeps legacy SMAPI metadata and modern content JSON in different
+    # shapes. Inspect the item's own records only, never children or siblings.
+    records = [raw, raw.get('trackMetadata'), raw.get('streamMetadata')]
+    content = raw.get('content')
+    if isinstance(content, dict):
+        records.extend((content, content.get('track'), content.get('container')))
+    flags = [fields['canPlay'] for fields in records if isinstance(fields, dict) and 'canPlay' in fields]
+    if flags:
+        return all(_is_truthy(value) for value in flags)
+    return (getattr(item, 'kind', None) != 'mediaCollection'
+            or _normalize_base_type(getattr(item, 'item_type', '')) in _PLAYABLE_COLLECTION_TYPES)
 
 
 def _safe_int(value, default=0):
@@ -542,6 +725,7 @@ class SonosSmapiService(SmapiService):
 
     startup_event = 'sonos-smapi-service'
     response_event = 'sonos-smapi'
+    preflight_playback = True
 
     def __init__(
         self,
@@ -563,7 +747,7 @@ class SonosSmapiService(SmapiService):
         self._browser = None
         self._browser_lock = threading.RLock()
         self.lock = threading.RLock()
-        self.tokens = collections.OrderedDict()  # sm_<16hex> -> MusicServiceBrowseItem
+        self.tokens = IssuedItems()  # sm_<16hex> -> MusicServiceBrowseItem
         self.images = collections.OrderedDict()
         self.image_sources = collections.OrderedDict()
         self.catalog_version = 1
@@ -621,18 +805,16 @@ class SonosSmapiService(SmapiService):
         return values
 
     def _token_for(self, item):
-        key_seed = '%d\0%s\0%s\0%s' % (
-            self.upstream_service_id,
-            getattr(item, 'item_id', ''),
-            getattr(item, 'kind', ''),
-            getattr(item, 'source_transport', ''),
-        )
-        token = _TOKEN_PREFIX + hashlib.sha256(key_seed.encode('utf-8')).hexdigest()[:16]
         with self.lock:
-            self.tokens[token] = item
-            self.tokens.move_to_end(token)
-            while len(self.tokens) > TOKEN_LIMIT:
-                self.tokens.popitem(last=False)
+            key_seed = '%s\0%d\0%s\0%s\0%s' % (
+                self.tokens.epoch,
+                self.upstream_service_id,
+                getattr(item, 'item_id', ''),
+                getattr(item, 'kind', ''),
+                getattr(item, 'source_transport', ''),
+            )
+            token = _TOKEN_PREFIX + hashlib.sha256(key_seed.encode('utf-8')).hexdigest()[:16]
+            self.tokens.remember(token, item, TOKEN_LIMIT)
         return token
 
     def _lookup_token(self, token):
@@ -664,13 +846,6 @@ class SonosSmapiService(SmapiService):
                 self.image_sources.popitem(last=False)
         return 'http://%s:%d/art/%s.jpg' % (self.host, self.port, key)
 
-    def _is_playable_collection(self, item):
-        base = _normalize_base_type(getattr(item, 'item_type', ''))
-        raw = getattr(item, 'raw', None) or {}
-        if 'canPlay' in raw:
-            return _is_truthy(raw['canPlay'])
-        return base in _PLAYABLE_COLLECTION_TYPES
-
     def _cr100_collection_type(self, item):
         raw_type = str(getattr(item, 'item_type', '') or '')
         if raw_type in _CR100_COLLECTION_TYPES:
@@ -695,10 +870,10 @@ class SonosSmapiService(SmapiService):
         image_field = '<albumArtURI>%s</albumArtURI>' % text(art) if art else ''
         kind = getattr(item, 'kind', 'mediaMetadata')
         base_type = _normalize_base_type(getattr(item, 'item_type', ''))
+        playable = 'true' if _provider_allows_playback(item) else 'false'
 
         if kind == 'mediaCollection':
             item_type = self._cr100_collection_type(item)
-            playable = 'true' if self._is_playable_collection(item) else 'false'
             fields = (
                 '<id>%s</id><itemType>%s</itemType><title>%s</title>'
                 '<canPlay>%s</canPlay><canEnumerate>true</canEnumerate>'
@@ -707,7 +882,6 @@ class SonosSmapiService(SmapiService):
             )
             return '<mediaCollection>%s</mediaCollection>' % fields if wrap else fields
 
-        playable = 'true' if _provider_allows_playback(item) else 'false'
         # mediaMetadata: live stream / radio program vs on-demand track/episode
         if base_type in _DIRECT_ITEM_TYPES:
             cr100_type = 'program' if base_type == 'program' else 'stream'
@@ -750,7 +924,7 @@ class SonosSmapiService(SmapiService):
     def dispatch(self, method, args):
         if method == 'getLastUpdate':
             with self.lock:
-                version = str(self.catalog_version)
+                version = self.tokens.revision(self.catalog_version)
             return (
                 '<getLastUpdateResult><catalog>%s</catalog><favorites>%s</favorites>'
                 '<pollInterval>%d</pollInterval></getLastUpdateResult>'
@@ -838,20 +1012,7 @@ class SonosSmapiService(SmapiService):
 
     # --- Artwork proxy ------------------------------------------------------------
     def _fetch_art(self, source):
-        from PIL import Image
-        data = _read_art(source)
-        if len(data) > ART_BYTES:
-            raise ValueError('Image too large')
-        try:
-            with Image.open(io.BytesIO(data)) as picture:
-                if picture.width * picture.height > ART_PIXELS:
-                    raise ValueError('Image dimensions too large')
-                picture.thumbnail((200, 200))
-                output = io.BytesIO()
-                picture.convert('RGB').save(output, 'JPEG', quality=85, progressive=False)
-        except Image.DecompressionBombError:
-            raise ValueError('Image dimensions too large') from None
-        return output.getvalue()
+        return artwork_jpeg(_read_art(source))
 
     def handle_get(self, request):
         match = re.fullmatch(r'/art/([a-f0-9]{24})\.jpg', urlsplit(request.path).path)
@@ -1037,31 +1198,53 @@ class SonosSmapiService(SmapiService):
             raise ValueError('Could not load all tracks from %s.' % self.name) from error
 
     def _spotify_fallback(self, item):
-        if self.upstream_service_id != SPOTIFY_UPSTREAM_ID:
+        if self.upstream_service_id not in SPOTIFY_UPSTREAM_IDS:
             return None, None
         match = _SPOTIFY_CANONICAL.fullmatch(str(getattr(item, 'item_id', '') or ''))
         if not match:
             return None, None
         return match.group(0), _SPOTIFY_MEDIA_TYPE[match.group(1)]
 
-    def resolve_playback(self, uri, metadata=''):
-        """Translate a CR100 playback URI/DIDL into a native Sonos playback plan."""
+    def resolve_playback(self, uri, metadata='', controller_ip=None):
+        result, _ = self.prepare_playback(uri, metadata, controller_ip)
+        return result
+
+    def _playback_identity(self, browser, item):
+        # The player uses the account serial in the URI and the UDN in DIDL.
+        # Compare scalar values as well as objects, since both can change in place.
+        account = getattr(browser, 'account', None)
+        return (self.service_id, self.upstream_service_id, self.catalog_version,
+                getattr(browser, 'service_id', None), getattr(account, 'service_id', None),
+                getattr(account, 'username', None),
+                getattr(account, 'serial_number', None), getattr(account, 'udn', None)
+                or getattr(getattr(browser, 'music_service', None), 'desc', None),
+                item.item_id, item.kind, getattr(item, 'item_type', ''), getattr(item, 'source_transport', ''))
+
+    def prepare_playback(self, uri, metadata='', controller_ip=None):
+        """Resolve once, then check the local token and account without any provider calls."""
+        if self._closed:
+            raise ValueError('Music service is closed.')
         token = self._extract_token(uri, metadata)
         item = self._lookup_token(token)
         if item is None:
             raise ValueError('Item is no longer in cache; browse again before playing.')
 
-        if item.kind != 'mediaCollection' and not _provider_allows_playback(item):
+        if not _provider_allows_playback(item):
+            if item.kind == 'mediaCollection':
+                raise ValueError('This folder cannot be played directly; open it to choose a track.')
             raise ValueError('This item is unavailable for playback.')
         fallback_uri, fallback_kind = self._spotify_fallback(item)
 
-        if item.kind == 'mediaCollection' and not self._is_playable_collection(item):
-            raise ValueError('This folder cannot be played directly; open it to choose a track.')
         # AVTransport preflight and execution both translate ValueError to a
         # SOAP fault. Keep provider exceptions and account details off the wire.
         try:
             with self._browser_lock:
                 browser = self._get_browser()
+                account = getattr(browser, 'account', None)
+                # SoCo may obtain or refresh a token during resolution. Detect
+                # its loss without retaining the token or rejecting a refresh.
+                had_token = bool(getattr(account, 'token', None))
+                identity = self._playback_identity(browser, item)
                 if item.kind == 'mediaCollection':
                     queue_item = self._build_container_queue_entry(browser, item)
                     direct = False
@@ -1070,14 +1253,31 @@ class SonosSmapiService(SmapiService):
                     direct = _normalize_base_type(resolved_type) in _DIRECT_ITEM_TYPES
         except Exception as error:
             raise ValueError('Could not resolve this %s item for playback.' % self.name) from error
-        return queue_item.uri, NativeSmapiPlan(
+
+        def revalidate():
+            current_token = getattr(account, 'token', None)
+            if (self._closed or self._browser is not browser or getattr(browser, 'account', None) is not account
+                    or current_token == 'needs_reauth' or (had_token and not current_token)
+                    or self._lookup_token(token) is not item or not _provider_allows_playback(item)
+                    or self._playback_identity(browser, item) != identity):
+                raise ValueError('Music service item or account changed. Browse again.')
+
+        def expand():
+            revalidate()
+            tracks = self._expand_container_tracks(item)
+            revalidate()
+            return tracks
+
+        revalidate()
+        plan = NativeSmapiPlan(
             candidates=(queue_item,),
             direct=direct,
             service_name=self.name,
             fallback_uri=fallback_uri,
             fallback_kind=fallback_kind,
-            expand_tracks=(lambda: self._expand_container_tracks(item)) if item.kind == 'mediaCollection' else None,
+            expand_tracks=expand if item.kind == 'mediaCollection' else None,
         )
+        return (queue_item.uri, plan), revalidate
 
     def error_fault(self, error):
         if isinstance(error, SmapiFault):
@@ -1163,7 +1363,7 @@ def build_forwarded_services(
         sid = int(entry['id'])
         if not entry.get('active', False):
             continue
-        if sid == SPOTIFY_UPSTREAM_ID:
+        if sid in SPOTIFY_UPSTREAM_IDS:
             if not want_sonos_spotify:
                 continue
             display_name = (sp_settings.get('name') or 'Spotify').strip() or 'Spotify'

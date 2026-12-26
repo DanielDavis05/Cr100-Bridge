@@ -31,7 +31,7 @@ def write(path, value):
 class Fixture(unittest.TestCase):
     """A config with three legacy rooms (no slots), a link log and leases in a temp dir."""
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.fake = fake_ha.FakeHA([fake_ha.sonos_state('media_player.kitchen', 'Kitchen'),
                                     fake_ha.sonos_state('media_player.patio', 'Patio'),
                                     fake_ha.sonos_state('media_player.den', 'Den'),
@@ -72,6 +72,18 @@ class Fixture(unittest.TestCase):
 
 
 class Speakers(Fixture):
+    def test_old_combined_airplay_form_cannot_remove_a_room_without_a_revision(self):
+        form = {'source': 'ha', 'rooms': [{'key': 'media_player.kitchen'}],
+                'airplay_settings': {'max_volume': 45}}
+        before = self.config.read_bytes()
+        with self.assertRaises(webui.ApiError) as conflict:
+            self.bridge.save_speakers(form)
+        self.assertEqual(conflict.exception.status, 409)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.bridge.save_speakers({**form, 'revision': self.bridge.speakers()['revision']})
+        self.assertEqual(self.saved()['airplay']['max_volume'], 45)
+        self.assertEqual(self.saved()['rooms'], [{'entity': 'media_player.kitchen', 'slot': 0}])
+
     def test_list_marks_shown_hidden_and_non_sonos(self):
         rows = {r['key']: r for r in self.bridge.speakers()['speakers']}
         self.assertEqual([k for k, r in rows.items() if r['shown']], ['media_player.kitchen', 'media_player.patio', 'sim:Spare'])
@@ -138,7 +150,7 @@ class Speakers(Fixture):
                                              {'key': 'media_player.patio', 'icon': 'pool'}]})
         self.assertEqual(self.saved()['rooms'][0], {'entity': 'media_player.kitchen', 'icon': 'bedroom', 'slot': 0})
         # Hidden, Patio keeps its icon; shown again, it comes back.
-        self.bridge.save_speakers({'rooms': [{'key': 'media_player.kitchen'}]})
+        self.bridge.save_speakers({'rooms': [{'key': 'media_player.kitchen', 'icon': ''}]})
         self.assertEqual(self.saved()['room_icons'], {'media_player.patio': 'pool'})
         patio = next(r for r in self.bridge.speakers()['speakers'] if r['key'] == 'media_player.patio')
         self.assertEqual((patio['shown'], patio['icon'], patio['custom_icon']), (False, 'pool', 'pool'))
@@ -160,7 +172,7 @@ class Controllers(Fixture):
                  {'t': 100.0, 'event': 'stats', 'wall': wall,
                   'stations': [{'mac': CR, 'associated': True, 'searching': False, 'dozing': False, **station}]}]
         write(self.run_dir / 'link.jsonl', '\n'.join(json.dumps(l) for l in lines) + '\n')
-        write(self.run_dir / 'leases', '1793500000 %s 192.168.69.52 * 01:%s\n' % (CR, CR))
+        write(self.run_dir / 'leases', '%d %s 192.168.69.52 * 01:%s\n' % (time.time() + 300, CR, CR))
 
     def test_status_from_link_log_and_leases(self):
         self.link_log(time.time(), last_heard_s=2.0)
@@ -181,6 +193,85 @@ class Controllers(Fixture):
         self.assertEqual(self.bridge.controllers()['controllers'][0]['status'], 'away')
         self.link_log(time.time() - 120, last_heard_s=1.0)
         self.assertEqual(self.bridge.controllers()['controllers'][0]['status'], 'radio-off')
+
+    def test_zero_age_poll_and_reassignment_during_status_read(self):
+        other, ip = '00:0e:58:11:22:33', '192.168.69.50'
+        state = self.bridge.state()
+        state['controllers'].append({'mac': other, 'key': '0b' * 16})
+        write(self.dir / 'state.json', state)
+        self.bridge.controller_registry.neighbours = lambda: ''
+        link = {'running': True, 'events': [], 'stations': {
+            CR: {'last_heard_s': 0}, other: {'last_heard_s': None}}}
+        self.bridge.link_status = lambda: link
+        write(self.run_dir / 'leases', f'0 {CR} {ip} * *\n')
+        with patch.object(webui, 'read_cr100_status', return_value={'firmware': 'original'}) as read:
+            self.bridge.refresh_details()
+            read.assert_called_once_with(ip)
+        first, second = self.bridge.controllers()['controllers']
+        self.assertEqual(first['firmware'], 'original')
+        self.assertNotIn('_address', first)
+        def reassign(_):
+            write(self.run_dir / 'leases', f'0 {other} {ip} * *\n')
+            return {'firmware': 'replacement'}
+        with patch.object(webui, 'read_cr100_status', side_effect=reassign) as read:
+            self.bridge.refresh_details()
+            read.assert_called_once_with(ip)
+        self.assertNotIn(CR, self.bridge.details)
+        first, second = self.bridge.controllers()['controllers']
+        self.assertEqual((first['ip'], second['ip']), (None, ip))
+        self.assertNotIn('firmware', first)
+        self.assertNotIn('firmware', second)
+        link['stations'][other]['last_heard_s'] = 0
+        with patch.object(webui, 'read_cr100_status', return_value={'firmware': 'replacement'}) as read:
+            self.bridge.refresh_details()
+            read.assert_called_once_with(ip)
+        self.assertEqual(self.bridge.details[other]['firmware'], 'replacement')
+        write(self.run_dir / 'leases', f'1 {other} {ip} * *\n')
+        with patch.object(webui, 'read_cr100_status') as read:
+            self.bridge.refresh_details()
+            read.assert_not_called()
+        self.assertNotIn(other, self.bridge.details)
+        self.assertEqual(self.bridge.leases(), {})
+
+    def test_details_expire_for_display_and_firmware_even_without_another_poll(self):
+        self.bridge.controller_registry.neighbours = lambda: ''
+        self.bridge.default_cfw = lambda: {}
+        self.link_log(time.time(), last_heard_s=0)
+        with patch.object(webui, 'read_cr100_status', return_value={'firmware': '24.1-75101'}):
+            self.bridge.refresh_details()
+        self.assertEqual(self.bridge.controller_firmware(CR)['current_version'], '24.1-75101')
+        self.bridge.details[CR]['details_at'] -= webui.DETAILS_TTL
+        self.assertIsNone(self.bridge.controller_firmware(CR)['current_version'])
+        self.assertNotIn('firmware', self.bridge.controllers()['controllers'][0])
+        self.assertNotIn(CR, self.bridge.details)
+
+    def test_schema_and_form_rename_limit_agree_with_validation(self):
+        limit = self.bridge.controllers()['max_name_length']
+        api = json.loads((webui.STATIC_DIR / 'swagger' / 'openapi.json').read_text())
+        name = api['components']['schemas']['ControllerIdentity']['properties']['name']
+        self.assertEqual((name['minLength'], name['maxLength']), (1, limit))
+        self.bridge.update_config(lambda cfg: cfg.update(controllers={CR: None}))
+        self.bridge.rename_controller(CR, 'a' * limit)
+        for invalid in ('a' * (limit + 1), [], '  '):
+            with self.assertRaises(webui.ApiError) as rejected:
+                self.bridge.rename_controller(CR, invalid)
+            self.assertEqual(rejected.exception.status, 400)
+        self.assertEqual(self.saved()['controllers'][CR]['name'], 'a' * limit)
+
+    def test_pairing_timeline_delivers_each_event_only_to_its_controller(self):
+        other = '00:0e:58:11:22:33'
+        state = self.bridge.state()
+        state['controllers'].append({'mac': other, 'key': '0b' * 16})
+        write(self.dir / 'state.json', state)
+        names = ('controller-added', 'controller-rekeyed', 'controller-key-confirmed', 'controller-previous-key')
+        records = [{'t': i, 'event': name, 'mac': (CR if i % 2 == 0 else other).upper()}
+                   for i, name in enumerate(names)]
+        records.append({'t': 4, 'event': 'stats', 'wall': time.time(), 'stations': []})
+        write(self.run_dir / 'link.jsonl', '\n'.join(map(json.dumps, records)))
+        rows = self.bridge.controllers()['controllers']
+        for i, row in enumerate(rows):
+            self.assertEqual(tuple(item['event'] for item in row['events']), names[i::2])
+            self.assertTrue(all(item['mac'] == row['mac'] for item in row['events']))
 
     def test_several_controllers_and_rename(self):
         write(self.dir / 'state.json', {'household': HOUSEHOLD, 'freq': 2437,
@@ -413,8 +504,16 @@ class Spotify(Fixture):
         status = self.bridge.spotify()
         self.assertTrue(status['authorized'])
         self.assertEqual(status['account'], {'name': 'Dee', 'plan': 'premium'})
+        revision = status['account_revision']
+        self.assertTrue(revision)
+        self.assertEqual(revision, self.bridge.spotify()['account_revision'])
+        self.assertNotIn(self.data.values['spotify_grant'], json.dumps(status))
+        self.bridge.spotify_begin()
+        self.bridge.spotify_finish('?code=new&state=' + self.bridge.spotify_pending['state'])
+        self.assertNotEqual(revision, self.bridge.spotify()['account_revision'])
         self.bridge.spotify_sign_out()
         self.assertFalse(self.bridge.spotify()['authorized'])
+        self.assertIsNone(self.bridge.spotify()['account_revision'])
 
     def test_declined_and_settings(self):
         self.bridge.spotify_begin()
@@ -440,7 +539,14 @@ class HomeAssistantSettings(Fixture):
         self.assertIn('rejected', bad['message'])
         with self.assertRaises(webui.ApiError):
             self.bridge.save_home_assistant('not a url', '')
+        rejected = threading.Event()
+        def log(record):
+            self.logs.append(record)
+            if record.get('event') == 'ha-auth-failed': rejected.set()
+        self.bridge.log = log
         self.bridge.save_home_assistant(self.fake.url + '/', 'new-token')
+        self.assertTrue(rejected.wait(3))
+        self.assertIn('rejected', self.bridge.home_assistant()['error'])
         self.assertEqual((self.dir / 'ha-token').read_text().strip(), 'new-token')
         self.assertEqual(self.saved()['home_assistant']['url'], self.fake.url)
         self.assertEqual(oct((self.dir / 'ha-token').stat().st_mode & 0o777), '0o600')
@@ -469,6 +575,59 @@ class SpeakerSource(Fixture):
         self.assertFalse(result['applied'])   # Home Assistant is still the source
         self.assertEqual(self.saved()['sonos'], {'hosts': [self.host]})
         self.assertEqual(self.bridge.sonos()['speakers'], ['Bedroom', 'Kitchen'])
+
+    def test_superseded_discovery_cannot_publish_or_block_a_new_host_or_live_test(self):
+        from concurrent.futures import ThreadPoolExecutor
+        old, new, test = '192.0.2.1', '192.0.2.2', '192.0.2.3'
+        self.bridge.save_sonos([old])
+        waiting, release = threading.Event(), threading.Event()
+        def discover(hosts, timeout, discover_fallback):
+            host = hosts[0]
+            self.assertEqual(discover_fallback, host != test)
+            if host == old:
+                waiting.set()
+                self.assertTrue(release.wait(4))
+            return host, [(host, [host])], {host: {'name': host, 'base': 'http://' + host}}
+        with (patch('sonos_upnp.household', side_effect=discover) as lookup,
+              patch('webui.sonos_playing', return_value=('idle', None)), ThreadPoolExecutor(3) as pool):
+            pending = pool.submit(self.bridge.sonos_household)
+            self.assertTrue(waiting.wait(2))
+            try:
+                self.bridge.save_sonos([new])
+                current = pool.submit(self.bridge.sonos_household).result(timeout=2)
+                self.assertEqual(current['zones'][0]['name'], new)
+                self.assertIn(test, pool.submit(self.bridge.test_sonos, [test]).result(timeout=2)['message'])
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=2), current)
+            self.assertEqual(self.bridge.sonos_household(), current)
+            self.assertEqual(self.bridge.sonos_known(), current)
+            self.assertEqual(lookup.call_count, 3)
+
+    def test_reselecting_the_original_host_also_invalidates_a_pending_response(self):
+        self.bridge.save_sonos(['192.0.2.1'])
+        responses = [{'zones': ['old']}, {'zones': ['new']}]
+        def discover(*args, **kwargs):
+            if len(responses) == 2:
+                self.bridge.save_sonos(['192.0.2.2'])
+                self.bridge.save_sonos(['192.0.2.1'])
+            return responses.pop(0)
+        with patch.object(self.bridge, '_read_sonos_household', side_effect=discover):
+            self.assertEqual(self.bridge.sonos_household()['zones'], ['new'])
+            self.assertEqual(self.bridge.sonos_known()['zones'], ['new'])
+
+    def test_multicast_failure_reports_unavailable_for_status_and_music_services(self):
+        self.bridge.update_config(lambda cfg: cfg.update(backend='sonos', rooms=[]))
+        self.bridge.smapi_discover = Mock()
+        with patch('sonos_upnp.household', side_effect=OSError('Network unreachable')) as lookup:
+            unavailable = self.bridge.sonos()
+            self.assertFalse(unavailable['connected'])
+            self.assertIn('Network unreachable', unavailable['error'])
+            result = self.bridge.music_services()
+            self.assertEqual(result['services'], [])
+            self.assertTrue(result['error'])
+            self.bridge.smapi_discover.assert_not_called()
+            lookup.assert_called_once()
 
     def test_overlapping_switches_stash_the_original_source_once(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -541,6 +700,7 @@ class SpeakerSource(Fixture):
         # Rename one, hide the other, read the Music menu from it.
         with patch('webui.os.kill'):
             self.bridge.save_speakers({'rooms': [{'key': 'sonos:' + self.BEDROOM, 'name': 'Den'}],
+                                       'revision': listed['revision'],
                                        'library': 'sonos:' + self.BEDROOM})
         config = self.saved()
         self.assertEqual(config['rooms'], [{'backend': 'sonos', 'id': self.BEDROOM, 'name': 'Den',
@@ -592,6 +752,42 @@ class Http(Fixture):
         c.close()
         return r.status, (json.loads(data) if r.getheader('Content-Type') == 'application/json' else data)
 
+    def test_offline_preferred_library_is_visible_retained_on_omission_and_clearable(self):
+        self.cookie = webui.SESSION_COOKIE + '=' + self.auth.new_session()
+        path = '/api/speakers'
+        a, b = 'sonos:RINCON_A', 'sonos:RINCON_B'
+        both = {a: 'Kitchen', b: 'Den'}
+        write(self.config, {'backend': 'sonos', 'sonos': {'hidden': [], 'library_id': 'RINCON_B'},
+                            'rooms': [], 'music_menu': {'other': True}})
+        self.bridge.sonos_household = lambda: {'error': None, 'zones': [{
+            'uuid': 'RINCON_A', 'name': 'Kitchen', 'base': 'http://127.0.0.1:1400',
+            'state': 'idle', 'playing': None, 'group': []}]}
+        def network(rooms):
+            self.bridge.update_config(lambda cfg: self.bridge.reconcile_sonos_rooms(cfg, rooms))
+        network(both)
+        network({a: 'Kitchen'})
+        view = self.call('GET', path)[1]
+        self.assertEqual((view['library'], view['preferred_library']), (None, b))
+        form = {'source': 'sonos', 'revision': view['revision'], 'rooms': [{'key': a, 'name': 'Breakfast'}]}
+        for invalid in (False, 0, [], 'sonos:RINCON_UNKNOWN'):
+            self.assertEqual(self.call('PUT', path, {**form, 'library': invalid})[0], 400)
+        status, saved = self.call('PUT', path, form)
+        self.assertEqual(status, 200, saved)
+        self.assertEqual((saved['library'], saved['preferred_library']), (None, b))
+        self.assertEqual(self.saved()['sonos']['library_id'], 'RINCON_B')
+        network(both)
+        self.assertEqual(self.saved()['music_menu']['library'], {'backend': 'sonos', 'id': 'RINCON_B'})
+        network({a: 'Kitchen'})
+        view = self.call('GET', path)[1]
+        status, cleared = self.call('PUT', path, {**form, 'revision': view['revision'], 'library': None})
+        self.assertEqual(status, 200, cleared)
+        self.assertIsNone(cleared['preferred_library'])
+        self.assertNotEqual(cleared['revision'], view['revision'])
+        self.assertNotIn('library_id', self.saved()['sonos'])
+        network(both)
+        self.assertEqual(self.saved()['music_menu'], {'other': True})
+        self.assertIsNone(self.call('GET', path)[1]['preferred_library'])
+
     def test_setup_login_and_guards(self):
         self.assertEqual(self.call('GET', '/api/session')[1],
                          {'authenticated': False, 'password_set': False, 'password_disabled': False})
@@ -608,6 +804,91 @@ class Http(Fixture):
         self.assertEqual(self.call('GET', '/api/overview')[1]['home_assistant'], True)
         self.assertNotIn('long enough', (self.dir / 'webui.json').read_text())
         self.assertEqual(oct((self.dir / 'webui.json').stat().st_mode & 0o777), '0o600')
+
+    def test_radio_patch_keeps_controller_quality_change_from_another_writer(self):
+        from radio_management import RadioManagement, state_paths
+        from radio_store import RadioStore
+        self.auth.disable_password()
+        self.bridge._radio_management = RadioManagement(self.config)
+        first = self.call('GET', '/api/radio')[1]['settings']
+        self.assertEqual(first['quality'], 'auto')
+        controller = RadioStore(state_paths(self.config)[0])
+        controller.update_settings({'quality': 'low'})
+        status, result = self.call('PUT', '/api/radio', {'settings': {'show_podcasts': False}})
+        self.assertEqual(status, 200)
+        self.assertEqual(result['settings'], {**first, 'quality': 'low', 'show_podcasts': False})
+        self.assertEqual(controller.settings(), result['settings'])
+
+    def alarm_services(self):
+        from alarms import AlarmProviderRegistry, AlarmService
+        from test_alarms import Clock, Player, Provider
+        self.auth.disable_password()
+        clock, player, provider = Clock(), Player(), Provider()
+        registry = AlarmProviderRegistry()
+        registry.register('radio', provider)
+        path = self.dir / 'alarms.sqlite'
+        self.bridge._alarm_management = AlarmService(path, providers=registry, clock=clock, log=self.logs.append)
+        scheduler = AlarmService(path, providers=registry, executor=player.executor(), clock=clock, log=self.logs.append)
+        self.addCleanup(scheduler.close)
+        return scheduler, clock, player, provider
+
+    def test_alarm_snapshot_and_occurrence_controls_are_bound_to_the_reviewed_run(self):
+        scheduler, clock, player, provider = self.alarm_services()
+        alarm = scheduler.save({'time': '12:00:00', 'room': 'media_player.kitchen',
+                                'media_ref': {'provider': 'radio', 'content_id': 'station:s1'}})
+        other = scheduler.save({'time': '13:00:00', 'room': alarm['room'], 'media_ref': alarm['media_ref']})
+        clock.advance(10)
+        scheduler.tick()
+        with patch.object(provider, 'sources', wraps=provider.sources) as sources:
+            code, view = self.call('GET', '/api/alarms')
+            self.assertEqual(code, 200, view)
+            sources.assert_called_once_with()
+        self.assertTrue(view['sources'])
+        self.assertTrue(all(room['udn'] for room in view['rooms']))
+        current = next(a for a in view['alarms'] if a['id'] == alarm['id'])
+        run = current['active_run']
+        self.assertEqual((current['run_id'], run['id'], run['room']), (run['id'], player.current[alarm['room']], alarm['room']))
+        review = {'id': current['id'], 'revision': current['revision'], 'run_id': run['id'], 'room': run['room']}
+        for action in ('snooze', 'stop'):
+            for change, expected in (({'run_id': None}, 400), ({'id': None}, 400), ({'revision': None}, 400),
+                                     ({'id': other['id']}, 409), ({'run_id': 'later'}, 409),
+                                     ({'room': 'media_player.patio'}, 409), ({'revision': 8}, 409)):
+                with self.subTest(action=action, change=change):
+                    status, result = self.call('POST', '/api/alarms/' + action, {**review, **change})
+                    self.assertEqual(status, expected, result)
+        self.assertEqual(scheduler.store.commands(), [])
+        for action, expected in (('snooze', 'snoozed'), ('stop', 'stopped')):
+            status, command = self.call('POST', '/api/alarms/' + action, review)
+            self.assertEqual(status, 200, command)
+            self.assertEqual((command['alarm_id'], command['expected_revision'], command['run_id']),
+                             (alarm['id'], alarm['revision'], run['id']))
+            scheduler.tick()
+            self.assertEqual(scheduler.store.run(run['id'])['status'], expected)
+
+    def test_alarm_edits_delete_and_queued_test_require_the_displayed_revision(self):
+        scheduler, clock, player, provider = self.alarm_services()
+        url = '/api/alarms'
+        status, saved = self.call('PUT', url, {'room': 'media_player.kitchen', 'time': '07:30:59',
+            'duration': None, 'volume': 5, 'media_ref': {'provider': 'radio', 'content_id': 'station:s1'}})
+        self.assertEqual(status, 200, saved)
+        review = {key: saved['alarm'][key] for key in ('id', 'revision', 'room')}
+        for action in ('test', 'delete'):
+            self.assertEqual(self.call('POST', url + '/' + action, {'id': review['id']})[0], 400)
+        self.assertEqual(self.call('PUT', url, {'id': review['id'], 'volume': 90})[0], 400)
+        status, command = self.call('POST', url + '/test', review)
+        self.assertEqual(status, 200, command)
+        self.assertEqual(command['expected_revision'], review['revision'])
+        status, changed = self.call('PUT', url, {**review, 'room': 'media_player.patio', 'volume': 90})
+        self.assertEqual(status, 200, changed)
+        self.assertEqual((changed['alarm']['time'], changed['alarm']['duration']), ('07:30:59', None))
+        scheduler.tick()
+        self.assertEqual(player.events, [])
+        for action in ('test', 'delete'):
+            self.assertEqual(self.call('POST', url + '/' + action, review)[0], 409)
+        self.assertEqual(self.call('PUT', url, review)[0], 409)
+        self.assertEqual(scheduler.list()[0]['volume'], 90)
+        self.assertEqual(self.call('POST', url + '/delete', changed['alarm']), (200, {'deleted': True}))
+        self.assertEqual(scheduler.list(), [])
 
     def test_static_files_and_traversal(self):
         status, body = self.call('GET', '/')
@@ -831,7 +1112,8 @@ class LoginLimiter(unittest.TestCase):
 
 class Listening(unittest.TestCase):
     def test_every_ipv4_interface_only(self):
-        server = webui.listen(0, webui.make_handler(None, webui.Auth(webui.DataFile(Path(tempfile.mkdtemp()) / 'd.json')),
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        server = webui.listen(0, webui.make_handler(None, webui.Auth(webui.DataFile(directory / 'd.json')),
                                                     lambda r: None))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
@@ -847,7 +1129,7 @@ class Listening(unittest.TestCase):
 class PlayerSide(unittest.TestCase):
     """zoneplayers: slots fix each room's player identity; the library speaker browses."""
     def test_slots_fix_identity_and_library(self):
-        directory = Path(tempfile.mkdtemp())
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = directory / 'config.json'
         write(config, {'rooms': [{'name': 'Den', 'slot': 4}, {'name': 'Spare'}],
                        'music_menu': {'library_entity': 'media_player.kitchen'}})
@@ -855,6 +1137,7 @@ class PlayerSide(unittest.TestCase):
         self.assertEqual((names, refs, slots, connected), (['Den', 'Spare'], [None, None], [4, 1], {}))
         self.assertEqual(zoneplayers.library_ref(config), ('ha', 'media_player.kitchen'))
         house = zoneplayers.Household(zp, HOUSEHOLD, names, ['127.0.0.1'] * 2, lambda r: None, port=0, slots=slots)
+        self.addCleanup(house.close)
         self.assertEqual([p.config.udn for p in house.players],
                          ['RINCON_02690000000501400', 'RINCON_02690000000201400'])
         topology = house.topology()
@@ -862,6 +1145,7 @@ class PlayerSide(unittest.TestCase):
         self.assertIn('ZoneName="Spare" Icon="x-rincon-roomicon:living"', topology)     # no match: as before
         house = zoneplayers.Household(zp, HOUSEHOLD, ['Den'], ['127.0.0.1'], lambda r: None, port=0,
                                       icons=['pool'])
+        self.addCleanup(house.close)
         self.assertIn('Icon="x-rincon-roomicon:pool"', house.topology())
         write(config, {'rooms': [{'name': 'Den', 'icon': 'office'}, {'name': 'Spare'}]})
         self.assertEqual(zoneplayers.configured_icons(config), ['office', None])

@@ -114,7 +114,10 @@ class SpotifyBridge(unittest.TestCase):
         self.assertEqual(self.fake.queues['media_player.kitchen'], [])
 
     def test_native_container_plays_on_selected_group_coordinator(self):
-        self.house.coordinator[self.patio.config.udn] = self.kitchen.config.udn
+        members = ['media_player.kitchen', 'media_player.patio']
+        for key in members: self.fake.set(key, group_members=members)
+        self.assertTrue(wait_for(lambda: all(player.state.backend.group_members() == members
+                                             for player in (self.kitchen, self.patio))))
         uri = 'x-rincon-cpcontainer:0004004c' + quote(ALBUM_URI, safe='')
         status, body = add(self.patio, uri, metadata(ALBUM_URI, '0004004c'))
         self.assertEqual(status, 200, body)
@@ -276,7 +279,7 @@ class Configuration(unittest.TestCase):
             self.assertIn(b'X-RINCON-BOOTSEQ: 1234567', player.ssdp_packet(zp.ZONE_PLAYER, alive=True))
             self.assertIn('BootSeq="1234567"', house.topology())
         finally:
-            player.http.server_close()
+            house.close()
 
     def test_spotify_precedes_stub_and_relative_token_path_uses_config_directory(self):
         with tempfile.TemporaryDirectory() as folder:

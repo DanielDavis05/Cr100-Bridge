@@ -3,7 +3,7 @@
 Bridges per-room AirPlay 2 receivers (cast_airplay.py) and live HTTP WAV/MP3
 streams (cast_stream.py) onto both real speakers (Sonos S1 via group coordinator
 or Home Assistant Sonos / non-Sonos media players) and the CR100 virtual
-ZonePlayer overlay (metadata, cover art, progress clock, transport controls,
+ZonePlayer overlay (metadata, cover art, transport controls,
 and bidirectional volume sync).
 """
 from __future__ import annotations
@@ -11,7 +11,6 @@ from __future__ import annotations
 import collections
 import dataclasses
 import hashlib
-import html
 import json
 from pathlib import Path
 import threading
@@ -19,7 +18,7 @@ import time
 from urllib.parse import urlsplit
 import uuid
 
-from backends import ArtStore, BackendError, didl, hms, parse_hms, track_revision
+from backends import ArtStore, BackendError, TRACK_URI, didl, hms, parse_hms, track_revision
 from bridge_config import room_key
 from cast_airplay import (
     DEFAULT_BASE_PORT,
@@ -30,16 +29,19 @@ from cast_airplay import (
     percent_to_airplay_db,
 )
 from cast_stream import CastStreamError, CastStreamer, PcmFeed
+from provider_playback import check_writes, guard_writes
 import sonos_upnp
 
 CAST_URI_PREFIX = 'x-cr100-airplay://'
 TAKEOVER_GRACE = 8.0          # s before checking if speaker switched away from our stream URL
 PAUSE_PARK_SECONDS = 10.0     # s paused before stopping idle HTTP stream to speaker
 VOLUME_ECHO_WINDOW = 1.5      # s to suppress volume feedback loops between AirPlay & speaker
-PROGRESS_JUMP_SECONDS = 2.5   # s delta from interpolated clock that triggers CR100 bar reset
-TRANSITION_PULSE = 0.5        # s TRANSITIONING pulse so CR100 restarts its progress bar
 INITIAL_METADATA_WAIT = 0.25  # s to coalesce initial AirPlay metadata/artwork before SetAVTransportURI
 METADATA_SYNC_DEBOUNCE = 0.35 # s to collapse track metadata + artwork into one Sonos update
+
+
+class _RestoreCancelled(Exception):
+    """A newer selection took ownership while a restore command was in flight."""
 
 
 class _MemoryArtSource:
@@ -110,24 +112,12 @@ def _is_cast_url(uri):
     return '/cast/' in path and (path.endswith('.wav') or path.endswith('.mp3'))
 
 
-_SONOS_STREAM_PREFIXES = ('x-rincon-mp3radio://', 'x-rincon-mp3radio:', 'aac://', 'hls-radio://')
-
-
-def _normalize_cast_uri(uri):
-    text = str(uri or '')
-    for prefix in _SONOS_STREAM_PREFIXES:
-        if text.startswith(prefix):
-            rest = text[len(prefix):]
-            return rest if rest.startswith(('http://', 'https://')) else 'http://' + rest
-    return text
-
-
 def _same_cast_stream(actual_uri, expected_uri):
     """Compare stream URLs ignoring Sonos radio scheme rewrites and ?m=<seq> query params."""
     if not actual_uri or not expected_uri:
         return False
-    a = urlsplit(_normalize_cast_uri(actual_uri))
-    b = urlsplit(_normalize_cast_uri(expected_uri))
+    a = urlsplit(sonos_upnp.normalize_stream_uri(actual_uri))
+    b = urlsplit(sonos_upnp.normalize_stream_uri(expected_uri))
     return (a.scheme, a.netloc, a.path) == (b.scheme, b.netloc, b.path)
 
 
@@ -182,7 +172,19 @@ class PreviousState:
     radio_finite: bool = False
     ha_content_type: str = 'music'
     ha_state: str = ''
+    ha_track: tuple = ('', '', '')     # title, artist, album
     ha_bridge_track: int = 0           # 1-based BridgeQueue track
+    ha_bridge_entry: object = None     # the selected occurrence, even if earlier rows move
+
+
+@dataclasses.dataclass
+class _SavedHA:
+    """A silent selection for HA players whose only load operation is play_media."""
+    previous: PreviousState
+    renderer_uri: str
+    row: tuple | None
+    source: str | None
+    resuming: bool = False
 
 
 @dataclasses.dataclass
@@ -196,9 +198,10 @@ class CastSession:
     stream_format: str
     feed: PcmFeed
     started_at: float
-    state: str = 'PLAYING'      # PLAYING, PAUSED_PLAYBACK, TRANSITIONING, STOPPED
+    state: str = 'PLAYING'      # PLAYING, PAUSED_PLAYBACK, STOPPED
     speaker_playing: bool = False
     inherited_url: str = ''  # displaced stream still selected until our first Play
+    handoff_selection: tuple | None = None  # destination before the first stream write
     stopped_sample: bool = False
     start_failed: bool = False
     prior_uri: str = ''
@@ -212,11 +215,7 @@ class CastSession:
     client_ip: str = ''
     art_path: str = ''          # relative /art/<key>.jpg for CR100
     lan_art_url: str = ''       # http://<lan>:<port>/cast/art/<key>.jpg for Sonos/HA
-    duration: float | None = None
-    position: float = 0.0
-    position_at: float = 0.0
-    transition_until: float = 0.0
-    transition_seq: int = 0
+    art_seq: int = 0            # invalidates conversions from an older sender, track or PICT
     meta_sync_seq: int = 0
     speaker_meta_sig: tuple | None = None
     speaker_url_seq: int = 0
@@ -228,6 +227,10 @@ class CastSession:
     remote_capable: bool = True
     closed: bool = False
     ready_event: threading.Event = dataclasses.field(default_factory=threading.Event)
+
+    def clear_art(self):
+        self.art_seq += 1
+        self.art_path = self.lan_art_url = ''
 
 
 class CastPlayback:
@@ -253,6 +256,7 @@ class CastPlayback:
         self._pending_drops = {}  # room -> session awaiting a receiver command
         self._preparing = {}  # coordinator -> (room key, unique reservation)
         self._restoring = {}  # coordinator -> retired session pending restore
+        self._saved_ha = {}   # coordinator -> paused/stopped selection awaiting Play
         self._connected_clients = {}  # room_key -> client IP from AirPlay 2 conn
         self.initial_metadata_wait = INITIAL_METADATA_WAIT
         self.metadata_sync_debounce = METADATA_SYNC_DEBOUNCE
@@ -292,6 +296,7 @@ class CastPlayback:
             self._pending_drops.clear()
             self._preparing.clear()
             self._restoring.clear()
+            self._saved_ha.clear()
             self.sessions.clear()
             self.by_room.clear()
         for session in sessions:
@@ -352,30 +357,6 @@ class CastPlayback:
             if getattr(member, 'http_thread', None):
                 member.publish_changed('AVTransport')
 
-    def _pulse_transition(self, session):
-        """Briefly report TRANSITIONING -> PLAYING so CR100 resets its progress bar."""
-        now = self.clock()
-        with self.lock:
-            if session.closed or session.state != 'PLAYING':
-                return
-            session.transition_seq += 1
-            seq = session.transition_seq
-            session.transition_until = now + TRANSITION_PULSE
-            coord = session.coordinator_udn
-        self._publish_group(coord)
-
-        def finish():
-            if self.stop_event.wait(TRANSITION_PULSE + 0.05):
-                return
-            with self.lock:
-                if session.closed or session.transition_seq != seq or session.state != 'PLAYING':
-                    return
-                session.transition_until = 0.0
-                coord_now = session.coordinator_udn
-            self._publish_group(coord_now)
-
-        threading.Thread(target=finish, name='cast-transition', daemon=True).start()
-
     @staticmethod
     def _speaker_metadata(session):
         """(title, artist, album, art_url) sent to the real Sonos speaker."""
@@ -432,7 +413,8 @@ class CastPlayback:
                 if not _same_cast_stream(self._renderer_uri(room), session.stream_url):
                     return
                 with self.lock:
-                    if not self._owns(session, coord_udn) or session.state != 'PLAYING' or not session.speaker_playing:
+                    if (not self._owns(session, coord_udn) or session.state != 'PLAYING'
+                            or not session.speaker_playing or sig != self._speaker_metadata(session)):
                         return
                     session.started_at = self.clock()
                     session.stopped_sample = False
@@ -442,7 +424,12 @@ class CastPlayback:
                         return
                 _sonos_soap(room, 'Play', [('Speed', 1)])
                 with self.lock:
+                    if not self._owns(session, coord_udn):
+                        return
                     session.speaker_meta_sig = sig
+                    drifted = sig != self._speaker_metadata(session)
+                if drifted:
+                    self._schedule_speaker_metadata_sync(session)
             except Exception as error:
                 self.log({'event': 'airplay-metadata-sync-failed', 'room': session.room_key,
                           'error': str(error)})
@@ -462,14 +449,12 @@ class CastPlayback:
             if session.closed:
                 return
             if observed is not None:
-                coord, started, seq = observed
+                coord, started, seq, playing = observed
                 if (not self._owns(session, coord) or session.state != 'PLAYING'
-                        or session.started_at != started or session.pause_seq != seq or not session.speaker_playing):
+                        or session.started_at != started or session.pause_seq != seq
+                        or session.speaker_playing != playing):
                     return
                 session.speaker_playing = False
-            if session.state == 'PLAYING':
-                session.position = self._interpolated_position(session, now)
-            session.position_at = now
             session.pause_seq += 1
             session.state = 'PAUSED_PLAYBACK'
             session.feed.flush()
@@ -477,44 +462,76 @@ class CastPlayback:
                 session.paused_at = now
             if play_ended:
                 session.play_ended_at = now
-            session.transition_until = 0.0
             coord = session.coordinator_udn
         session.ready_event.set()
         self._publish_group(coord)
         return True
 
-    def _resume_session(self, session):
+    def _resume_session(self, session, *, remote=False):
         now = self.clock()
         with self.lock:
             if session.closed:
                 return
+            paused = session.state == 'PAUSED_PLAYBACK'
             session.pause_seq += 1
             session.stopped_sample = False
             session.state = 'PLAYING'
             session.paused_at = None
             session.play_ended_at = None
-            session.position_at = now
             needs_speaker = not session.speaker_playing
             if needs_speaker:
                 session.started_at = now
             coord = session.coordinator_udn
+        if paused and needs_speaker:
+            self._cancel_pending_radio(coord)
         if needs_speaker:
-            threading.Thread(target=self._start_speaker, args=(session,), daemon=True).start()
+            threading.Thread(target=self._start_speaker, args=(session,),
+                             kwargs={'remote_play': remote}, daemon=True).start()
+        else:
+            if remote:
+                self._remote(session, 'play')
+            if session.speaker_meta_sig != self._speaker_metadata(session):
+                self._schedule_speaker_metadata_sync(session)
         self._publish_group(coord)
 
     def on_event(self, key, kind, payload):
         payload = payload or {}
-        if kind == 'client_connect':
+        if kind in ('client_connect', 'client'):
             ip = str(payload.get('ip') or '').strip()
             with self.lock:
-                self._pending_drops.pop(key, None)
-                self._connected_clients[key] = ip
+                if kind == 'client_connect':
+                    self._pending_drops.pop(key, None)
+                    self._connected_clients[key] = ip or self._connected_clients.get(key, '')
+                elif ip and key in self._connected_clients:
+                    self._connected_clients[key] = ip
                 session = self.by_room.get(key)
-                if session is not None and not session.closed:
+                if session is None or session.closed:
+                    return
+                replaced = bool(ip and session.client_ip and session.client_ip != ip)
+                if kind == 'client_connect' or replaced:
                     session.pause_seq += 1
+                if kind == 'client_connect':
                     session.airplay2_connected = True
-                    if ip:
-                        session.client_ip = ip
+                if replaced:
+                    # Keep the speaker and its pre-cast snapshot, but no
+                    # buffered audio, controls or metadata from the old client.
+                    session.feed.flush()
+                    session.session_id = uuid.uuid4().hex
+                    session.client_name = session.title = session.artist = session.album = ''
+                    session.clear_art()
+                    session.last_airplay_vol = session.last_speaker_vol = None
+                    session.play_ended_at = None
+                if ip:
+                    session.client_ip = ip
+                name = payload.get('name') or session.client_name
+                changed = replaced or name != session.client_name
+                session.client_name = name
+                coord = session.coordinator_udn
+            if replaced:
+                self._cancel_pending_radio(coord)
+            if changed:
+                self._publish_group(coord)
+                self._schedule_speaker_metadata_sync(session)
             return
         if kind == 'active_start':
             return
@@ -531,7 +548,7 @@ class CastPlayback:
                             existing.airplay2_connected = True
                     self._resume_session(existing)
                     return
-            self._ensure_session(key)
+            self._ensure_session(key, client_ip=payload.get('ip', ''))
             return
         if kind in ('session_end', 'receiver_exit'):
             disc_ip = str(payload.get('ip') or '').strip()
@@ -581,8 +598,11 @@ class CastPlayback:
         # buffered resume/volume events may arrive after DropSession or exit.
         with self.lock:
             session = self.by_room.get(key)
-        if session is None or session.closed:
-            return
+            if session is None or session.closed:
+                return
+            if kind == 'artwork':
+                session.art_seq += 1
+                seq = session.art_seq
 
         if kind == 'flush':
             session.feed.flush()
@@ -590,52 +610,42 @@ class CastPlayback:
         if kind == 'resume':
             self._resume_session(session)
             return
-        if kind == 'client':
-            changed = False
-            needs_meta_sync = False
-            with self.lock:
-                if payload.get('name') and payload['name'] != session.client_name:
-                    session.client_name = payload['name']
-                    changed = True
-                    needs_meta_sync = not session.title or not session.album
-                if payload.get('ip'):
-                    session.client_ip = payload['ip']
-            if changed:
-                self._publish_group(session.coordinator_udn)
-                if needs_meta_sync:
-                    self._schedule_speaker_metadata_sync(session)
-            return
         if kind == 'metadata':
-            track_changed = False
             with self.lock:
                 old = (session.title, session.artist, session.album)
+                # A bundle can omit fields, and individual core tags can
+                # arrive separately. Filling a blank is still the same track.
+                if any(field in payload and getattr(session, field)
+                       and payload[field] != getattr(session, field)
+                       for field in ('title', 'artist', 'album')):
+                    session.clear_art()
+                if session.title and 'title' in payload and payload['title'] != session.title:
+                    session.artist = session.album = ''
                 for field in ('title', 'artist', 'album'):
                     if field in payload:
                         setattr(session, field, payload[field] or '')
                 new = (session.title, session.artist, session.album)
-                if new != old:
-                    track_changed = True
                 if session.title and session.lan_art_url:
                     session.ready_event.set()
                 coord = session.coordinator_udn
-            if track_changed:
+            if new != old:
                 self._publish_group(coord)
                 self._schedule_speaker_metadata_sync(session)
             return
         if kind == 'artwork':
             raw = payload.get('data') or b''
-            if not raw:
-                return
-            art_path, jpeg = self.art.store_bytes(raw)
-            if not art_path:
-                return
-            art_key = art_path.rsplit('/', 1)[-1].removesuffix('.jpg')
-            try:
-                lan_url = self.streamer.put_art(art_key, jpeg) if self.streamer is not None else ''
-            except CastStreamError:
-                lan_url = ''
+            art_path = lan_url = ''
+            if raw:
+                art_path, jpeg = self.art.store_bytes(raw)
+                if not art_path:
+                    return
+                art_key = art_path.rsplit('/', 1)[-1].removesuffix('.jpg')
+                try:
+                    lan_url = self.streamer.put_art(art_key, jpeg) if self.streamer is not None else ''
+                except CastStreamError:
+                    pass
             with self.lock:
-                if session.closed:
+                if session.closed or session.art_seq != seq:
                     return
                 changed = (art_path != session.art_path) or (lan_url != session.lan_art_url)
                 session.art_path = art_path
@@ -666,21 +676,22 @@ class CastPlayback:
                 lock = self._speaker_locks[coord_udn] = threading.Lock()
             return lock
 
-    def _capture_radio_snapshot(self, coord_udn):
+    def _cancel_pending_radio(self, coord_udn):
+        # A first lookup has no session yet. Invalidate it as soon as the
+        # destination is ours, before waiting for metadata or taking a snapshot.
         radio = getattr(self.household, 'radio_playback', None)
-        if radio is None:
-            return None
-        rsess = radio.session(coord_udn)
-        if rsess is None:
-            return None
+        if radio is not None:
+            radio.cancel_pending(coord_udn)
+
+    def _capture_radio_snapshot(self, coord_udn, rsess):
         state = rsess.state if rsess.state in ('PLAYING', 'PAUSED_PLAYBACK') else 'STOPPED'
         room = self.room(coord_udn)
-        pos = 0.0
-        if rsess.finite and room is not None:
+        pos = float(getattr(rsess, 'last_position', 0.0) or 0.0) if rsess.finite else 0.0
+        if rsess.finite and room is not None and (state == 'PLAYING' or not pos):
             try:
-                pos = float(room.position() or 0.0)
+                pos = float(room.position() or pos)
             except Exception:
-                pos = float(getattr(rsess, 'last_position', 0.0) or 0.0)
+                pass
         return PreviousState(
             kind='radio',
             transport_state=state,
@@ -765,9 +776,9 @@ class CastPlayback:
                 )
         # Home Assistant backend (bridge-owned queue or direct media player)
         bridge = getattr(room, 'bridge', None)
-        if bridge is not None and getattr(bridge, 'active', False):
+        if bridge is not None and (bridge.active or bridge.queue_selected):
             current, _ = bridge.queue.numbers()
-            tstate = room.transport
+            tstate = bridge.transport()
             if tstate == 'TRANSITIONING':
                 tstate = 'PLAYING'
             elif tstate not in ('PLAYING', 'PAUSED_PLAYBACK'):
@@ -777,8 +788,14 @@ class CastPlayback:
                 uri=self._backend_uri(room),
                 transport_state=tstate,
                 ha_bridge_track=current,
-                position=float(room.position() or 0.0),
+                ha_bridge_entry=bridge.queue.current,
+                position=float(bridge.position() or 0.0),
             )
+        saved = self._saved_ha_selection(coord_udn)
+        if saved is not None:
+            # A second interruption before Play must not capture the expired
+            # URL that the physical player may still be reporting.
+            return saved.previous
         ha_state_obj = getattr(room, 'state', None)
         if isinstance(ha_state_obj, dict):
             ha_state = str(ha_state_obj.get('state') or '').lower()
@@ -797,6 +814,8 @@ class CastPlayback:
                 duration=float(attrs.get('media_duration') or 0.0),
                 ha_content_type=ctype,
                 ha_state=ha_state,
+                ha_track=(str(attrs.get('media_title') or attrs.get('media_channel') or 'Home Assistant'),
+                          str(attrs.get('media_artist') or ''), str(attrs.get('media_album_name') or '')),
             )
         return PreviousState(kind='empty')
 
@@ -811,15 +830,41 @@ class CastPlayback:
                                              'media_title', 'media_artist', 'source'))
 
     def _same_ha_selection(self, session, room, actual):
-        return (session.ha_selection is not None and actual == session.prior_uri
+        return (session.ha_selection is not None and not _is_sonos_room(room) and actual == session.prior_uri
                 and self._ha_selection(room) == session.ha_selection)
+
+    def _saved_ha_selection(self, coord):
+        with self.lock:
+            saved = self._saved_ha.get(coord)
+        if saved is None or saved.resuming:
+            return None
+        room = self.room(coord)
+        uri = self._backend_uri(room)
+        row = self._ha_selection(room)
+        source = (getattr(room, 'attributes', None) or {}).get('source')
+        radio = getattr(self.household, 'radio_playback', None)
+        # Stop can leave the cast URL selected, clear it, or preserve the
+        # queue row that acknowledged play_media without reporting its URL.
+        unchanged = ((_is_cast_url(uri) and _same_cast_stream(uri, saved.renderer_uri))
+                     or (row is not None and row == saved.row and uri == saved.renderer_uri)
+                     or (not uri and not row and self._backend_transport(room) in ('STOPPED', 'PAUSED_PLAYBACK')))
+        valid = (room is not None and self.coordinator(coord) == coord and unchanged
+                 and (not source or source == saved.source)
+                 and not getattr(getattr(room, 'bridge', None), 'queue_selected', False)
+                 and (radio is None or radio.session(coord) is None))
+        with self.lock:
+            if self._saved_ha.get(coord) is saved and not saved.resuming:
+                if valid:
+                    return saved
+                del self._saved_ha[coord]
+        return None
 
     def _renderer_uri(self, room):
         # Sonos event caches may still show our URI after another controller
         # has replaced it. Never act on a stale cache if a live read fails.
         if _is_sonos_room(room):
             try:
-                return _sonos_soap(room, 'GetMediaInfo').get('CurrentURI', '')
+                return _sonos_soap(room, 'GetMediaInfo').get('CurrentURI')
             except Exception:
                 return None
         return self._backend_uri(room)
@@ -833,125 +878,204 @@ class CastPlayback:
                 if self._restoring.get(coord) is session:
                     del self._restoring[coord]
 
+    def _can_restore(self, session):
+        coord = session.coordinator_udn
+        with self.lock:
+            return (self._restoring.get(coord) is session and coord not in self.sessions
+                    and self.coordinator(coord) == coord)
+
+    def _restore_matches(self, session, room, actual):
+        if room is None:
+            return True
+        if (_same_cast_stream(actual, session.stream_url)
+                or _same_cast_stream(actual, session.inherited_url)
+                or self._same_ha_selection(session, room, actual)):
+            return True
+        # A rejected start may already have released a bridge route.
+        return (session.start_failed and actual == session.prior_uri
+                and session.previous_state.kind in ('radio', 'ha_bridge', 'ha', 'sonos'))
+
+    def _resume_radio(self, radio, session, room):
+        prev = session.previous_state
+        verified = False
+
+        def before_dispatch():
+            nonlocal verified
+            # Resolve can block, so check the displaced URL just before
+            # SetURI. By Play, the renderer should show the radio URL.
+            if not verified:
+                verified = self._restore_matches(session, room, self._renderer_uri(room))
+            return self._can_restore(session) and verified
+
+        radio.play(session.coordinator_udn, prev.radio_item_id,
+                   position=prev.position if prev.radio_finite else None, before_dispatch=before_dispatch)
+
+    def _restore_ha_position(self, room, prev, prior_uri):
+        # Some players still report the old ID while play_media settles.
+        # A different ID or a cancelled restore must never receive our seek.
+        check_writes()
+        if (prev.position > 0 and room.supports('seek')
+                and self._backend_uri(room) in ('', prev.uri, prior_uri)):
+            check_writes()
+            try:
+                room.seek(prev.position)
+            except BackendError as error:
+                self.log({'event': 'airplay-restore-seek-failed', 'error': str(error)})
+
     def _restore_if_current(self, session):
         """Return the speaker to its pre-AirPlay media and playback state (volume untouched)."""
         coord_udn = session.coordinator_udn
         prev = session.previous_state
-        with self._speaker_lock(coord_udn):
+        player = self.household.by_udn.get(coord_udn)
+        if player is None or prev is None:
+            # A paused handoff has not taken over the destination yet.
+            return
+        room = player.state.backend
+
+        def verify():
+            if not self._can_restore(session) or self.room(coord_udn) is not room:
+                raise _RestoreCancelled
+
+        # The speaker lock serializes Cast workers only. Alarms, controllers
+        # and other sources can cancel us during any renderer round trip.
+        with self._speaker_lock(coord_udn), guard_writes(verify):
             # If a newer AirPlay session already took ownership, never clobber it.
-            with self.lock:
-                if self._restoring.get(coord_udn) is not session:
-                    return
-            player = self.household.by_udn.get(coord_udn)
-            if player is None:
-                return
-            room = player.state.backend
-            if prev is None:
-                # A paused handoff has not taken over the destination yet.
+            if not self._can_restore(session):
                 return
             radio = getattr(self.household, 'radio_playback', None)
             if radio is not None and radio.session(coord_udn) is not None:
                 return
+            actual = self._renderer_uri(room)
             if room is not None:
-                actual = self._renderer_uri(room)
-                ours = (_same_cast_stream(actual, session.stream_url)
-                        or _same_cast_stream(actual, session.inherited_url))
-                ours = ours or self._same_ha_selection(session, room, actual)
-                # A rejected start may already have released a bridge route.
-                if not ours and not (session.start_failed and actual == session.prior_uri
-                                     and prev.kind in ('radio', 'ha_bridge', 'ha', 'sonos')):
+                if not self._restore_matches(session, room, actual):
                     return
                 if getattr(getattr(room, 'bridge', None), 'active', False):
                     return
             elif getattr(player.state, 'uri', '') != prev.uri:
                 return
-            with self.lock:
-                if (self._restoring.get(coord_udn) is not session or coord_udn in self.sessions
-                        or self.coordinator(coord_udn) != coord_udn):
-                    return
+            if not self._can_restore(session):
+                return
             try:
-                if prev.kind == 'radio':
-                    if radio is not None and prev.radio_item_id and prev.transport_state == 'PLAYING':
-                        radio.play(coord_udn, prev.radio_item_id)
-                        if prev.radio_finite and prev.position > 0 and room is not None:
-                            try:
-                                room.seek(prev.position)
-                            except Exception:
-                                pass
+                # These providers can retain a selection locally without
+                # asking the renderer to play it, even briefly.
+                silent = (prev.kind in ('radio', 'ha_bridge', 'ha') and prev.transport_state != 'PLAYING'
+                          and prev.ha_state != 'off')
+                native = prev.kind in ('sonos', 'empty') and _is_sonos_room(room)
+                if silent or native:
+                    source = (getattr(room, 'attributes', None) or {}).get('source')
+                    if native:
+                        check_writes()
+                        _sonos_soap(room, 'Stop', ignore=(701,))
                     else:
                         self._stop_speaker_unlocked(player, room)
+                    # Stop may have blocked while another source took over.
+                    check_writes()
+                    current = self._renderer_uri(room)
+                    if (not self._can_restore(session) or current is None
+                            or (current and not self._restore_matches(session, room, current))):
+                        return
+                if prev.kind == 'radio':
+                    if radio is None or not prev.radio_item_id:
+                        if not silent:
+                            self._stop_speaker_unlocked(player, room)
+                    elif silent:
+                        check_writes()
+                        radio.restore_selection(coord_udn, prev.radio_item_id, prev.transport_state,
+                                                position=prev.position)
+                    else:
+                        check_writes()
+                        self._resume_radio(radio, session, room)
                 elif prev.kind == 'sim' and room is None:
-                    player.state.uri = prev.uri
-                    player.state.metadata = prev.uri_metadata
-                    player.state.transport = prev.transport_state
-                elif prev.kind == 'sonos' and _is_sonos_room(room):
+                    with self.lock:
+                        check_writes()
+                        player.state.uri = prev.uri
+                        player.state.metadata = prev.uri_metadata
+                        player.state.transport = prev.transport_state
+                elif native:
                     self._restore_sonos(room, prev)
-                elif prev.kind == 'empty' and _is_sonos_room(room):
-                    _sonos_soap(room, 'Stop', ignore=(701,))
-                    _sonos_soap(room, 'SetAVTransportURI', [('CurrentURI', ''), ('CurrentURIMetaData', '')],
-                                ignore=(701, 714, 800))
                 elif prev.kind == 'ha_bridge' and room is not None:
                     bridge = getattr(room, 'bridge', None)
-                    if bridge is not None and prev.transport_state == 'PLAYING' and prev.ha_bridge_track >= 1:
-                        bridge.select(prev.ha_bridge_track)
-                        bridge.play()
-                        if prev.position > 0:
-                            bridge.seek(prev.position)
+                    if (bridge is None or prev.ha_bridge_track < 1
+                            or bridge.queue.current is not prev.ha_bridge_entry):
+                        if not silent:
+                            self._stop_speaker_unlocked(player, room)
                     else:
-                        self._stop_speaker_unlocked(player, room)
+                        number = bridge.queue.numbers()[0]
+                        check_writes()
+                        if prev.transport_state == 'PAUSED_PLAYBACK':
+                            bridge.restore_paused(number, prev.position)
+                        else:
+                            bridge.select(number)
+                        if prev.transport_state == 'PLAYING':
+                            check_writes()
+                            bridge.play()
+                            if prev.position > 0:
+                                check_writes()
+                                bridge.seek(prev.position)
                 elif prev.kind == 'ha' and room is not None:
-                    if prev.ha_state in ('playing', 'buffering') and prev.uri:
+                    if silent:
+                        with self.lock:
+                            check_writes()
+                            if prev.uri and prev.ha_state in ('paused', 'idle', 'stopped', 'standby'):
+                                self._saved_ha[coord_udn] = _SavedHA(prev, actual, session.ha_selection, source)
+                    elif prev.ha_state in ('playing', 'buffering') and prev.uri:
+                        check_writes()
                         room.play_uri(prev.uri, prev.ha_content_type or 'music')
-                        if prev.position > 0 and prev.duration > 0 and room.supports('seek'):
-                            try:
-                                room.seek(prev.position)
-                            except Exception:
-                                pass
+                        if prev.duration > 0:
+                            self._restore_ha_position(room, prev, actual)
                     elif prev.ha_state == 'off' and hasattr(room, 'ha_call') and hasattr(room, 'features') and (room.features() & 256):
+                        check_writes()
                         room.ha_call('turn_off', feature=256)
                     else:
                         self._stop_speaker_unlocked(player, room)
                 else:
                     self._stop_speaker_unlocked(player, room)
+            except _RestoreCancelled:
+                return
             except Exception as error:
                 self.log({'event': 'airplay-restore-failed', 'room': session.room_key,
                           'previous_kind': prev.kind, 'error': str(error)})
             self._publish_group(coord_udn)
 
     def _restore_sonos(self, room, prev):
+        def send(action, args, ignore=()):
+            # An external controller can switch sources without cancelling
+            # Cast. After SetURI, confirm the restored source and recheck
+            # permission after the potentially blocking live read.
+            if action != 'SetAVTransportURI':
+                check_writes()
+                if not sonos_upnp.same_stream_uri(self._renderer_uri(room), prev.uri):
+                    raise _RestoreCancelled
+            check_writes()
+            return _sonos_soap(room, action, args, ignore=ignore)
+
         if not prev.uri:
-            _sonos_soap(room, 'Stop', ignore=(701,))
-            _sonos_soap(room, 'SetAVTransportURI', [('CurrentURI', ''), ('CurrentURIMetaData', '')],
-                        ignore=(701, 714, 800))
+            send('SetAVTransportURI', [('CurrentURI', ''), ('CurrentURIMetaData', '')], ignore=(701, 714, 800))
             return
-        # Stop the live AirPlay stream first so Sonos cleanly releases the HTTP connection.
-        _sonos_soap(room, 'Stop', ignore=(701,))
-        _sonos_soap(room, 'SetAVTransportURI', [('CurrentURI', prev.uri), ('CurrentURIMetaData', prev.uri_metadata)])
+        send('SetAVTransportURI', [('CurrentURI', prev.uri), ('CurrentURIMetaData', prev.uri_metadata)])
         want_seek = False
         if prev.uri.startswith('x-rincon-queue:'):
             if prev.play_mode:
-                _sonos_soap(room, 'SetPlayMode', [('NewPlayMode', prev.play_mode)], ignore=(701, 712, 800))
+                send('SetPlayMode', [('NewPlayMode', prev.play_mode)], ignore=(701, 712, 800))
             if prev.track_number >= 1:
-                _sonos_soap(room, 'Seek', [('Unit', 'TRACK_NR'), ('Target', prev.track_number)],
-                            ignore=(701, 711, 800))
+                send('Seek', [('Unit', 'TRACK_NR'), ('Target', prev.track_number)], ignore=(701, 711, 800))
             want_seek = prev.position > 0
         elif prev.position > 0 and prev.duration > 0 and not prev.uri.startswith(('x-rincon-stream:', 'x-sonos-htastream:')):
             want_seek = True
         seeked = False
         if want_seek:
             try:
-                _sonos_soap(room, 'Seek', [('Unit', 'REL_TIME'), ('Target', hms(prev.position))])
+                send('Seek', [('Unit', 'REL_TIME'), ('Target', hms(prev.position))])
                 seeked = True
             except BackendError:
                 seeked = False
         if prev.transport_state == 'PLAYING':
-            _sonos_soap(room, 'Play', [('Speed', 1)])
+            send('Play', [('Speed', 1)])
             # Some S1 sources only accept REL_TIME seek once transport enters PLAYING.
             if want_seek and not seeked:
-                _sonos_soap(room, 'Seek', [('Unit', 'REL_TIME'), ('Target', hms(prev.position))],
-                            ignore=(701, 710, 711, 800))
+                send('Seek', [('Unit', 'REL_TIME'), ('Target', hms(prev.position))], ignore=(701, 710, 711, 800))
 
-    def _ensure_session(self, key):
+    def _ensure_session(self, key, *, client_ip=''):
         player = self._player_for_room_key(key)
         if player is None:
             return None
@@ -988,7 +1112,6 @@ class CastPlayback:
             stream_format=fmt,
             feed=feed,
             started_at=now,
-            position_at=now,
             remote_capable=remote_ok,
         )
         with self.lock:
@@ -1002,12 +1125,13 @@ class CastPlayback:
                 retired = self._restoring.pop(coord_udn, None)
                 self._inherit(session, old_coord or retired)
                 session.airplay2_connected = key in self._connected_clients
-                session.client_ip = self._connected_clients.get(key, '')
+                session.client_ip = self._connected_clients.get(key) or client_ip
                 self.sessions[coord_udn] = session
                 self.by_room[key] = session
         if not valid:
             self.streamer.unregister(token)
             return None
+        self._cancel_pending_radio(coord_udn)
         if old_coord is not None and old_coord is not old_room:
             self._teardown_session(old_coord, drop_airplay=True)
         if old_room is not None:
@@ -1022,6 +1146,7 @@ class CastPlayback:
     def _inherit(session, displaced):
         session.previous_state = displaced.previous_state if displaced else None
         session.inherited_url = (displaced.inherited_url or displaced.stream_url) if displaced else ''
+        session.handoff_selection = displaced.handoff_selection if displaced else None
         session.prior_uri = displaced.prior_uri if displaced else ''
         session.ha_selection = displaced.ha_selection if displaced else None
 
@@ -1029,7 +1154,31 @@ class CastPlayback:
         return (not session.closed and self.sessions.get(coord) is session
                 and self.coordinator(session.target_udn) == coord)
 
-    def _start_speaker(self, session):
+    def _verify_resume(self, session, coord, room):
+        # A handoff inherits the destination's stream even before the first
+        # metadata push. When no cast was there, compare the untouched row.
+        with self.lock:
+            expected = session.inherited_url or session.stream_url
+            untouched = session.handoff_selection
+            observed = (coord, session.started_at, session.pause_seq, False)
+        actual = self._renderer_uri(room)
+        matches = (_same_cast_stream(actual, expected) or self._same_ha_selection(session, room, actual)
+                   or (untouched is not None and actual is not None
+                       and (actual, self._ha_selection(room)) == untouched))
+        with self.lock:
+            if (not self._owns(session, coord) or session.state != 'PLAYING'
+                    or session.pause_seq != observed[2]):
+                return False
+        if matches and actual != 'NOT_IMPLEMENTED' and (actual or not _is_sonos_room(room)):
+            return True
+        if not actual or actual == 'NOT_IMPLEMENTED':
+            # A failed read leaves the selection paused so Play can retry.
+            self._pause_session(session, observed=observed)
+        else:
+            self.cancel(coord, expected=session)
+        return False
+
+    def _start_speaker(self, session, *, remote_play=False):
         with self.lock:
             if session.closed or session.state != 'PLAYING':
                 return
@@ -1049,9 +1198,31 @@ class CastPlayback:
                 if not self._owns(session, coord_udn) or session.state != 'PLAYING' or session.speaker_playing:
                     return
                 need_snapshot = session.previous_state is None
+                verify = not need_snapshot or session.handoff_selection is not None
+            player = self.household.by_udn.get(coord_udn)
+            if player is None:
+                self._teardown_session(session, drop_airplay=True)
+                return
+            room = player.state.backend
+            if room is not None and verify and not self._verify_resume(session, coord_udn, room):
+                return
             if need_snapshot:
                 try:
-                    snapshot = self._capture_radio_snapshot(coord_udn) or self._capture_speaker_snapshot(coord_udn)
+                    radio = getattr(self.household, 'radio_playback', None)
+                    displaced_radio = radio.session(coord_udn) if radio is not None else None
+                    runtime = getattr(self.household, 'alarm_runtime', None)
+                    # Check ownership before retiring Radio. Replaying an alarm
+                    # as ordinary media would give it no owner or stop timer.
+                    if runtime is not None and runtime.owns_playback(coord_udn):
+                        snapshot = PreviousState(kind='empty')
+                        prior_uri = self._renderer_uri(room) or self._backend_uri(room)
+                    else:
+                        snapshot = (self._capture_radio_snapshot(coord_udn, displaced_radio)
+                                    if displaced_radio is not None else self._capture_speaker_snapshot(coord_udn))
+                        prior_uri = self._backend_uri(room) if snapshot.kind in ('ha', 'ha_bridge') else snapshot.uri
+                        if (snapshot.uri or '').startswith('x-rincon-buzzer:'):
+                            snapshot = PreviousState(kind='empty')
+                    prior_row = self._ha_selection(room)
                 except Exception as error:
                     self.log({'event': 'airplay-snapshot-failed', 'room': session.room_key, 'error': str(error)})
                     self._teardown_session(session, drop_airplay=True)
@@ -1060,9 +1231,14 @@ class CastPlayback:
                     if not self._owns(session, coord_udn) or session.state != 'PLAYING':
                         return
                     session.previous_state = snapshot
-                    session.prior_uri = snapshot.uri
-                if snapshot.kind == 'radio':
-                    self.household.radio_playback.cancel(coord_udn)
+                    session.prior_uri = prior_uri
+                    # A Pause can interrupt startup before SetURI. In that
+                    # case the original selection is still the one to verify.
+                    if session.handoff_selection is None:
+                        session.handoff_selection = (prior_uri, prior_row)
+                if displaced_radio is not None:
+                    # A newer selection may have started during the snapshot.
+                    radio.cancel(coord_udn, expected=displaced_radio)
             with self.lock:
                 if not self._owns(session, coord_udn) or session.state != 'PLAYING':
                     return
@@ -1070,11 +1246,6 @@ class CastPlayback:
                 sig = self._speaker_metadata(session)
                 url = (session.stream_url if session.speaker_url_seq == 0
                        else f'{session.stream_url}?m={session.speaker_url_seq}')
-            player = self.household.by_udn.get(coord_udn)
-            if player is None:
-                self._teardown_session(session, drop_airplay=True)
-                return
-            room = player.state.backend
             if room is None:
                 player.state.transport = 'PLAYING'
                 with self.lock:
@@ -1083,16 +1254,10 @@ class CastPlayback:
                     session.inherited_url = ''
                     session.speaker_playing = True
                     session.speaker_meta_sig = sig
+                if remote_play:
+                    self._remote(session, 'play')
                 self._publish_group(coord_udn)
                 return
-            # A parked session can receive resume before the next monitor
-            # poll. Never retune a speaker already taken over by another app.
-            if not need_snapshot and session.speaker_meta_sig is not None:
-                actual = self._renderer_uri(room)
-                if (actual and not _same_cast_stream(actual, session.stream_url)
-                        and not self._same_ha_selection(session, room, actual)):
-                    self.cancel(coord_udn, expected=session)
-                    return
             # Notify playback policies (e.g. Spotify Autoplay) that another source took over.
             before = getattr(self.household, 'before_playback_action', None)
             title, artist, album, art_url = sig
@@ -1105,6 +1270,10 @@ class CastPlayback:
                     pass
             try:
                 self._wake_ha_room(room)
+                # A snapshot or policy hook can block while an external
+                # controller chooses another source. Recheck before writing.
+                if verify and (need_snapshot or callable(before)) and not self._verify_resume(session, coord_udn, room):
+                    return
                 with self.lock:
                     if not self._owns(session, coord_udn) or session.state != 'PLAYING':
                         return
@@ -1135,7 +1304,9 @@ class CastPlayback:
                 with self.lock:
                     if not self._owns(session, coord_udn):
                         return
+                    self._saved_ha.pop(coord_udn, None)
                     session.inherited_url = ''
+                    session.handoff_selection = None
                     session.speaker_playing = True
                     session.speaker_meta_sig = sig
                     meta_drifted = self._speaker_metadata(session) != sig
@@ -1147,6 +1318,8 @@ class CastPlayback:
                         pass
                 if meta_drifted:
                     self._schedule_speaker_metadata_sync(session)
+                if remote_play:
+                    self._remote(session, 'play')
             except Exception as error:
                 with self.lock:
                     if not self._owns(session, coord_udn):
@@ -1173,6 +1346,7 @@ class CastPlayback:
 
     @staticmethod
     def _stop_speaker_unlocked(player, room):
+        check_writes()
         if room is None:
             if player is not None:
                 player.state.transport = 'STOPPED'
@@ -1180,6 +1354,7 @@ class CastPlayback:
         try:
             room.stop()
         except Exception:
+            check_writes()
             try:
                 room.pause()
             except Exception:
@@ -1270,6 +1445,7 @@ class CastPlayback:
             if expected is None:
                 self._preparing.pop(coord, None)
                 self._restoring.pop(coord, None)
+                self._saved_ha.pop(coord, None)
             session = self.sessions.get(coord)
             if session is None or (expected is not None and session is not expected):
                 return
@@ -1279,6 +1455,7 @@ class CastPlayback:
     # --- volume sync -----------------------------------------------------------
     def _apply_airplay_volume(self, session, percent, muted):
         now = self.clock()
+        percent = max(0, min(percent, self.max_volume))
         with self.lock:
             pushed = session.last_speaker_vol
             if pushed is not None and now - pushed[2] < VOLUME_ECHO_WINDOW:
@@ -1296,25 +1473,29 @@ class CastPlayback:
                 if not members:
                     return
                 if len(members) > 1:
-                    self.household.group_action(coord_udn, 'SetGroupMute', {'DesiredMute': '1' if muted else '0'})
                     if not muted:
-                        self.household.group_action(coord_udn, 'SetGroupVolume', {'DesiredVolume': str(percent)})
+                        self.household.group_action(coord_udn, 'SetGroupVolume', {'DesiredVolume': str(percent)},
+                                                    max_volume=self.max_volume)
+                    self.household.group_action(coord_udn, 'SetGroupMute', {'DesiredMute': '1' if muted else '0'})
                 else:
                     room = members[0].state.backend
-                    if room.supports('mute'):
-                        room.set_mute(muted)
                     if not muted and room.supports('volume'):
                         room.set_volume(percent)
+                    if room.supports('mute'):
+                        room.set_mute(muted)
             except Exception as error:
                 self.log({'event': 'airplay-volume-apply-failed', 'room': session.room_key, 'error': str(error)})
 
         threading.Thread(target=apply, name='airplay-vol-in', daemon=True).start()
 
     def _on_backend_changed(self, backend_name, room_id):
-        if not self.volume_sync or self.manager is None:
-            return
         player = self.household.by_ref.get((backend_name, room_id))
         if player is None:
+            return
+        # Forget a displaced HA selection on the first external source
+        # change, even if that source is stopped again before CR100 Play.
+        self._saved_ha_selection(player.config.udn)
+        if not self.volume_sync or self.manager is None:
             return
         coord = self.coordinator(player.config.udn)
         with self.lock:
@@ -1338,18 +1519,21 @@ class CastPlayback:
                          name='airplay-vol-out', daemon=True).start()
 
     # --- CR100 UPnP overlay hooks ---------------------------------------------
-    def _interpolated_position(self, session, now=None):
-        now = self.clock() if now is None else now
-        elapsed = max(0.0, now - session.position_at) if session.state == 'PLAYING' else 0.0
-        pos = session.position + elapsed
-        if session.duration and session.duration > 0:
-            return min(pos, session.duration)
-        return pos
-
     def values(self, udn, values, base_url=''):
         session = self.session(udn)
         if session is None:
-            return values
+            coord = self.coordinator(udn)
+            saved = self._saved_ha_selection(coord)
+            if saved is None:
+                return values
+            prev = saved.previous
+            # Use the same neutral track reference as the HA backend. The
+            # original media_content_id is only for play_media, never DIDL.
+            revision = track_revision(prev.uri, *prev.ha_track, prev.duration)
+            track_uri = TRACK_URI.replace('/track.mp3', '/track/%s.mp3' % revision)
+            md = didl(*prev.ha_track, duration=prev.duration, uri=track_uri, item_id='bridge:' + revision)
+            return self._track_values(values, coord, prev.transport_state, track_uri, md, 'Play,Stop',
+                                      duration=hms(prev.duration), position=hms(prev.position))
         with self.lock:
             if session.closed:
                 return values
@@ -1358,18 +1542,22 @@ class CastPlayback:
             album = session.album or 'AirPlay'
             art = (base_url + session.art_path) if (base_url and session.art_path.startswith('/')) else session.art_path
             coord_udn = session.coordinator_udn
-            queue_uri = f'x-rincon-queue:{coord_udn}#0'
             uri = CAST_URI_PREFIX + session.session_id
             revision = track_revision(uri, title, artist, album, None)
             track_uri = uri + '/' + revision
             md = didl(title, artist, album, art, None, uri=track_uri, item_id='airplay:' + revision)
             state = session.state
             actions = 'Play,Stop,Pause,Next,Previous' if session.remote_capable else 'Play,Stop,Pause'
+        return self._track_values(values, coord_udn, state, track_uri, md, actions)
 
+    @staticmethod
+    def _track_values(values, coord_udn, state, track_uri, md, actions, *,
+                      duration='NOT_IMPLEMENTED', position='NOT_IMPLEMENTED'):
         # Report AVTransportURI as x-rincon-queue:<coord>#0 so CR100 MainUI classifies
         # sourceType as QUEUE (allowing physical Previous/Next instead of blocking Previous
         # with STR_GenericErrorNoSkipBack on unknown URI schemes), while CurrentTrackURI
-        # identifies the live AirPlay session.
+        # identifies the selected track.
+        queue_uri = f'x-rincon-queue:{coord_udn}#0'
         updated = dict(values)
         updated.update(
             TransportState=state, CurrentTransportState=state,
@@ -1377,14 +1565,62 @@ class CastPlayback:
             AVTransportURIMetaData='', CurrentURIMetaData='',
             CurrentTrackURI=track_uri, TrackURI=track_uri,
             CurrentTrackMetaData=md, TrackMetaData=md,
-            CurrentTrackDuration='NOT_IMPLEMENTED', TrackDuration='NOT_IMPLEMENTED',
+            CurrentTrackDuration=duration, TrackDuration=duration,
             CurrentMediaDuration='0:00:00', MediaDuration='0:00:00',
-            RelTime='NOT_IMPLEMENTED', AbsTime='NOT_IMPLEMENTED',
+            RelTime=position, AbsTime='NOT_IMPLEMENTED',
             NumberOfTracks='1', NrTracks='1', CurrentTrack='1', Track='1',
             CurrentPlayMode='NORMAL', PlayMode='NORMAL',
             CurrentTransportActions=actions, Actions=actions,
         )
         return updated
+
+    def _saved_ha_action(self, udn, action):
+        if action not in ('Play', 'Pause', 'Stop'):
+            return None
+        coord = self.coordinator(udn)
+        with self.lock:
+            if coord not in self._saved_ha:
+                return None
+        with self._speaker_lock(coord):
+            if action == 'Play':
+                self._cancel_pending_radio(coord)
+            saved = self._saved_ha_selection(coord)
+            if saved is None:
+                return None
+            prev = saved.previous
+            room = self.room(coord)
+            with self.lock:
+                if self._saved_ha.get(coord) is not saved or coord in self.sessions:
+                    raise BackendError('Home Assistant selection changed')
+                if action == 'Stop':
+                    prev.transport_state = 'STOPPED'
+                elif action == 'Play':
+                    saved.resuming = True
+            if action == 'Play':
+                # The load itself can publish a new row. Ignore that callback,
+                # but keep the reservation through the last possible seek.
+                def verify():
+                    with self.lock:
+                        if (self._saved_ha.get(coord) is not saved or coord in self.sessions
+                                or self.coordinator(coord) != coord or self.room(coord) is not room):
+                            raise _RestoreCancelled
+
+                loaded = False
+                try:
+                    with guard_writes(verify):
+                        check_writes()
+                        room.play_uri(prev.uri, prev.ha_content_type)
+                        loaded = True
+                        self._restore_ha_position(room, prev, saved.renderer_uri)
+                except _RestoreCancelled:
+                    return {}
+                finally:
+                    with self.lock:
+                        saved.resuming = False
+                        if loaded and self._saved_ha.get(coord) is saved:
+                            del self._saved_ha[coord]
+        self._publish_group(coord)
+        return {}
 
     def _remote(self, session, command):
         if self.manager is None:
@@ -1413,7 +1649,7 @@ class CastPlayback:
         udn = state.config.udn
         session = self.session(udn)
         if session is None:
-            return None
+            return self._saved_ha_action(udn, action)
         if action in ('SetAVTransportURI', 'AddURIToQueue'):
             return None   # Let normal Sonos/HA/Radio/Spotify handle it; after_transport_action drops AirPlay.
         if action == 'Seek' and args.get('Unit') == 'TRACK_NR':
@@ -1426,18 +1662,15 @@ class CastPlayback:
         if action in ('Pause', 'Play'):
             if action == 'Pause':
                 self._pause_session(session)
+                self._remote(session, 'pause')
             else:
-                self._resume_session(session)
-            self._remote(session, action.lower())
+                self._resume_session(session, remote=True)
             return {}
         if action in ('Next', 'Previous'):
             if not session.remote_capable:
                 raise BackendError('AirPlay remote control is unavailable')
-            now = self.clock()
             session.feed.flush()
             with self.lock:
-                session.position = 0.0
-                session.position_at = now
                 coord = session.coordinator_udn
             if self.manager is not None:
                 cmd = 'next' if action == 'Next' else 'previous'
@@ -1488,7 +1721,7 @@ class CastPlayback:
                 return 'PLAYING'
             if raw == 'paused':
                 return 'PAUSED_PLAYBACK'
-            if raw in ('idle', 'off', 'standby'):
+            if raw in ('idle', 'stopped', 'off', 'standby'):
                 return 'STOPPED'
         return ''
 
@@ -1519,8 +1752,16 @@ class CastPlayback:
         # Follow topology changes: if the target room moved to a new coordinator, hand playback over.
         current_coord = self.coordinator(session.target_udn)
         if current_coord != coord_udn:
+            untouched = None
+            if state == 'PAUSED_PLAYBACK' and self.session(current_coord) is None:
+                destination = self.room(current_coord)
+                if destination is not None:
+                    actual = self._renderer_uri(destination)
+                    untouched = (actual if actual is not None else self._backend_uri(destination),
+                                 self._ha_selection(destination))
             with self.lock:
-                if session.closed or self.sessions.get(coord_udn) is not session:
+                if (session.closed or self.sessions.get(coord_udn) is not session
+                        or self.coordinator(session.target_udn) != current_coord):
                     return
                 self.sessions.pop(coord_udn)
                 displaced = self.sessions.get(current_coord)
@@ -1530,12 +1771,15 @@ class CastPlayback:
                 self._preparing.pop(current_coord, None)
                 retired = self._restoring.pop(current_coord, None)
                 self._inherit(session, displaced or retired)
+                if displaced is None and retired is None:
+                    session.handoff_selection = untouched
                 session.coordinator_udn = current_coord
                 session.started_at = now
                 session.speaker_playing = False
                 session.speaker_meta_sig = None
                 self.sessions[current_coord] = session
                 state = session.state
+            self._cancel_pending_radio(current_coord)
             if displaced is not None:
                 self._teardown_session(displaced, stop_speaker=False, drop_airplay=True, restore_speaker=False)
             threading.Thread(target=self._stop_room_if_cast, args=(coord_udn, expected_url), daemon=True).start()
@@ -1583,7 +1827,7 @@ class CastPlayback:
                 return
         elif not confirmed:
             return
-        if self._pause_session(session, observed=(coord_udn, started, seq)):
+        if self._pause_session(session, observed=(coord_udn, started, seq, True)):
             self._remote(session, 'pause')
 
     def _monitor_loop(self):

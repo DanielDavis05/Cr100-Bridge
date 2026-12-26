@@ -5,10 +5,14 @@ assertions exercise ownership, explicit queue priority and track-boundary policy
 rather than reproducing native Connect's wire implementation.
 """
 import copy
+from dataclasses import replace
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from backends import BackendError
+from provider_playback import guard_writes
 from room_capabilities import RoomBinding
 from spotify_autoplay import NativeTransport, Run, SpotifyAutoplay, target
 
@@ -60,6 +64,7 @@ class FakeTransport:
         self.uuid, self.base = target(room)
         self.room, self.trace = room, trace
         self.rows = []
+        self.revision = '7'
         self.current = speaker_state()
         self.commands = []
         self.snapshot_reads = 0
@@ -68,22 +73,26 @@ class FakeTransport:
         self.snapshot_reads += 1
         return copy.deepcopy(self.current)
 
-    def queue(self):
+    def queue(self, *, fresh=False):
         return list(self.rows)
 
-    def clear(self):
+    def clear(self, *, before_dispatch):
+        before_dispatch()
         self.commands.append(('clear',))
         self.trace.append('clear')
         self.rows.clear()
 
-    def play_queue(self, number):
+    def play_queue(self, number, *, before_dispatch):
+        before_dispatch()
         self.commands.append(('play_queue', number))
         self.trace.append(('play_queue', number))
         uri = self.rows[number - 1]
         self.current = speaker_state(title='Explicit library track', source='x-rincon-queue:' + self.uuid + '#0',
                                      uri=uri, index=number)
 
-    def move_next(self, first, count, before):
+    def move_next(self, first, count, before, revision):
+        if revision != self.revision or not int(revision):
+            raise BackendError('Stale queue')
         self.commands.append(('move_next', first, count, before))
         moving = self.rows[first - 1:first - 1 + count]
         del self.rows[first - 1:first - 1 + count]
@@ -116,7 +125,9 @@ class FakeConnect:
         if self.prepare_error:
             raise self.prepare_error
 
-    def play_track(self, base, uri, *, before_play=None):
+    def play_track(self, base, uri, *, before_activate=None, before_play=None):
+        if before_activate and not self.transport.current['source'].startswith('x-sonos-vli:'):
+            before_activate()
         if before_play:
             before_play()
         self.calls.append(('play_track', base, uri))
@@ -227,8 +238,10 @@ class PlaybackPolicy(PolicyFixture):
         from spotify_connect import SpotifyConnect, SpotifyConnectError
         from test_spotify_connect import BASE, Folders, Native, Opener, RECEIVER
         self.transport.base = BASE
+        self.room.binding = replace(self.room.binding, native_url=BASE)
         self.transport.rows = [LIBRARY, NEXT]
         opener = Opener()
+        opener.responses['https://apresolve.spotify.com/?type=spclient'] = {'spclient': ['native.spotify.com:443']}
         soap = Mock(return_value={'CurrentURI': 'x-rincon-queue:current#0'})
         self.policy.connect = SpotifyConnect(self.client, Folders(), log=self.logs.append,
                                              session_factory=Native, opener=opener, soap=soap)
@@ -355,15 +368,75 @@ class PlaybackPolicy(PolicyFixture):
     def test_add_next_moves_new_block_ahead_of_pending_but_after_history(self):
         old = 'x-file-cifs://library/played.flac'
         pending = 'x-file-cifs://library/pending.flac'
-        self.transport.rows = [old, pending, LIBRARY]
+        added = 'x-sonos-spotify:' + NEXT.replace(':', '%3a') + '?sid=12'
+        self.transport.rows = [old, pending, added]
         run = Run(self.room, self.transport, 'native', SEED, queue=[old, pending], cursor=1,
                   expected='Seed', started=self.now)
         self.policy._register(run)
         self.policy.queue_added(self.room, NEXT,
             {'FirstTrackNumberEnqueued': '3', 'NumTracksAdded': '1'}, as_next=True)
-        self.assertEqual(self.transport.rows, [old, LIBRARY, pending])
+        self.assertEqual(self.transport.rows, [old, added, pending])
         self.assertEqual(self.transport.commands, [('move_next', 3, 1, 2)])
         self.assertEqual(run.cursor, 1)
+
+    def test_play_next_never_moves_an_intervening_or_ambiguous_occurrence(self):
+        for label, old, rows, revision in (
+                ('insertion', [LIBRARY], ['outside', LIBRARY, NEXT], '8'),
+                ('replacement', [LIBRARY], [LIBRARY, LATER], '8'),
+                ('changed prefix', [LIBRARY], [LATER, NEXT], '8'),
+                ('duplicate', [NEXT], [NEXT, NEXT], '8'),
+                ('unconditional', [LIBRARY], [LIBRARY, NEXT], '0'),
+                ('unknown revision', [LIBRARY], [LIBRARY, NEXT], None)):
+            with self.subTest(label=label):
+                self.transport.rows, self.transport.revision = list(rows), revision
+                run = Run(self.room, self.transport, 'native', SEED, queue=old, expected='Seed')
+                self.policy._register(run)
+                self.policy.queue_added(self.room, NEXT,
+                    {'FirstTrackNumberEnqueued': '2', 'NumTracksAdded': '1', 'NewQueueLength': '2'}, as_next=True)
+                self.assertEqual(self.transport.rows, rows)
+                self.assertEqual(self.transport.commands, [])
+                self.assertTrue(run.cancelled.is_set())
+
+    def test_play_next_uses_a_verified_native_receipt_for_expanded_collections(self):
+        from sonos_smapi import QueueReceipt
+        added = 'spotify:album:' + 'E' * 22
+        for change in ('revision', 'endpoint', 'other track', 'concurrent edit', None):
+            with self.subTest(change=change):
+                self.transport.rows = [LIBRARY, NEXT, LATER]
+                self.transport.revision = '7'
+                receipt = QueueReceipt(2, 2, self.transport.base, SimpleNamespace(
+                    revision=7, rows=[(uri,) for uri in self.transport.rows]))
+                run = Run(self.room, self.transport, 'native', SEED, queue=[LIBRARY], expected='Seed')
+                self.policy._register(run)
+                if change == 'revision':
+                    self.transport.revision = '8'
+                elif change == 'endpoint':
+                    receipt.queue_base = 'http://different.test:1400'
+                elif change == 'other track':
+                    self.transport.rows[1] = 'another controllers track'
+                original = list(self.transport.rows)
+                move = self.transport.move_next
+                def guarded_move(first, count, before, revision):
+                    self.assertEqual(revision, '7')
+                    if change == 'concurrent edit':
+                        self.transport.revision = '8'
+                    move(first, count, before, revision)
+                with patch.object(self.transport, 'move_next', side_effect=guarded_move):
+                    self.policy.queue_added(self.room, added, receipt, as_next=True)
+                self.assertEqual(self.transport.rows, original if change else [NEXT, LATER, LIBRARY])
+                self.assertEqual(run.cancelled.is_set(), bool(change))
+
+    def test_native_move_carries_the_exact_nonzero_browse_revision(self):
+        transport = NativeTransport(self.room)
+        transport.revision = '104'
+        with patch.object(transport, 'call') as call:
+            for stale in (None, '0', '103'):
+                with self.assertRaises(BackendError):
+                    transport.move_next(3, 1, 2, stale)
+            call.assert_not_called()
+            transport.move_next(3, 1, 2, '104')
+            call.assert_called_once_with('ReorderTracksInQueue', [('StartingIndex', 3), ('NumberOfTracks', 1),
+                                                                   ('InsertBefore', 2), ('UpdateID', '104')])
 
     def test_next_hands_off_to_pending_queue_without_double_next(self):
         run = self.start()
@@ -432,9 +505,9 @@ class NowPlayingStatus(PolicyFixture):
         self.assertEqual(self.policy.status(self.room), 'armed')
         seen = []
         original = self.connection.play_track
-        def play_track(base, uri):
+        def play_track(base, uri, **kwargs):
             seen.append(self.policy.status(self.room))   # flagged before the speaker reports it
-            original(base, uri)
+            original(base, uri, **kwargs)
         self.connection.play_track = play_track
         self.finish(run)
         self.assertEqual(seen, ['active'])
@@ -451,7 +524,7 @@ class NowPlayingStatus(PolicyFixture):
 
     def test_failed_recommendation_start_keeps_the_previous_state(self):
         run = self.start()
-        def fail(base, uri): raise BackendError('Speaker unavailable')
+        def fail(base, uri, **kwargs): raise BackendError('Speaker unavailable')
         self.connection.play_track = fail
         self.tick(run, position=99)
         with self.assertRaises(BackendError):
@@ -485,6 +558,297 @@ class NowPlayingStatus(PolicyFixture):
 
 
 class OwnershipAndCancellation(PolicyFixture):
+    def test_stop_can_retire_a_run_from_another_thread_during_receiver_setup(self):
+        from concurrent.futures import ThreadPoolExecutor
+        run = self.start()
+        self.connection.calls.clear()
+        entered, resume = threading.Event(), threading.Event()
+        play = self.connection.play_track
+        def preparing(*args, **kwargs):
+            entered.set()
+            self.assertTrue(resume.wait(5))
+            play(*args, **kwargs)
+        def worker():
+            with run.lock:  # Match the service loop while Connect is blocked.
+                self.finish(run)
+        with patch.object(self.connection, 'play_track', side_effect=preparing), ThreadPoolExecutor(2) as pool:
+            pending = pool.submit(worker)
+            try:
+                self.assertTrue(entered.wait(5))
+                pool.submit(self.policy.before_action, self.room, 'AVTransport', 'Stop', {}).result(timeout=2)
+                self.assertTrue(run.cancelled.is_set())
+                self.assertFalse(self.policy.runs)
+            finally:
+                resume.set()
+            pending.result(timeout=5)
+        self.assertNotIn('play_track', [call[0] for call in self.connection.calls])
+
+    def test_fallback_removes_only_the_verified_queue_and_never_recurses_on_reads(self):
+        transport = NativeTransport(self.room)
+        sent = []
+        def send(base, service, action, args, timeout):
+            sent.append((action, dict(args)))
+            return {}
+        def stale():
+            transport.call('GetMediaInfo')
+            raise BackendError('Route changed')
+        with patch('spotify_autoplay.soap', side_effect=send), patch('sonos_smapi.queue_page') as page:
+            page.return_value = (2, 0, ((SEED,), (LIBRARY,)))
+            with self.assertRaisesRegex(BackendError, 'revision'):
+                transport.clear(before_dispatch=lambda: None)
+            self.assertEqual(sent, [])
+            page.return_value = (2, 7, ((SEED,), (LIBRARY,)))
+            with guard_writes(stale), self.assertRaisesRegex(BackendError, 'Route changed'):
+                transport.clear(before_dispatch=lambda: None)
+            self.assertEqual(sent, [('GetMediaInfo', {'InstanceID': 0})])
+            transport.clear(before_dispatch=lambda: None)
+        self.assertEqual(sent[-1], ('RemoveTrackRangeFromQueue',
+                                    {'InstanceID': 0, 'StartingIndex': 1, 'NumberOfTracks': 2, 'UpdateID': '7'}))
+        self.assertEqual(self.room.queue_edits, 1)
+
+    def test_only_our_own_activation_may_switch_from_queue_to_a_cached_connect_track(self):
+        for change in ('activated', 'unrequested', 'line-in', 'stop'):
+            with self.subTest(change=change):
+                self.transport.rows = [SEED]
+                self.transport.current = self.queue_state(1, 'Seed')
+                run = Run(self.room, self.transport, 'queue', SEED, queue=[SEED], started=self.now)
+                self.policy._register(run)
+                sent = []
+                def prepare(base, uri, *, before_activate, before_play):
+                    if change != 'unrequested':
+                        before_activate()
+                    self.transport.current = speaker_state(title='Cached song')
+                    if change == 'line-in':
+                        self.transport.current['source'] = 'x-rincon-stream:other'
+                    if change == 'stop':
+                        self.policy.before_action(self.room, 'AVTransport', 'Stop', {})
+                    before_play()
+                    sent.append(uri)
+                with patch.object(self.connection, 'play_track', side_effect=prepare):
+                    self.finish(run)
+                self.assertEqual(sent, [NEXT] if change == 'activated' else [])
+                self.assertEqual(run.cancelled.is_set(), change != 'activated')
+
+    def test_stop_during_receiver_setup_vetoes_recommendation_and_finite_repeat(self):
+        for repeat in (False, True):
+            with self.subTest(repeat=repeat):
+                run = self.start()
+                if repeat:
+                    self.policy.finite_repeat(self.room, 'one')
+                self.connection.calls.clear()
+                play = self.connection.play_track
+                def preparing(*args, **kwargs):
+                    self.policy.before_action(self.room, 'AVTransport', 'Stop', {})
+                    play(*args, **kwargs)
+                with patch.object(self.connection, 'play_track', side_effect=preparing):
+                    self.finish(run)
+                self.assertTrue(run.cancelled.is_set())
+                self.assertNotIn('play_track', [call[0] for call in self.connection.calls])
+                self.assertEqual(run.recent, [SEED])
+
+    def test_initial_finite_fallback_cannot_clear_or_play_after_stop(self):
+        self.transport.rows = [LIBRARY]
+        play = self.connection.play_track
+        def preparing(*args, **kwargs):
+            self.policy.before_action(self.room, 'AVTransport', 'Stop', {})
+            play(*args, **kwargs)
+        with patch.object(self.connection, 'play_track', side_effect=preparing):
+            self.policy.play_provider(self.room, SEED, 'music')
+        self.assertEqual(self.transport.rows, [LIBRARY])
+        self.assertEqual(self.transport.commands, [])
+        self.assertNotIn('play_track', [call[0] for call in self.connection.calls])
+        self.assertEqual((self.policy.runs, self.policy.pending), ({}, {}))
+
+    def test_pending_next_checks_active_source_group_identity_and_deadline_after_queue_io(self):
+        for change in ('source', 'artist', 'uri', 'index', 'status', 'membership', 'deadline', 'stop'):
+            with self.subTest(change=change):
+                self.room.members = [self.room.key]
+                run = self.start()
+                self.tick(run, position=20)
+                self.transport.rows = [LIBRARY]
+                self.transport.commands.clear()
+                self.connection.calls.clear()
+                def queue():
+                    if change == 'membership':
+                        self.room.members.append('office')
+                    elif change == 'deadline':
+                        run.deadline = self.now
+                    elif change == 'stop':
+                        self.policy.before_action(self.room, 'AVTransport', 'Stop', {})
+                    else:
+                        self.transport.current[change] = {
+                            'source': 'x-rincon-stream:RINCON_OTHER', 'artist': 'Different artist',
+                            'uri': 'another session', 'index': 2, 'status': 'ERROR_OCCURRED'}[change]
+                    return list(self.transport.rows)
+                with patch.object(self.transport, 'queue', side_effect=queue):
+                    self.policy.before_action(self.room, 'AVTransport', 'Next', {})
+                self.assertEqual(self.transport.commands, [])
+                self.assertEqual(self.connection.calls, [])
+                self.assertTrue(run.cancelled.is_set())
+                self.assertEqual(run.mode, 'native')
+
+    def test_line_in_between_polls_does_not_offer_or_consume_next(self):
+        run = self.start()
+        self.tick(run, position=20)
+        self.transport.rows = [LIBRARY]
+        self.transport.current.update(source='x-rincon-stream:line-in', title='Line-In')
+        self.assertFalse(self.policy.claims_action(self.room, 'AVTransport', 'Next', {}))
+        self.policy.before_action(self.room, 'AVTransport', 'Next', {})
+        self.assertTrue(run.cancelled.is_set())
+        self.assertNotIn(('play_queue', 1), self.transport.commands)
+
+    def test_pending_queue_dispatch_checks_for_stop_between_native_writes(self):
+        for after in ('SetAVTransportURI', 'Seek'):
+            with self.subTest(after=after):
+                transport = NativeTransport(self.room)
+                run = Run(self.room, transport, 'native', SEED, expected='Seed', queue=[LIBRARY])
+                transport.rows, transport.revision = (LIBRARY,), '7'
+                calls = []
+                def call(action, args=()):
+                    if action == 'GetMediaInfo':
+                        return {'CurrentURI': 'x-rincon-queue:%s#0' % transport.uuid}
+                    if action == 'GetRemainingSleepTimerDuration':
+                        return {}
+                    calls.append(action)
+                    if action == after:
+                        self.policy.before_action(self.room, 'AVTransport', 'Stop', {})
+                with patch.object(transport, 'call', side_effect=call), \
+                        patch.object(transport, 'snapshot', side_effect=speaker_state), \
+                        patch('sonos_smapi.queue_page', return_value=(1, 7, ((LIBRARY,),))):
+                    self.policy._register(run)
+                    self.policy.before_action(self.room, 'AVTransport', 'Next', {})
+                self.assertEqual(calls, ['SetAVTransportURI'] if after == 'SetAVTransportURI' else [
+                    'SetAVTransportURI', 'Seek'])
+                self.assertTrue(run.cancelled.is_set())
+
+    def test_pending_queue_rechecks_revision_occurrence_and_source_before_seek_and_play(self):
+        transport = NativeTransport(self.room)
+        transport.rows, transport.revision = (LIBRARY,), '7'
+        queue_uri = 'x-rincon-queue:%s#0' % transport.uuid
+        for after in ('SetAVTransportURI', 'Seek'):
+            for change in ('revision', 'occurrence', 'source'):
+                with self.subTest(after=after, change=change):
+                    writes = []
+                    def call(action, args=()):
+                        if action == 'GetMediaInfo':
+                            changed = writes[-1] == after and change == 'source'
+                            return {'CurrentURI': 'x-rincon-stream:other' if changed else queue_uri}
+                        writes.append(action)
+                    def page(base, offset, count):
+                        self.assertEqual((base, offset, count), (transport.base, 0, 1))
+                        changed = writes[-1] == after
+                        return (1, 8 if changed and change == 'revision' else 7,
+                                ((NEXT if changed and change == 'occurrence' else LIBRARY,),))
+                    with patch.object(transport, 'call', side_effect=call), \
+                            patch('sonos_smapi.queue_page', side_effect=page), self.assertRaises(BackendError):
+                        transport.play_queue(1, before_dispatch=lambda: None)
+                    self.assertEqual(writes, ['SetAVTransportURI'] if after == 'SetAVTransportURI' else [
+                        'SetAVTransportURI', 'Seek'])
+
+    def test_late_enqueue_at_connect_dispatch_still_wins_over_recommendation(self):
+        run = self.start()
+        play = self.connection.play_track
+        def preparing(*args, **kwargs):
+            self.transport.rows.append(LIBRARY)
+            play(*args, **kwargs)
+        with patch.object(self.connection, 'play_track', side_effect=preparing):
+            self.finish(run)
+        self.assertEqual(self.transport.commands, [('clear',), ('play_queue', 1)])
+        self.assertEqual([call[2] for call in self.connection.calls if call[0] == 'play_track'], [SEED])
+
+    def test_matching_external_resume_restores_progress_and_pending_music(self):
+        run = self.start()
+        self.tick(run, position=30)
+        self.tick(run, state='PAUSED_PLAYBACK', position=30)
+        self.assertTrue(run.suspended)
+        self.transport.rows = [LIBRARY]
+        self.tick(run, state='PLAYING', position=12)
+        self.assertFalse(run.suspended)
+        self.assertEqual(run.maximum, 12)
+        self.finish(run)
+        self.assertEqual(self.transport.commands, [('clear',), ('play_queue', 1)])
+        self.assertFalse(run.cancelled.is_set())
+
+    def test_a_stale_playing_poll_cannot_immediately_undo_an_explicit_pause(self):
+        run = self.start()
+        self.tick(run, position=99)
+        self.policy.before_action(self.room, 'AVTransport', 'Pause', {})
+        self.tick(run, state='PLAYING', position=99)
+        self.assertTrue(run.suspended)
+        self.tick(run, state='PAUSED_PLAYBACK', position=0)
+        self.tick(run, state='PAUSED_PLAYBACK', position=0)
+        self.assertTrue(run.suspended)
+        self.assertEqual([call[2] for call in self.connection.calls if call[0] == 'play_track'], [SEED])
+        self.tick(run, state='PLAYING', position=2)
+        self.assertFalse(run.suspended)
+        self.assertEqual(run.maximum, 2)
+
+    def test_early_stop_removes_pending_adoption_before_unrelated_music_starts(self):
+        self.transport.rows = [SEED]
+        self.transport.current = self.queue_state(1, 'Seed', state='TRANSITIONING')
+        self.policy.after_action(self.room, 'AVTransport', 'Play', {})
+        self.assertTrue(self.policy.pending)
+        self.assertFalse(self.policy.runs)
+        self.policy.before_action(self.room, 'AVTransport', 'Stop', {})
+        self.assertFalse(self.policy.pending)
+        self.transport.rows = [LATER]
+        self.transport.current = self.queue_state(1, 'Someone else')
+        self.policy._retry_adoptions()
+        self.assertFalse(self.policy.runs)
+
+    def test_in_flight_adoption_cannot_register_after_stop(self):
+        for retry in (False, True):
+            for step in ('snapshot', 'queue', 'sleep_remaining'):
+                with self.subTest(retry=retry, step=step):
+                    self.transport.rows = [SEED]
+                    if retry:
+                        self.transport.current = self.queue_state(1, 'Seed', state='TRANSITIONING')
+                        self.policy.after_action(self.room, 'AVTransport', 'Play', {})
+                        self.assertTrue(self.policy.pending)
+                    self.transport.current = self.queue_state(1, 'Seed')
+                    def stop_and_return():
+                        self.policy.before_action(self.room, 'AVTransport', 'Stop', {})
+                        return {'snapshot': dict(self.transport.current), 'queue': [SEED], 'sleep_remaining': 45}[step]
+                    with patch.object(self.transport, step, side_effect=stop_and_return, create=True) as read:
+                        if retry:
+                            self.policy._retry_adoptions()
+                        else:
+                            self.policy.after_action(self.room, 'AVTransport', 'Play', {})
+                    read.assert_called_once()
+                    self.assertEqual((self.policy.runs, self.policy.pending), ({}, {}))
+
+    def test_adoption_cannot_follow_an_unrelated_occurrence_or_group(self):
+        for change in ('track', 'group', 'snapshot', 'duplicate', 'other queue'):
+            with self.subTest(change=change):
+                self.room.members = [self.room.key]
+                self.transport.rows = [SEED]
+                self.transport.current = self.queue_state(1, 'Seed', state='TRANSITIONING')
+                self.policy.after_action(self.room, 'AVTransport', 'Play', {})
+                self.transport.current['state'] = 'PLAYING'
+                if change == 'group':
+                    self.room.members.append('office')
+                elif change == 'duplicate':
+                    self.transport.rows.append(SEED)
+                    self.transport.current = self.queue_state(2, 'Seed')
+                elif change == 'other queue':
+                    self.transport.current['source'] = 'x-rincon-queue:outside#0'
+                else:
+                    self.transport.rows = [LATER]
+                    if change == 'track':
+                        self.transport.current = self.queue_state(1, 'External track')
+                self.policy._retry_adoptions()
+                self.assertEqual((self.policy.runs, self.policy.pending), ({}, {}))
+
+    def test_adoption_cannot_register_over_a_takeover_during_queue_browse(self):
+        self.transport.rows = [SEED]
+        self.transport.current = self.queue_state(1, 'Seed')
+        def read_queue():
+            self.transport.current.update(source='x-rincon-stream:other', title='Line-In')
+            return [SEED]
+        with patch.object(self.transport, 'queue', side_effect=read_queue):
+            self.policy.after_action(self.room, 'AVTransport', 'Play', {})
+        self.assertEqual((self.policy.runs, self.policy.pending), ({}, {}))
+
     def test_physical_repeat_and_unknown_mode_block_even_with_stale_ha_state(self):
         for repeat in ('one', 'all', None):
             with self.subTest(repeat=repeat):
@@ -542,6 +906,8 @@ class OwnershipAndCancellation(PolicyFixture):
         self.assertEqual(self.transport.commands[-1], ('play_queue', 1))
 
     def test_large_queue_revision_and_incomplete_read(self):
+        from fake_sonos import entry
+        from sonos_upnp import DIDL_OPEN
         transport = NativeTransport(self.room)
         rows = [str(n) for n in range(231)]
         reads = []
@@ -549,14 +915,25 @@ class OwnershipAndCancellation(PolicyFixture):
             params = dict(args)
             offset, count = params['StartingIndex'], params['RequestedCount']
             reads.append((offset, count))
-            return {'TotalMatches': len(rows), 'UpdateID': '7', 'Result': rows[offset:offset + count]}
-        with patch('spotify_autoplay.soap', side_effect=browse), patch('spotify_autoplay.parse_didl',
-                side_effect=lambda page: [{'res': uri} for uri in page]):
+            result = ''.join(entry('Q:0/%d' % i, uri, 'Q:0', res=uri)
+                             for i, uri in enumerate(rows[offset:offset + count], offset + 1))
+            return {'TotalMatches': len(rows), 'UpdateID': '7', 'Result': DIDL_OPEN + result + '</DIDL-Lite>'}
+        with patch('sonos_upnp.soap', side_effect=browse):
             self.assertEqual(transport.queue(), rows)
             self.assertEqual(transport.queue(), rows)
             self.assertEqual(reads, [(0, 100), (100, 100), (200, 100), (0, 1)])
-        with patch('spotify_autoplay.soap', return_value={'TotalMatches': 231, 'UpdateID': '8', 'Result': ''}):
+        with patch('sonos_upnp.soap', return_value={'TotalMatches': 231, 'UpdateID': '8', 'Result': ''}):
             with self.assertRaises(BackendError): transport.queue()
+
+    def test_changed_total_or_revision_on_later_queue_page_does_not_replace_cache(self):
+        transport = NativeTransport(self.room)
+        transport.rows, transport.revision = (SEED,), '1'
+        for final in ((2, 3, ((NEXT,),)), (3, 2, ((NEXT,), (LATER,)))):
+            with self.subTest(final=final), patch('sonos_smapi.queue_page', side_effect=[
+                    (2, 2, ((SEED,),)), final]):
+                with self.assertRaises(BackendError):
+                    transport.queue(fresh=True)
+                self.assertEqual((transport.rows, transport.revision), ((SEED,), '1'))
 
     def test_finished_shuffled_queue_does_not_replay_its_retained_tail(self):
         self.transport.rows = [SEED, SEED, LATER]
@@ -879,7 +1256,9 @@ class PagedConnect(FakeConnect):
     def recommendations(self, seed, recent):
         raise AssertionError('A stream-capable connection must not restart the first recommendation page')
 
-    def play_track(self, base, uri, *, before_play=None):
+    def play_track(self, base, uri, *, before_activate=None, before_play=None):
+        if before_activate and not self.transport.current['source'].startswith('x-sonos-vli:'):
+            before_activate()
         if before_play:
             before_play()
         self.calls.append(('play_track', base, uri))

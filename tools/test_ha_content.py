@@ -88,8 +88,8 @@ class LargeLibrary(unittest.TestCase):
                 # Evict both entries while retaining the full HA replies in the TTL cache.
                 for i in range(content.NODE_LIMIT):
                     source.register(content.Node(str(i), '', '', None, None, False, '', uri='opaque:%d' % i))
-                self.assertNotIn(folder, source.nodes)
-                self.assertNotIn(item.get('id'), source.nodes)
+                self.assertNotIn((source.library_scope(entity), folder), source.nodes)
+                self.assertNotIn((source.library_scope(entity), item.get('id')), source.nodes)
                 self.assertEqual(page(root).get('id'), folder)
                 self.assertEqual(source.metadata(entity, folder).ref, 'folder:0')
                 if platform == 'cast':
@@ -106,7 +106,7 @@ class LargeLibrary(unittest.TestCase):
         source = ha_content.Content(Mock())
         for i in range(10):
             source.register(content.Node('same', '', '', None, None, False, '', uri='opaque:%d' % i))
-        self.assertEqual(source.by_uri, {'opaque:9': 'same'})
+        self.assertEqual(source.by_uri, {(None, 'opaque:9'): 'same'})
 
 
 class Content(unittest.TestCase):
@@ -264,6 +264,46 @@ class Content(unittest.TestCase):
         self.assertEqual(remove(revision), 500)
         self.assertFalse(any(call[0] == 'remove_from_queue' for call in self.fake.calls))
 
+    def test_ha_only_remove_rechecks_after_controller_validation(self):
+        room = self.kitchen.state.backend
+        tracks = self.fake.queues[room.key]
+        browse(self.kitchen, 'Q:0')
+        remove = room.remove_track
+
+        def insert_then_remove(number, revision):
+            tracks.insert(1, {'media_content_id': 'new', 'media_title': 'New selection'})
+            remove(number, revision)
+
+        with patch.object(room, 'remove_track', side_effect=insert_then_remove) as attempted:
+            status, _ = soap(self.kitchen, AVT, 'AVTransport', 'RemoveTrackFromQueue',
+                             '<InstanceID>0</InstanceID><ObjectID>Q:0/2</ObjectID><UpdateID>0</UpdateID>')
+        attempted.assert_called_once()
+        self.assertEqual(status, 500)
+        self.assertFalse(any(call[0] == 'remove_from_queue' for call in self.fake.calls))
+        self.assertEqual([t['media_title'] for t in tracks[1:3]], ['New selection', 'Track 2'])
+
+    def test_ha_only_remove_excludes_a_writer_on_the_same_physical_queue(self):
+        room, member = self.kitchen.state.backend, self.patio.state.backend
+        members = [room.key, member.key]
+        for key in members:
+            self.fake.set(key, group_members=members)
+        self.assertTrue(wait_for(lambda: all(r.attributes.get('group_members') == members for r in (room, member))))
+        _, _, revision = room.content.queue_page(room.key, 1, 1, fresh=True)
+        send = room.sonos_call
+
+        def try_concurrent_insert(*args, **kwargs):
+            with self.assertRaisesRegex(ha_backend.BackendError, 'busy'):
+                member.play_uri(TRACK, 'music', 'next')
+            return send(*args, **kwargs)
+
+        with patch.object(room, 'sonos_call', side_effect=try_concurrent_insert) as attempted:
+            room.remove_track(2, revision)
+        attempted.assert_called_once()
+        self.assertEqual([c[0] for c in self.fake.calls], ['remove_from_queue'])
+        self.assertEqual(self.fake.queues[room.key][1]['media_title'], 'Track 3')
+        member.play_uri(TRACK, 'music', 'next')
+        self.assertEqual(self.fake.calls[-1][0], 'play_media')
+
     def test_queue_reorder_without_count_event(self):
         tracks = self.fake.queues['media_player.kitchen']
         with patch.object(ha_content, 'QUEUE_TTL', 0.25):
@@ -278,6 +318,30 @@ class Content(unittest.TestCase):
             if after == before: after = version()  # unrelated Line-In discovery
             self.assertNotEqual(after, before)
             self.assertEqual(title(browse(self.kitchen, 'Q:0')[2][1]), 'Track 6')
+
+    def test_both_queue_services_return_the_same_page_and_revision(self):
+        pagination = '<StartingIndex>2</StartingIndex><RequestedCount>3</RequestedCount>'
+        status, content_page = soap(self.kitchen, CD, 'ContentDirectory', 'Browse',
+                                    '<ObjectID>Q:0</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag>'
+                                    '<Filter>*</Filter>' + pagination + '<SortCriteria></SortCriteria>')
+        self.assertEqual(status, 200, content_page)
+        status, queue_page = soap(self.kitchen, '/MediaRenderer/Queue/Control', 'Queue', 'Browse',
+                                  '<QueueID>0</QueueID>' + pagination)
+        self.assertEqual(status, 200, queue_page)
+        for key in ('NumberReturned', 'TotalMatches', 'UpdateID', 'Result'):
+            self.assertEqual(field(queue_page, key), field(content_page, key), key)
+        self.assertEqual(field(queue_page, 'NumberReturned'), '3')
+        self.assertEqual(field(queue_page, 'TotalMatches'), '9')
+        self.assertEqual(title(ET.fromstring(field(queue_page, 'Result'))[0]), 'Track 3')
+
+    def test_get_system_update_id_matches_the_published_library(self):
+        with patch.object(self.house.backends['ha'].content, 'library_state',
+                          return_value=({}, {'SystemUpdateID': '38'}), create=True):
+            published = self.kitchen.state.event_values('ContentDirectory')['SystemUpdateID']
+            status, body = soap(self.kitchen, CD, 'ContentDirectory', 'GetSystemUpdateID')
+        self.assertEqual(status, 200)
+        self.assertEqual(published, '38')
+        self.assertEqual(field(body, 'Id'), published)
 
     def test_queue_is_browsable_and_edits_reach_the_cr100(self):
         self.assertEqual(self.events.subscribe(self.kitchen, '/MediaServer/ContentDirectory/Event'), 200)
@@ -309,7 +373,8 @@ class Content(unittest.TestCase):
         uri = self.fake.queues['media_player.kitchen'][0]['media_content_id']
         registry = HA()
         opener = Opener(response([(1, uri, '/getaa?u=track-one&v=1')]))
-        self.house.backends['ha'].content.queue_art = SonosQueueArt(registry, self.logs.append, opener)
+        self.house.backends['ha'].content.queue_art = SonosQueueArt(registry, self.logs.append, opener,
+                                                                   binding=registry.binding)
         returned, total, (entry,) = browse(self.kitchen, 'Q:0/1', 'BrowseMetadata')
         self.assertEqual((returned, total, entry.get('id'), res(entry)), (1, 1, 'Q:0/1', uri))
         path = entry.findtext('upnp:albumArtURI', namespaces=DIDL)

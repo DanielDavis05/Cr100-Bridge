@@ -1,20 +1,23 @@
 """Controller-scoped Online Updates over the original Sonos wire protocol.
 
 Firmware is delivered unchanged to the controller's own authenticated installer.
-The bridge provider deliberately simulates installation while exercising the
-complete native player-update protocol. Real speaker backends are never targets.
+The native player-update protocol handles virtual player compatibility,
+demonstrations and supervised bridge updates. Real speaker backends are never
+targets.
 """
 from __future__ import annotations
 
 import copy
 import hashlib
 import html
+from http.client import HTTPException
 import re
 import secrets
 import subprocess
 import tarfile
 import threading
 from urllib.parse import unquote, urlsplit
+import zlib
 
 import update_transport
 from online_updates import (CFW_RELEASE_PROPERTY, CONTROLLER_FLOOR, UpdateError, UpdateManager,
@@ -51,6 +54,7 @@ class UpdateService:
         self.release_updater = release_updater
         self.origin = origin.rstrip('/')
         self.lock = threading.RLock()
+        self._selection_lock = threading.RLock()
         self.offers, self.versions, self.generations, self.floors, self.availability = {}, {}, {}, {}, {}
         # Separate from manual checks and their expiring download tokens.
         # None marks a controller that has seen a live offer since the last clear.
@@ -58,7 +62,9 @@ class UpdateService:
         self.base_version = house.zp.PROFILE['sw']
         self.coordinator = BridgeUpdateCoordinator(self.bridge_completed,
             state_path=manager.storage / 'bridge.json', compatibility_valid=self.compatibility_valid,
+            compatibility_completed=manager.retire_recovery,
             activate=release_updater.activate if release_updater else None,
+            activation_status=getattr(release_updater, 'activation_status', None),
             discard=release_updater.discard if release_updater else None)
         self.version = self.coordinator.installed_version or self.base_version
         if recover:
@@ -69,7 +75,7 @@ class UpdateService:
                 release('The bridge restarted; use Online Updates to retry.')
         transport_kwargs = dict(request=self.request, log=house.log,
             tls_port=tls_port, http_port=http_port, tcp_port=tcp_port, phase_delay=phase_delay,
-            delivery_failed=self.delivery_failed)
+            delivery_failed=self.delivery_failed, delivery_complete=self.delivery_complete)
         if release_updater is not None:
             transport_kwargs['phase_runner'] = self.run_bridge_phase
         self.transport = transport_factory(listen_ip, house.controller_resolver, self.message,
@@ -185,7 +191,8 @@ class UpdateService:
                 raise UpdateTransportError('Unknown update command')
         except UpdateTransportError:
             raise
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError) as error:
+        except (OSError, EOFError, HTTPException, zlib.error, ValueError, RuntimeError,
+                subprocess.SubprocessError, tarfile.TarError) as error:
             raise UpdateTransportError(str(error) or 'Bridge update failed') from error
 
     def bridge_completed(self, offer):
@@ -238,7 +245,7 @@ class UpdateService:
             if state is None:
                 state = self.manager.status(mac)
             with self.lock:
-                if mac not in self.clear_tokens and state.get('status') not in (
+                if mac not in self.clear_tokens and not state.get('clear_pending') and state.get('status') not in (
                         'completed', 'cancelled', 'expired', 'failed'):
                     return ''
                 current = self.versions.get(mac) or state.get('current_version')
@@ -270,42 +277,69 @@ class UpdateService:
         if args.get('UpdateType') != 'Software' or args.get('CachedOnly') not in ('0', '1', 'true', 'false') \
                 or 'Version' not in args:
             raise UpdateError('Invalid software update check.')
+        # Each check or manifest GET publishes a fresh object, even when the
+        # token is reused. Never hold the publication lock over a remote lookup.
+        with self._selection_lock:
+            previous = self.offers.get(mac)
         current = self._current_controller(mac)
         selected = self.manager.selection(mac, current)
-        if selected:
-            self.manager.acknowledge_prompt(mac, selected['token'])
-            self.coordinator.retry_compatibility(mac)
-        elif demonstration:
-            players = [p.config.udn for p in self.house.devices(address)]
-            selected = self.coordinator.offer(mac, players, self.version)
-            selected['controller_version'] = current
-        else:
-            release = self.release_updater.check_for_update() if self.release_updater is not None else None
+        release = None
+        lookup = not selected and not demonstration and self.release_updater is not None
+        if lookup:
+            release = self.release_updater.check_for_update()
             if release and release.get('error'):
                 self.house.log({'event': 'bridge-update-check-failed', 'error': release['error']})
-            if release and release.get('available'):
-                players = [p.config.udn for p in self.house.devices(address)]
-                selected = self.coordinator.offer(mac, players, self.version, release=release)
-                selected['controller_version'] = current
+        with self._selection_lock:
+            if self.offers.get(mac) is not previous:
+                # A newer check or a fetched GENA manifest won. Validate and
+                # return that selection without replacing its job or recovery.
+                selected = self._offer(mac, compatibility=True)
             else:
-                # The native client treats an empty UpdateItem as a connection
-                # error. An inert manifest expresses no update while preserving
-                # the guarded model-specific lookup and current player persona.
-                selected = dict(kind='none', token=secrets.token_urlsafe(24),
-                    controller_version=current, version=current or self.version,
-                    expires_at=self.manager.clock() + min(900, self.manager.ttl))
-        with self.lock:
-            self.offers[mac] = dict(selected)
+                if lookup:
+                    # A separate process can arm a package without a GET.
+                    selected = self.manager.selection(mac)
+                    current = self._current_controller(mac)
+                if selected:
+                    self.manager.acknowledge_prompt(mac, selected['token'])
+                    self.coordinator.retry_compatibility(mac)
+                elif demonstration or (release and release.get('available')):
+                    players = [p.config.udn for p in self.house.devices(address)]
+                    selected = self.coordinator.offer(mac, players, self.version, release=release)
+                    selected['controller_version'] = current
+                    recovery = self.manager.compatibility_selection(mac)
+                    if recovery and recovery['kind'] == 'controller-recovery':
+                        self.manager.retire_recovery(mac, recovery['token'])
+                else:
+                    # The native client treats an empty UpdateItem as a connection error.
+                    selected = dict(kind='none', token=secrets.token_urlsafe(24),
+                        controller_version=current, version=current or self.version,
+                        expires_at=self.manager.clock() + min(900, self.manager.ttl))
+                self._select_offer(mac, selected)
         self.tick()
         return {'UpdateItem': self.update_item(selected)}
 
+    def _select_offer(self, mac, offer, *, fetched=False):
+        """Publish a checked or fetched item under the selection lock."""
+        # GetOnlineUpdateMessage is tokenless. Remember the specific selection
+        # this controller fetched, including GENA offers with no manual check.
+        if offer['kind'] != 'bridge':
+            self.coordinator.withdraw_unaccepted_bridge(mac)
+        if fetched and offer['kind'] == 'controller-recovery':
+            # A refetch can precede the next player's BEGIN. Preserve the
+            # players already restarted in a partially completed plan.
+            session = self.coordinator.status(mac)
+            if (session and session.get('controller_token') == offer['token']
+                    and set(session['players']) == set(session.get('restarted', []))):
+                self.coordinator.retry_compatibility(mac)
+        self.offers[mac] = dict(offer, manifest_fetched=fetched)
+
     def _offer(self, mac, kind=None, token=None, *, compatibility=False):
-        with self.lock:
+        with self._selection_lock:
             offer = copy.deepcopy(self.offers.get(mac))
         selected_kind = 'controller' if offer and offer.get('kind') in ('none', 'controller-recovery') else (offer or {}).get('kind')
         if not offer or (kind and selected_kind != kind) or (token and offer.get('token') != token):
             # Controller downloads can resume across a player service restart.
-            record = (self.manager.compatibility_selection(mac, token) if compatibility and token
+            record = (self.manager.compatibility_selection(mac, token) if compatibility
                       else self.manager.selection(mac))
             if record and (not token or record['token'] == token) and kind in (None, 'controller'):
                 offer = record
@@ -321,10 +355,11 @@ class UpdateService:
             record = self.coordinator.status(mac)
             now = self.coordinator.clock()
             if (not record or record['token'] != offer['token']
-                    or record['status'] in ('failed', 'cancelled')
+                    or record['status'] in ('failed', 'cancelled', 'expired')
                     or (record['status'] == 'completed' and
                         now - record.get('completed_at', 0) >= self.coordinator.cooldown)
-                    or (record['status'] != 'completed' and record['expires_at'] <= now)):
+                    or (record['status'] != 'completed' and record['expires_at'] <= now
+                        and not (record['status'] == 'restarting' and record.get('verify_restart')))):
                 raise UpdateError('The bridge update was cancelled or expired. Check again.', 410)
             offer = dict(record, controller_version=offer.get('controller_version'))
         elif offer['kind'] == 'none':
@@ -336,16 +371,17 @@ class UpdateService:
         kind = 'controller' if offer['kind'] in ('none', 'controller-recovery') else offer['kind']
         token = offer['token']
         version = self.version if kind == 'controller' else offer['target_version']
+        # A completed controller still needs its original token for player
+        # recovery, but reusing the old manifest URL skips the fetch entirely.
+        if offer['kind'] == 'controller-recovery':
+            manifest_name = 'recovery'
+            version = offer.get('current_version') or version
         # Stock clients can use this generic version before loading the per-
         # model manifest. Suppress fallback handheld installs on bridge jobs;
         # their explicit model-1 row still carries the actual player target.
         if offer['kind'] != 'controller':
             version = offer.get('controller_version') or version
         version_tuple(version)
-        # A completed controller still needs its original token for player
-        # recovery, but reusing the old manifest URL skips the fetch entirely.
-        if offer['kind'] == 'controller-recovery':
-            manifest_name = 'recovery'
         root = '%s/updates/%s/%s' % (self.origin, kind, token)
         return ('<UpdateItem xmlns="urn:schemas-rinconnetworks-com:update-1-0" Type="Software" '
                 'Version="%s" UpdateURL="%s/begin" DownloadSize="0" ManifestURL="%s/%s.upm"/>'
@@ -379,20 +415,22 @@ class UpdateService:
                 % (revision, default_version, target, self.origin, token, image)).encode()
 
     def message(self, mac):
-        recovery = self.manager.compatibility_selection(mac)
-        if recovery and recovery['kind'] == 'controller-recovery':
-            # GetOnlineUpdateMessage carries no offer token. The paired MAC's
-            # current, independently completed record still authorizes its
-            # bounded player recovery, including after an ordinary inert check.
-            return dict(statusCode='1', MessageHeader='Finishing system update',
-                MessageBody='Complete the virtual player compatibility checks for the selected system update.',
-                ContinuePrompt='Continue update', CancelPrompt='Back to settings', AllowUpdate='true')
         try:
-            offer = self._offer(mac)
+            offer = self._offer(mac, compatibility=True)
         except UpdateError:
             return dict(statusCode='1', MessageHeader='Update cancelled',
                 MessageBody='The staged update is no longer available. Return to settings and check again.',
                 CancelPrompt='Back to settings', AllowUpdate='false')
+        if offer['kind'] == 'none' and not offer.get('manifest_fetched'):
+            # An inert check alone must not interrupt native controller-first
+            # recovery. Selecting a manifest supersedes that default.
+            recovery = self.manager.compatibility_selection(mac)
+            if recovery and recovery['kind'] == 'controller-recovery':
+                offer = recovery
+        if offer['kind'] == 'controller-recovery':
+            return dict(statusCode='1', MessageHeader='Finishing system update',
+                MessageBody='Complete the virtual player compatibility checks for the selected system update.',
+                ContinuePrompt='Continue update', CancelPrompt='Back to settings', AllowUpdate='true')
         if offer['kind'] == 'controller':
             current = self._current_controller(mac)
             older = current and version_tuple(offer['version']) < version_tuple(current)
@@ -428,6 +466,12 @@ class UpdateService:
         if offer['kind'] == 'none':
             return dict(statusCode='1', MessageHeader='No update available',
                 MessageBody='No controller firmware is armed for installation.',
+                CancelPrompt='Back to settings', AllowUpdate='false')
+        if offer.get('status') in ('restarting', 'completing', 'completed'):
+            finished = offer['status'] == 'completed'
+            return dict(statusCode='1', MessageHeader='Bridge updated' if finished else 'Bridge restarting',
+                MessageBody=('The bridge update has finished.' if finished
+                             else 'The bridge is restarting. Check again when it reconnects.'),
                 CancelPrompt='Back to settings', AllowUpdate='false')
         status = self.coordinator.status()
         if status.get('active') and status['active'] != offer['token']:
@@ -525,32 +569,21 @@ class UpdateService:
                     if not valid or self.manager.compatibility_selection(mac):
                         raise UpdateError('This update notice is no longer current.', 410)
                     offer = dict(kind='none', token=token)
+                    manifest = self.manifest(mac, offer)
                 else:
-                    offer = self._offer(mac, kind, token, compatibility=True)
-                    if name == 'recovery' and offer['kind'] != 'controller-recovery':
-                        raise UpdateError('No active recovery.', 410)
-                if offer['kind'] == 'controller-recovery':
-                    self.coordinator.retry_compatibility(mac)
-                return 200, self.manifest(mac, offer), 'text/xml; charset=utf-8', {}
-            match = _PACKAGE.fullmatch(path)
-            if match:
-                token, version, filename = match.groups()
+                    with self._selection_lock:
+                        offer = self._offer(mac, kind, token, compatibility=True)
+                        if name == 'recovery' and offer['kind'] != 'controller-recovery':
+                            raise UpdateError('No active recovery.', 410)
+                        manifest = self.manifest(mac, offer)
+                        if method == 'GET':
+                            self._select_offer(mac, offer, fetched=True)
+                return 200, manifest, 'text/xml; charset=utf-8', {}
+            selection = self._package_selection(path)
+            if selection:
+                token, version = selection
                 offer = self._offer(mac, 'controller', token)
-                if offer.get('kind') != 'controller' or version != offer['version'] \
-                        or filename not in ('^' + version, version + '-1-2.upd'):
-                    raise UpdateError('Wrong controller firmware selection.', 404)
-                package = self.manager.authorize_download(token, mac)
-                if method == 'GET':
-                    self.manager.controller_started(token, mac)
-                    self.tick()
-                    self.house.log({'event': 'controller-firmware-delivery', 'controller': mac,
-                                    'version': version, 'sha256': offer['sha256']})
-                return 200, package, 'application/octet-stream', {}
-            legacy = _LEGACY_PACKAGE.fullmatch(path)
-            if legacy:
-                token = legacy[1]
-                offer = self._offer(mac, 'controller', token)
-                if offer.get('kind') != 'controller':
+                if offer['kind'] != 'controller' or (version is not None and version != offer['version']):
                     raise UpdateError('Wrong controller firmware selection.', 404)
                 package = self.manager.authorize_download(token, mac)
                 if method == 'GET':
@@ -558,29 +591,41 @@ class UpdateService:
                     self.tick()
                     self.house.log({'event': 'controller-firmware-delivery', 'controller': mac,
                                     'version': offer['version'], 'sha256': offer['sha256'],
-                                    'legacy_url': True})
+                                    'legacy_url': version is None})
                 return 200, package, 'application/octet-stream', {}
             return 404, b'Not found', 'text/plain', {}
         except UpdateError as error:
             return error.status, str(error).encode(), 'text/plain', {}
 
+    @staticmethod
+    def _package_selection(path):
+        """Decode either native URL form for authorization and stream callbacks."""
+        match = _PACKAGE.fullmatch(path)
+        if match:
+            token, version, filename = match.groups()
+            if filename in ('^' + version, version + '-1-2.upd'):
+                return token, version
+        legacy = _LEGACY_PACKAGE.fullmatch(path)
+        return (legacy[1], None) if legacy else None
+
+    def delivery_complete(self, address, path, size):
+        self._delivery_result(address, path, size=size)
+
     def delivery_failed(self, address, path, error):
-        """Release only the matching controller's interrupted package transfer."""
+        self._delivery_result(address, path, error=error)
+
+    def _delivery_result(self, address, path, *, error=None, size=None):
         mac = self._mac(address)
-        clean_path = unquote(urlsplit(path).path)
-        match = _PACKAGE.fullmatch(clean_path)
-        legacy = None if match else _LEGACY_PACKAGE.fullmatch(clean_path)
-        if not mac or (not match and not legacy):
+        selection = self._package_selection(unquote(urlsplit(path).path))
+        if not mac or not selection:
             return
-        token, version = (match[1], match[2]) if match else (legacy[1], None)
+        token, version = selection
         try:
-            record = self.manager.selection(mac)
-            if (not record or record['token'] != token
-                    or (version is not None and record['version'] != version)
-                    or record['status'] != 'downloading'):
+            if error is None:
+                self.manager.controller_delivered(token, mac, version=version, size=size)
                 return
             self.manager.fail_controller(token, mac,
-                'The firmware download was interrupted. Upload the firmware again to retry.')
+                'The firmware download was interrupted. Upload the firmware again to retry.', version=version)
         except UpdateError:
             # The administrator may have cancelled or replaced this token while
             # the old transfer was still unwinding. Its replacement stays armed.

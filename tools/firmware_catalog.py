@@ -64,7 +64,9 @@ def _read_state(cache_dir: Path) -> dict:
     except (OSError, ValueError) as exc:
         raise CatalogError('Cannot read firmware catalog state.') from exc
     if (not isinstance(state, dict) or type(state.get('max_revision')) is not int
-            or not isinstance(state.get('withdrawn', {}), dict)):
+            or not isinstance(state.get('withdrawn', {}), dict)
+            or ('manifest_slot' in state and (type(state['manifest_slot']) is not int
+                or state['manifest_slot'] not in (0, 1)))):
         raise CatalogError('Invalid firmware catalog state.')
     return state
 
@@ -100,7 +102,14 @@ def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
         with os.fdopen(fd, 'wb') as fh:
             os.fchmod(fh.fileno(), mode)
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -167,6 +176,7 @@ class FirmwareCatalog:
         self._last_checked_monotonic: float | None = None
         self._last_error: str | None = None
         self._cached_manifest: dict | None = None
+        self._cached_digest: str | None = None
 
     @staticmethod
     def _load_public_key(pem_text: str) -> Ed25519PublicKey:
@@ -245,22 +255,50 @@ class FirmwareCatalog:
             raise CatalogError('Manifest firmware SHA-256 is invalid.', 502)
         return entry
 
+    def _read_cached_pair(self, state: dict) -> tuple[bytes, bytes]:
+        """Locate the committed bytes while holding the shared refresh lock."""
+        digest = state.get('manifest_sha256')
+        directories = [self.cache_dir]
+        if 'manifest_slot' in state:
+            slot = self.cache_dir / ('revision-%d' % state['manifest_slot'])
+            # Pre-slot writers preserve unknown state fields when replacing
+            # the root pair. Only the committed digest can select that pair
+            # in preference to a missing or obsolete slot.
+            directories = [slot, self.cache_dir] if digest else [slot]
+        for directory in directories:
+            try:
+                raw = (directory / 'manifest.json').read_bytes()
+                if digest and hashlib.sha256(raw).hexdigest() != digest:
+                    continue
+                return raw, (directory / 'manifest.json.sig').read_bytes()
+            except FileNotFoundError:
+                if directory == directories[-1]:
+                    raise
+        raise CatalogError('Cached firmware catalog does not match the accepted revision.')
+
     def _current_manifest(self) -> dict:
         # Another client may have published a newer revision in the same directory.
         with self._lock:
             state = _read_state(self.cache_dir)
+            if not state:
+                raise CatalogError(self._last_error or 'No cached firmware catalog is available.')
             manifest = self._cached_manifest
-            if manifest is None or manifest['revision'] < state.get('max_revision', 0):
+            if (manifest is None or manifest['revision'] != state['max_revision']
+                    or self._cached_digest != state.get('manifest_sha256')):
                 try:
-                    raw = (self.cache_dir / 'manifest.json').read_bytes()
-                    sig = (self.cache_dir / 'manifest.json.sig').read_bytes()
+                    # Pin the selected slot until both files have been read.
+                    # Two successive refreshes may otherwise reuse that slot.
+                    with (self.cache_dir / 'refresh.lock').open('a') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_SH)
+                        state = _read_state(self.cache_dir)
+                        raw, sig = self._read_cached_pair(state)
+                        manifest = self.verify_manifest_bytes(raw, sig)
                 except OSError as exc:
                     raise CatalogError(self._last_error or 'No cached firmware catalog is available.') from exc
-                manifest = self.verify_manifest_bytes(raw, sig)
-                if (manifest['revision'] == state.get('max_revision') and state.get('manifest_sha256')
-                        and hashlib.sha256(raw).hexdigest() != state['manifest_sha256']):
+                if manifest['revision'] != state.get('max_revision'):
                     raise CatalogError('Cached firmware catalog does not match the accepted revision.')
                 self._cached_manifest = manifest
+                self._cached_digest = state.get('manifest_sha256')
             self._check_current(manifest, state)
             return manifest
 
@@ -291,12 +329,19 @@ class FirmwareCatalog:
                     withdrawn[sha] = release.get('release') or 'This firmware'
                 else:
                     withdrawn.pop(sha, None)
-            state.update(max_revision=manifest['revision'], manifest_sha256=digest,
+            # Write the inactive slot completely, then publish its location,
+            # rollback floor and withdrawal index in one atomic replacement.
+            # A failed write leaves the accepted pair untouched. Alternating
+            # slots also bounds disk use across refreshes and interruptions.
+            slot = 1 if state.get('manifest_slot') == 0 else 0
+            directory = self.cache_dir / ('revision-%d' % slot)
+            state.update(max_revision=manifest['revision'], manifest_sha256=digest, manifest_slot=slot,
                          last_checked_at=self._now().strftime('%Y-%m-%dT%H:%M:%SZ'))
-            _atomic_write_bytes(self.cache_dir / 'manifest.json', raw)
-            _atomic_write_bytes(self.cache_dir / 'manifest.json.sig', sig)
+            _atomic_write_bytes(directory / 'manifest.json', raw)
+            _atomic_write_bytes(directory / 'manifest.json.sig', sig)
             _atomic_write_bytes(self.cache_dir / 'state.json', (json.dumps(state) + '\n').encode())
             self._cached_manifest = manifest
+            self._cached_digest = digest
             self._last_checked_monotonic = time.monotonic()
             self._last_error = None
         self._select_stable_entry(manifest)

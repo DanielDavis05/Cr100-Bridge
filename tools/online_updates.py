@@ -43,6 +43,7 @@ VENDOR_MODULUS = int(
     'e38052a8a5645e136af54560541b10b07d9d115317fe8b651d336e551be16275', 16)
 VENDOR_EXPONENT = 65537
 _ACTIVE = frozenset(('staged', 'armed', 'downloading'))
+_CATALOG_SOURCES = frozenset(('latest', 'bridge-package', 'catalog'))
 _VERSION = re.compile(r'(\d{1,3})\.(\d{1,3})-(\d{1,10})\Z')
 FORCE_UNAVAILABLE = ('Automatic update prompts are supported only on a controller confirmed to run 4.3. '
                      'Use Settings > Online Updates on 4.3.2 or when its version is unknown.')
@@ -456,6 +457,10 @@ class UpdateManager:
             if not isinstance(record, dict):
                 del state['controllers'][mac]
                 continue
+            # Migrate old receipts once under the same lock as staging. The
+            # public review identifier is independent of the download token.
+            if not record.get('selection_id'):
+                self._new_selection(record)
             expiry = record.get('expires_at', 0)
             if not isinstance(expiry, (int, float)) or not math.isfinite(expiry):
                 record.update(status='failed', force_prompt=False, updated_at=now,
@@ -465,11 +470,16 @@ class UpdateManager:
             if record.get('status') in _ACTIVE and expiry <= now:
                 record.update(status='expired', force_prompt=False, updated_at=now,
                               last_error='The pending update expired. Stage or arm it again to retry.')
-            if record.get('status') == 'armed' and record.get('source') in ('latest', 'bridge-package'):
+            if (record.get('status') in ('armed', 'downloading') and not record.get('withdrawn')
+                    and record.get('source') in _CATALOG_SOURCES):
                 warning = withdrawal_warning(self.catalog_dir, record.get('sha256'))
                 if warning:
-                    record.update(status='failed', force_prompt=False, updated_at=now,
-                                  last_error=warning + ' Upload the .upd file directly to continue.')
+                    # A previously authorized stream can still finish and
+                    # report its outcome. Never start another stream from it.
+                    record.update(withdrawn=True, force_prompt=False, updated_at=now,
+                                  clear_pending=True, last_error=warning + ' Upload the .upd file directly to continue.')
+                    if record['status'] == 'armed':
+                        record['status'] = 'failed'
             if record.get('status') == 'armed' and record.get('force_prompt'):
                 if not force_prompt_supported(record.get('current_version')):
                     record.update(force_prompt=False, prompt_acknowledged=True,
@@ -481,11 +491,28 @@ class UpdateManager:
                     record.update(prompt_acknowledged=True, prompt_release_reason='Prompt lease expired')
 
     @staticmethod
+    def _new_selection(record, previous=None):
+        generation = (previous or record).get('generation', 0)
+        record.update(selection_id=secrets.token_hex(16),
+                      generation=generation + 1 if type(generation) is int else 1)
+
+    @staticmethod
+    def _check_selection(record, *, expected_selection_id=None, expected_sha256=None,
+                         expected_token=None, expected_generation=None):
+        expected = dict(selection_id=expected_selection_id, sha256=expected_sha256,
+                        token=expected_token, generation=expected_generation)
+        for key, value in expected.items():
+            if value is not None and (not record or type(value) is not type(record.get(key))
+                                      or value != record[key]):
+                raise UpdateError('The staged image changed. Review it before continuing.', 409)
+
+    @staticmethod
     def _public(record, mac=None):
         if not record:
             return dict(mac=mac, status='none', armed=False, force_prompt=False, force_active=False)
         result = {key: value for key, value in record.items()
-                  if key not in ('token', 'stored_name', 'package_path')}
+                  if key not in ('token', 'stored_name', 'package_path', 'pending_deliveries',
+                                 'build_seen_before_delivery', 'target_seen_before_delivery')}
         # Older staged receipts predate the display fields. Derive them from
         # the validated signature and embedded build marker on every read.
         result.update(candidate_firmware(record))
@@ -559,6 +586,12 @@ class UpdateManager:
                           for key, value in offer.items() if key in fields
                           and (value is None or isinstance(value, (str, bool, int, float)))}
                 public['mac'] = mac
+                # The web process can outlive the player service. Do not rely
+                # on its next tick to withdraw an unaccepted offer.
+                if public.get('status') == 'offered':
+                    expiry = public.get('expires_at')
+                    if type(expiry) not in (int, float) or not math.isfinite(expiry) or expiry <= self.clock():
+                        public['status'] = 'expired'
                 result['controllers'][mac] = public
                 if state.get('active') and offer.get('token') == state['active']:
                     active = public
@@ -595,6 +628,8 @@ class UpdateManager:
                         result['message'] = 'Bridge update (%s) failed.' % label
                     else:
                         result['message'] = 'Bridge update (%s): %s.' % (label, status or 'idle')
+                if selected.get('status') == 'expired':
+                    result.update(available=False, message='The bridge update offer expired. Check again.')
             return result
         except (OSError, ValueError, TypeError, AttributeError):
             return result
@@ -629,10 +664,17 @@ class UpdateManager:
             prompt_expires_at=now + min(PROMPT_TTL, self.ttl),
             last_error=FORCE_UNAVAILABLE if force_unavailable else '')
         with self._state() as state:
-            if state['controllers'].get(mac, {}).get('status') == 'downloading':
+            prior = state['controllers'].get(mac, {})
+            if prior.get('status') == 'downloading':
                 raise UpdateError('This controller update has already started. Cancel it before staging another image.', 409)
+            self._new_selection(record, prior)
+            if not arm and (prior.get('clear_pending') or prior.get('status') not in (None, 'staged')):
+                # A review-only upload replaces the receipt used by GENA.
+                # Keep invalidating the old label across further uploads and
+                # service restarts until there is a new offer to advertise.
+                record['clear_pending'] = True
             _atomic_bytes(self.storage / stored_name, data)
-            previous = state['controllers'].get(mac, {}).get('stored_name')
+            previous = prior.get('stored_name')
             state['controllers'][mac] = record
             if previous and previous != stored_name and not any(
                     r.get('stored_name') == previous for r in state['controllers'].values()):
@@ -657,20 +699,20 @@ class UpdateManager:
             raise UpdateError(warning + ' Upload the .upd file directly to continue.', 409)
 
     def arm_controller(self, mac, *, force_prompt=False, current_version=None, expected_sha256=None,
-                       allow_unverified=False):
+                       allow_unverified=False, expected_selection_id=None, expected_generation=None,
+                       expected_token=None):
         mac = normalize_mac(mac)
         with self._state() as state:
             record = state['controllers'].get(mac)
+            self._check_selection(record, expected_selection_id=expected_selection_id,
+                                  expected_sha256=expected_sha256, expected_generation=expected_generation,
+                                  expected_token=expected_token)
             if not record:
                 raise UpdateError('Upload controller firmware before starting an update.', 404)
             if record.get('status') == 'downloading':
                 raise UpdateError('This controller update has already started.', 409)
-            if record.get('source') in ('latest', 'bridge-package'):
+            if record.get('source') in _CATALOG_SOURCES:
                 self._check_withdrawal(record.get('sha256'))
-            if expected_sha256 is not None and expected_sha256 != record.get('sha256'):
-                record.update(status='staged', force_prompt=False, prompt_acknowledged=True,
-                              updated_at=self.clock(), last_error='The staged image changed. Review it before starting the update.')
-                raise UpdateError('The staged image changed. Review it before starting the update.', 409)
             if type(force_prompt) is not bool:
                 record.update(status='staged', force_prompt=False, prompt_acknowledged=True,
                               updated_at=self.clock(), last_error='Force prompt must be true or false.')
@@ -700,8 +742,12 @@ class UpdateManager:
             current = self._version_or_none(current_version) if current_version else record.get('current_version')
             now = self.clock()
             for field in ('download_started_at', 'download_from_version', 'completed_at',
-                          'checked_at', 'prompt_release_reason'):
+                          'checked_at', 'prompt_release_reason', 'clear_pending', 'withdrawn',
+                          'completion_evidence', 'installed_cfw_build_id', 'compatibility_expires_at',
+                          'pending_deliveries', 'download_completed_at', 'build_seen_before_delivery',
+                          'target_seen_before_delivery', 'reinstall_unconfirmed'):
                 record.pop(field, None)
+            self._new_selection(record)
             record.update(status='armed', allow_unverified=allow_unverified,
                 cfw_build_id=metadata.get('cfw_build_id'),
                 cfw_descriptor=metadata.get('cfw_descriptor'),
@@ -716,11 +762,24 @@ class UpdateManager:
 
     arm = arm_controller
 
-    def cancel_controller(self, mac, reason='cancelled'):
+    def cancel_controller(self, mac, reason='cancelled', *, expected_token=None, expected_sha256=None,
+                          expected_generation=None, expected_selection_id=None):
         mac = normalize_mac(mac)
         with self._state() as state:
             record = state['controllers'].get(mac)
-            if record:
+            self._check_selection(record, expected_selection_id=expected_selection_id,
+                                  expected_sha256=expected_sha256, expected_generation=expected_generation,
+                                  expected_token=expected_token)
+            if record and record.get('status') not in _ACTIVE:
+                if any(value is not None for value in (expected_selection_id, expected_sha256,
+                                                       expected_token, expected_generation)):
+                    raise UpdateError('This update has ended. Refresh its status before continuing.', 409)
+                # Forgetting a controller also retires its player recovery
+                # lease. Preserve the actual outcome of the installation.
+                if record.get('status') == 'completed':
+                    record['compatibility_expires_at'] = 0
+            elif record:
+                self._new_selection(record)
                 record.update(status='cancelled', force_prompt=False, updated_at=self.clock(),
                               last_error='' if reason == 'cancelled' else str(reason)[:300])
             return self._public(record, mac)
@@ -759,7 +818,7 @@ class UpdateManager:
             self.report_controller(mac, current_version)
         with self._state() as state:
             record = state['controllers'].get(mac)
-            if not record or record.get('status') not in ('armed', 'downloading'):
+            if not record or record.get('withdrawn') or record.get('status') not in ('armed', 'downloading'):
                 return None
             return dict(record, kind='controller', package_path=str(self._package_path(record['stored_name'])),
                         **candidate_firmware(record))
@@ -778,7 +837,7 @@ class UpdateManager:
                         or not hmac.compare_digest(record['token'], token)))):
                 return None
             if record.get('status') in ('armed', 'downloading'):
-                return dict(record, kind='controller')
+                return None if record.get('withdrawn') else dict(record, kind='controller')
             expected = record.get('cfw_build_id')
             limits = [record.get('expires_at')]
             limits.extend(record[name] for name in ('compatibility_expires_at', 'offer_expires_at')
@@ -789,9 +848,7 @@ class UpdateManager:
             build_proof = (record.get('completion_evidence') == 'installed-movie-build'
                 and isinstance(expected, str) and CFW_BUILD_ID.fullmatch(expected)
                 and record.get('installed_cfw_build_id') == expected)
-            baselines = [record.get(name) for name in ('install_from_version', 'download_from_version')]
-            version_proof = all(isinstance(value, str) and self._version_or_none(value)
-                and value != record.get('version') for value in baselines)
+            version_proof = not expected and self._version_transition(record)
             if (record.get('status') != 'completed'
                     or not (build_proof or version_proof)
                     or record.get('current_version') != record.get('version')
@@ -799,6 +856,13 @@ class UpdateManager:
                     or self.clock() >= expiry):
                 return None
             return dict(record, kind='controller-recovery')
+
+    def retire_recovery(self, mac, token):
+        """End only this completed controller's remaining player lease."""
+        with self._state() as state:
+            record = state['controllers'].get(normalize_mac(mac))
+            if record and record.get('status') == 'completed' and record.get('token') == token:
+                record['compatibility_expires_at'] = 0
 
     def compatibility_floor(self, mac, default=CONTROLLER_FLOOR):
         try:
@@ -828,6 +892,9 @@ class UpdateManager:
         released = 0
         with self._state() as state:
             for record in state['controllers'].values():
+                # Sockets from the previous service cannot report EOF. Permit
+                # a fresh transfer, without treating the abandoned one as proof.
+                record.pop('pending_deliveries', None)
                 if record.get('status') == 'armed' and record.get('force_prompt'):
                     record.update(prompt_acknowledged=True, updated_at=self.clock(),
                                   prompt_release_reason=str(reason)[:160])
@@ -850,12 +917,14 @@ class UpdateManager:
                 record.update(prompt_acknowledged=True, checked_at=self.clock(), updated_at=self.clock())
             return self._public(record, mac)
 
-    def _authorized(self, state, token, mac):
+    def _authorized(self, state, token, mac, *, tracking=False):
         record = state['controllers'].get(normalize_mac(mac))
         if (not record or record.get('status') not in ('armed', 'downloading')
                 or not isinstance(token, str) or not isinstance(record.get('token'), str)
                 or not hmac.compare_digest(record['token'], token)):
             raise UpdateError('This update is not active for this controller.', 403)
+        if record.get('withdrawn') and not tracking:
+            raise UpdateError(record['last_error'], 409)
         return record
 
     def authorize_download(self, token, mac):
@@ -877,23 +946,65 @@ class UpdateManager:
             return path
 
     def controller_started(self, token, mac):
+        mac = normalize_mac(mac)
         with self._state() as state:
             record = self._authorized(state, token, mac)
             now = self.clock()
             if record.get('status') != 'downloading':
                 record['download_from_version'] = record.get('current_version')
+            live = state.get('live_firmware', {})
+            if record.get('cfw_build_id') and live.get(mac, {}).get('build_id') == record['cfw_build_id']:
+                record['build_seen_before_delivery'] = True
+            record.pop('download_completed_at', None)
             record.update(status='downloading', force_prompt=False, updated_at=now,
+                          pending_deliveries=record.get('pending_deliveries', 0) + 1,
                           download_started_at=record.get('download_started_at', now),
                           expires_at=record.get('download_started_at', now) + DOWNLOAD_TTL)
             if not record.get('cfw_build_id'):
-                state.get('live_firmware', {}).pop(normalize_mac(mac), None)
+                live.pop(mac, None)
             return self._public(record)
 
-    def fail_controller(self, token, mac, error):
+    def _pending_delivery(self, state, token, mac, version):
+        record = self._authorized(state, token, mac, tracking=True)
+        if (record.get('status') != 'downloading' or not record.get('pending_deliveries')
+                or (version is not None and version != record.get('version'))):
+            raise UpdateError('This firmware transfer is no longer active.', 409)
+        return record
+
+    def controller_delivered(self, token, mac, *, version=None, size=None):
+        """Record a complete HTTP body. Installation still needs a later report."""
         with self._state() as state:
-            record = self._authorized(state, token, mac)
+            record = self._pending_delivery(state, token, mac, version)
+            record['pending_deliveries'] -= 1
+            now = self.clock()
+            if size is not None and size != record['size']:
+                record.update(status='failed', updated_at=now,
+                              last_error='The firmware download was incomplete. Upload the firmware again to retry.')
+            elif not record['pending_deliveries']:
+                record.update(download_completed_at=now, updated_at=now)
+                if record.get('build_seen_before_delivery') and not self._version_transition(record):
+                    record['reinstall_unconfirmed'] = True
+            return self._public(record)
+
+    def fail_controller(self, token, mac, error, *, version=None):
+        with self._state() as state:
+            record = self._pending_delivery(state, token, mac, version)
             record.update(status='failed', force_prompt=False, updated_at=self.clock(), last_error=str(error)[:300])
             return self._public(record)
+
+    def _version_transition(self, record):
+        """Both baselines must positively identify a different running version."""
+        baselines = (self._version_or_none(record.get(key)) for key in ('install_from_version', 'download_from_version'))
+        return (not record.get('target_seen_before_delivery')
+                and all(value and value != record.get('version') for value in baselines))
+
+    def _installed(self, record, evidence):
+        now = self.clock()
+        record.update(status='completed', force_prompt=False, prompt_acknowledged=True,
+                      current_version=record['version'], updated_at=now, completed_at=now,
+                      last_error='', completion_evidence=evidence,
+                      compatibility_expires_at=min(record['expires_at'],
+                          record.get('offer_expires_at') or record['expires_at']))
 
     def report_controller(self, mac, current_version):
         mac = normalize_mac(mac)
@@ -913,16 +1024,11 @@ class UpdateManager:
             # The stock version is shared by custom builds. Preserve the
             # original pre-attempt version independently of ordinary reports;
             # a same-version report (or missing baseline) proves no install.
-            baseline = record.get('install_from_version')
-            download_baseline = record.get('download_from_version')
-            if (record.get('status') == 'downloading' and current == record['version']
-                    and baseline and baseline != record['version']
-                    and download_baseline and download_baseline != record['version']):
-                record.update(status='completed', force_prompt=False, updated_at=self.clock(),
-                              completed_at=self.clock(), last_error='',
-                              completion_evidence='observed-version-transition',
-                              compatibility_expires_at=min(record['expires_at'],
-                                  record.get('offer_expires_at') or record['expires_at']))
+            if record.get('status') == 'downloading' and current == record['version']:
+                if record.get('download_completed_at') is None:
+                    record['target_seen_before_delivery'] = True
+                elif not record.get('cfw_build_id') and self._version_transition(record):
+                    self._installed(record, 'observed-version-transition')
             return self._public(record)
 
     def report_build(self, mac, build_id, current_version=None):
@@ -946,6 +1052,13 @@ class UpdateManager:
             live = state.setdefault('live_firmware', {})
             prior = live.get(mac, {})
             matching_package = record and record.get('cfw_build_id') == build_id
+            version = self._version_or_none(current_version)
+            current = version if current_version else (record or {}).get('current_version')
+            if (matching_package and record.get('status') in ('armed', 'downloading')
+                    and record.get('download_completed_at') is None and current == record['version']):
+                # Even a compatibility heartbeat ignored for signed identity
+                # tells us this build was already present before transfer end.
+                record.update(build_seen_before_delivery=True, target_seen_before_delivery=True)
             if descriptor is None:
                 # Preserve signed evidence received before its compatibility
                 # heartbeat, without extending the lifetime of the signature.
@@ -956,7 +1069,6 @@ class UpdateManager:
             if descriptor is None and build_id not in KNOWN_CFW_BUILDS and not matching_package:
                 raise UpdateError('Unrecognized controller build evidence.', 409)
             now = self.clock()
-            version = self._version_or_none(current_version)
             live[mac] = dict(build_id=build_id, observed_at=now, version=version,
                              matched_package=bool(matching_package))
             if not version and prior.get('build_id') == build_id:
@@ -965,15 +1077,18 @@ class UpdateManager:
                 live[mac]['cfw_descriptor'] = descriptor
             if not record or record.get('status') != 'downloading':
                 return self._public(record, mac)
-            current = self._version_or_none(current_version) if current_version else record.get('current_version')
             expected = record.get('cfw_build_id')
             if (not expected or not hmac.compare_digest(expected, build_id)
                     or (_signed_release(record) and descriptor != record['cfw_descriptor'])
                     or current != record['version']):
                 raise UpdateError('Controller build does not match the downloading firmware.', 409)
-            record.update(status='completed', force_prompt=False, prompt_acknowledged=True,
-                          updated_at=now, completed_at=now, last_error='',
-                          completion_evidence='installed-movie-build', installed_cfw_build_id=build_id,
-                          compatibility_expires_at=min(record['expires_at'],
-                              record.get('offer_expires_at') or record['expires_at']))
+            if record.get('download_completed_at') is None:
+                return self._public(record)
+            if record.get('build_seen_before_delivery') and not self._version_transition(record):
+                # The movie also reports periodically. Repeating the very
+                # build already running cannot confirm a same-build reinstall.
+                record['reinstall_unconfirmed'] = True
+            else:
+                record['installed_cfw_build_id'] = build_id
+                self._installed(record, 'installed-movie-build')
             return self._public(record)

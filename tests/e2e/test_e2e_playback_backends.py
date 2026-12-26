@@ -4,7 +4,6 @@ MediaSources, and SpotifySource.
 """
 from __future__ import annotations
 
-import io
 import json
 from pathlib import Path
 import time
@@ -14,10 +13,9 @@ import xml.etree.ElementTree as ET
 import pytest
 
 from tests.e2e.harness.bridge_proc import BridgeStack
-from tests.e2e.harness.mock_externals import FakeRadioAndAudioServer, make_test_mp3
+from tests.e2e.harness.mock_externals import FakeRadioAndAudioServer
 from tests.e2e.harness.soap_client import GenaCollector, SoapFault, smapi_call, soap_call
 
-import bridge_queue
 import bridge_runtime
 import fake_sonos
 import media_sources
@@ -179,8 +177,6 @@ def test_live_zoneplayers_sonos_multiroom_grouping_visibility_and_sighup_reload(
 @pytest.mark.fullstack
 def test_bridge_runtime_spotify_media_and_real_ffmpeg_relay_stream(tmp_path: Path):
     """Exercise bridge_runtime.py (0% baseline), spotify_media.py (0% baseline), media_sources.py, and real FFmpeg RelayStreamer."""
-    mp3_bytes = make_test_mp3(1.5)
-
     class FakeSpotifyClient:
         def get(self, path, params=None):
             if path.startswith('/tracks/'):
@@ -191,13 +187,13 @@ def test_bridge_runtime_spotify_media_and_real_ffmpeg_relay_stream(tmp_path: Pat
                     'album': {'name': 'Time Out', 'images': [{'url': 'https://i.scdn.co/image/abc123', 'width': 300}]},
                 }
             if path.startswith('/albums/') and path.endswith('/tracks'):
-                return {'items': [], 'total': 2}
+                return {'items': [], 'total': 3}
             if path.startswith('/albums/'):
                 return {
                     'name': 'Time Out',
                     'images': [{'url': 'https://i.scdn.co/image/abc123', 'width': 300}],
                     'tracks': {
-                        'total': 2,
+                        'total': 3,
                         'items': [
                             {'id': '1111111111111111111111', 'type': 'track', 'name': 'Blue Rondo', 'duration_ms': 404000,
                              'artists': [{'name': 'Dave Brubeck'}]},
@@ -208,6 +204,8 @@ def test_bridge_runtime_spotify_media_and_real_ffmpeg_relay_stream(tmp_path: Pat
                     },
                 }
             if '/playlists/' in path:
+                if not path.endswith('/items'):
+                    return {'snapshot_id': 'playlist-one'}
                 return {
                     'total': 1,
                     'items': [

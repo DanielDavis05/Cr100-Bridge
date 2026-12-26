@@ -1,6 +1,7 @@
 import http.client
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 import xml.etree.ElementTree as ET
@@ -70,6 +71,76 @@ class NativeRadioTests(unittest.TestCase):
         self.assertEqual(canonical_id('x-sonos-http:episode%3At88.mp3?sid=254&flags=0'), 'episode:t88')
         self.assertEqual(canonical_id('x-sonos-http:t88.mp3?sid=254'), 'episode:t88')
 
+    def test_favorite_accepts_advertised_track_uri_and_browses_saved_alias_offline(self):
+        from radio_playback import radio_id
+        uri = radio_uri('station:s1') + '?track=abc'
+        for resource in (uri, 'x-cr100-radio:station%3As1?track=abc',
+                         'x-sonosapi-stream:s1?sid=254', 'x-sonosapi-rtrecent:station%3As1?sid=254'):
+            self.assertEqual(canonical_id(resource), 'station:s1')
+            self.assertEqual(canonical_id(resource), radio_id(resource))
+        self.assertFalse(is_radio_uri('x-sonosapi-stream:s1?sid=240&sid=254'))
+        added = self.service.native_action('ContentDirectory', 'CreateObject', {'ContainerID': 'R:0/0',
+            'Elements': '<item><res>%s</res></item>' % uri})
+        identity = added['ObjectID']
+        self.catalog.store.update_favorite('station:s1', title='My Jazz')
+        args = dict(ObjectID=identity, BrowseFlag='BrowseMetadata')
+        with patch.object(self.catalog, 'metadata', side_effect=AssertionError('unexpected profile lookup')):
+            result = self.service.native_action('ContentDirectory', 'Browse', args)
+        item = ET.fromstring(result['Result'])[0]
+        self.assertEqual((item.get('id'), item.get('parentID')), (identity, 'R:0/0'))
+        self.assertEqual(item.findtext('{*}title'), 'My Jazz')
+        self.assertEqual(item.findtext('{*}res'), radio_uri('station:s1'))
+        self.catalog.store.remove_favorite('station:s1')
+        with self.assertRaises(ContentError) as missing:
+            self.service.native_action('ContentDirectory', 'Browse', args)
+        self.assertEqual(missing.exception.code, 701)
+
+    def test_browse_metadata_retains_native_show_resource_and_parent(self):
+        resource = 'x-sonosapi-show:F00080000p17%3afavorite'
+        added = self.service.native_action('ContentDirectory', 'CreateObject', {'ContainerID': 'R:0/1',
+            'Elements': '<item><res>%s</res></item>' % resource})
+        self.catalog.store.update_favorite('show:p17', title='Favorite Show')
+        for identity, parent in ((added['ObjectID'], 'R:0/1'), ('R:0/1', 'R:0'), ('R:0', '0')):
+            result = self.service.native_action('ContentDirectory', 'Browse',
+                                                dict(ObjectID=identity, BrowseFlag='BrowseMetadata'))
+            node = ET.fromstring(result['Result'])[0]
+            self.assertEqual((node.get('id'), node.get('parentID')), (identity, parent))
+            if identity == added['ObjectID']:
+                self.assertEqual(node.findtext('{*}title'), 'Favorite Show')
+                self.assertEqual(node.findtext('{*}res'), resource)
+
+    def test_favorite_removal_between_page_and_response_keeps_original_revision(self):
+        self.catalog.favorite('station:s1')
+        old = self.catalog.store.snapshot()['radio_favorites_update_id']
+        browse = self.catalog.browse
+        def remove_after_read(*args, **kwargs):
+            page = browse(*args, **kwargs)
+            self.catalog.remove_favorite('station:s1')
+            return page
+        args = dict(ObjectID='R:0/0')
+        with patch.object(self.catalog, 'browse', side_effect=remove_after_read):
+            page = self.service.native_action('ContentDirectory', 'Browse', args)
+        self.assertEqual((page['NumberReturned'], page['UpdateID']), ('1', str(old)))
+        current = self.service.native_action('ContentDirectory', 'Browse', args)
+        self.assertEqual((current['NumberReturned'], current['UpdateID']), ('0', str(old + 1)))
+
+    def test_recent_history_add_hide_and_clear_change_revisions_without_provider_requests(self):
+        def snapshot():
+            page = self.service.native_action('ContentDirectory', 'Browse', {'ObjectID': 'R:0/recent'})
+            return page['NumberReturned'], page['UpdateID'], self.service.dispatch('getLastUpdate', {})
+        snapshots = [snapshot()]
+        self.catalog.store.record_history(dict(id='station:s1', kind='station', title='Jazz'))
+        snapshots.append(snapshot())
+        for enabled in (False, True):
+            self.catalog.store.update_settings({'history': enabled})
+            snapshots.append(snapshot())
+        self.catalog.store.clear_history()
+        snapshots.append(snapshot())
+        self.assertEqual([row[0] for row in snapshots], ['0', '1', '0', '1', '0'])
+        self.assertEqual(len({row[1] for row in snapshots}), 5)
+        self.assertEqual(len({row[2] for row in snapshots}), 5)
+        self.assertEqual(self.calls, [])
+
     def test_show_favorite_uses_original_native_show_resource(self):
         result = self.service.native_action('ContentDirectory', 'CreateObject', {'ContainerID': 'R:0/1',
             'Elements': '<DIDL-Lite><item><res>x-sonosapi-show:show:p17</res></item></DIDL-Lite>'})
@@ -123,6 +194,24 @@ class NativeRadioTests(unittest.TestCase):
             self.assertEqual(root.findtext('mediaCollection/title'), 'North America')
         finally:
             self.catalog.client.browse = original
+
+    def test_city_picker_shares_web_filters_for_parent_pivots_and_station_leaves(self):
+        from test_radio_catalog import station, link
+        from radiotime import RadioResponse
+        rows = [dict(link('Back to state', id='r12'), key='parent'), link('Self', id='r34'),
+                link('Popular', id='r34', filter='s'), link('More', id='r56', offset=20),
+                link('Pivot', id='r78', pivot='name'), station(1)]
+        response = RadioResponse({'title': 'Boston'}, rows)
+        with patch.object(self.catalog.client, 'browse', return_value=response):
+            self.assertTrue(self.catalog.location_page('r34')['selectable'])
+            page = self.service.picker_page('r34')
+            self.assertEqual([(item.id, item.title, item.kind) for item in page.items],
+                             [('r34', 'Boston', 'location')])
+            rows.extend([link('South', id='r44'), link('East', id='r33'), link('Duplicate', id='r44')])
+            web = self.catalog.location_page('r34')
+            self.assertFalse(web['selectable'])
+            self.assertEqual([node.id for node in self.service.picker_page('r34').items],
+                             [node['id'] for node in web['locations']])
 
     def test_city_picker_only_fetches_opened_region_and_saves_region_selection(self):
         result = ET.fromstring(self.service.get_metadata({'id': 'r102'}))

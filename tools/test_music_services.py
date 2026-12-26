@@ -301,7 +301,7 @@ class PlaybackPolicies(unittest.TestCase):
         self.room.play_provider.assert_called_once_with('spotify:track:' + TRACK, 'music')
 
     def test_provider_queue_notification_is_canonical_once_and_targets_group_coordinator(self):
-        self.house.coordinator[self.hall.config.udn] = self.den.config.udn
+        self.backend.groups.update(den=['den', 'hall'], hall=['den', 'hall'])
         args = {'InstanceID': '0', 'EnqueuedURI': self.uri, 'EnqueuedURIMetaData': '',
                 'DesiredFirstTrackNumberEnqueued': '0', 'EnqueueAsNext': '1'}
         values, _ = self.hall.state.action('AVTransport', 'AddURIToQueue', args)
@@ -320,6 +320,71 @@ class PlaybackPolicies(unittest.TestCase):
         self.policy.before_action.assert_not_called()
         self.policy.play_provider.assert_not_called()
         self.room.play_provider.assert_not_called()
+
+    def test_live_ungroup_wins_over_the_last_batched_route(self):
+        self.backend.groups.update(den=['hall', 'den'], hall=['hall', 'den'])
+        self.house.sync_groups()
+        self.backend.groups.clear()
+        self.policy.play_provider.return_value = False
+        self.hall.state.backend.play_provider = Mock()
+        self.den.state.action('AVTransport', 'SetAVTransportURI',
+                              {'InstanceID': '0', 'CurrentURI': self.uri, 'CurrentURIMetaData': ''})
+        self.room.play_provider.assert_called_once_with('spotify:track:' + TRACK, 'music')
+        self.hall.state.backend.play_provider.assert_not_called()
+        self.assertIs(self.policy.before_action.call_args.args[0], self.room)
+
+    def test_provider_preflight_resolves_once_and_rejects_replaced_room_or_controller(self):
+        args = {'InstanceID': '0', 'CurrentURI': self.uri, 'CurrentURIMetaData': ''}
+        address = '127.0.0.1'
+        self.den.state.http_source.address = address
+        self.hall.state.backend.play_provider = Mock()
+        def prepare(*a, **kw):
+            if change == 'group':
+                self.backend.groups.update(den=['hall', 'den'], hall=['hall', 'den'])
+            if change == 'controller':
+                self.house.controller_resolver = lambda _: 'new'
+            return ('spotify:track:' + TRACK, 'music'), revalidate
+        for change in ('controller', 'group', 'grant', 'none'):
+            self.house.controller_resolver = lambda _: 'original'
+            self.backend.groups.clear()
+            revalidate = Mock(side_effect=ValueError('stale grant') if change == 'grant' else None)
+            with self.subTest(change=change), patch.object(self.services, 'prepare_playback',
+                                                          side_effect=prepare, create=True) as resolver:
+                if change == 'none':
+                    self.den.state.action('AVTransport', 'SetAVTransportURI', args)
+                    revalidate.assert_called_once_with()
+                    self.policy.play_provider.assert_called_once()
+                else:
+                    with self.assertRaises(zp.UPnPError):
+                        self.den.state.action('AVTransport', 'SetAVTransportURI', args)
+                    self.policy.play_provider.assert_not_called()
+                resolver.assert_called_once_with(self.uri, '', controller_ip=address)
+                self.room.play_provider.assert_not_called()
+                self.hall.state.backend.play_provider.assert_not_called()
+
+    def test_change_during_native_queue_browse_prevents_the_first_write(self):
+        from test_sonos_queue_playback import PlaybackTarget, SINGLE
+        args = {'InstanceID': '0', 'CurrentURI': self.uri, 'CurrentURIMetaData': ''}
+        self.den.state.http_source.address = '127.0.0.1'
+        for change in ('controller', 'grant', 'service'):
+            with self.subTest(change=change), PlaybackTarget('sonos') as target:
+                self.house.music_service = self.services
+                self.house.controller_resolver = lambda _: 'original'
+                grant = Mock()
+                def change_selection(action, result):
+                    if action != 'Browse': return
+                    if change == 'controller': self.house.controller_resolver = lambda _: 'replacement'
+                    if change == 'grant': grant.side_effect = ValueError('grant withdrawn')
+                    if change == 'service': self.house.music_service = None
+                target.after = change_selection
+                with patch.object(self.services, 'prepare_playback', return_value=(('track', SINGLE), grant)), \
+                     patch.object(self.room, 'play_native_smapi', target.room.play_native_smapi):
+                    with self.assertRaises(zp.UPnPError):
+                        self.den.state.action('AVTransport', 'SetAVTransportURI', args)
+                self.assertTrue(target.calls)
+                self.assertEqual(target.writes, [])
+                self.assertEqual(target.speaker.rows, target.initial)
+                self.house.music_service = self.services
 
     def test_intercepted_transport_command_does_not_reach_backend_or_get_duplicate_notification(self):
         self.room.next = Mock()
@@ -367,7 +432,11 @@ class PlaybackPolicies(unittest.TestCase):
     def test_household_closes_unique_policies_before_player_listeners(self):
         events = []
         self.policy.close.side_effect = lambda: events.append('policy')
-        with patch.object(self.den.http, 'server_close', side_effect=lambda: events.append('listener')):
+        close = self.den.http.server_close
+        def close_listener():
+            events.append('listener')
+            close()
+        with patch.object(self.den.http, 'server_close', side_effect=close_listener):
             self.house.close()
         self.assertEqual(events[0], 'policy')
         self.assertIn('listener', events)

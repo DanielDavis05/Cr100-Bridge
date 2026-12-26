@@ -1,4 +1,5 @@
 """Explicit firmware actions exercise the production HTTP/SOAP player path."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import tempfile
@@ -20,6 +21,131 @@ def decode_result(wire):
     version, request_id, status, code, message, data = map(unquote, wire.split('|'))
     return dict(version=version, request_id=request_id, status=status, code=code,
                 message=message, data=decode_params(data))
+
+
+class GatewayConcurrency(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        house = types.SimpleNamespace(controller_resolver=str, log=lambda _: None,
+                                      coordinator={'kitchen': 'den'})
+        self.gateway = UIEventGateway(house, capacity=2, ttl=10, clock=lambda: self.now)
+        self.saved = []
+        def pending(context, params):
+            self.saved.append(context)
+            return UIResult('Accepted', {'pending': True})
+        self.gateway.register('test.pending', pending)
+
+    def send(self, request, action='bridge.ping', controller='A', room='den'):
+        player = types.SimpleNamespace(config=types.SimpleNamespace(udn=room),
+                                       state=types.SimpleNamespace(informational=False))
+        return decode_result(self.gateway.dispatch(encode_request(request, action), player, controller))
+
+    def test_eviction_and_expiry_guard_even_an_identical_reused_id(self):
+        self.send('id', 'test.pending')
+        self.send('ping1')
+        self.send('ping2')
+        self.send('id', 'test.pending')
+        self.gateway.complete(self.saved[0], UIResult('Old success'))
+        self.assertEqual(self.send('id', 'test.pending')['message'], 'Accepted')
+        self.now += 11
+        self.send('id', 'test.pending')
+        self.gateway.complete(self.saved[1], error=UIEventError('old', 'Old failure'))
+        self.assertEqual(self.send('id', 'test.pending')['message'], 'Accepted')
+        self.gateway.complete(self.saved[2], UIResult('Current success'))
+        self.assertEqual(self.send('id', 'test.pending')['message'], 'Current success')
+        self.assertEqual(len(self.saved), 3)
+
+    def test_worker_can_finish_before_the_handler_returns_pending(self):
+        def fast(context, params):
+            self.gateway.complete(context, error=UIEventError('rejected', 'Rejected'))
+            return UIResult('Accepted', {'pending': True})
+        self.gateway.register('test.fast', fast)
+        self.assertEqual(self.send('id', 'test.fast')['code'], 'rejected')
+        self.assertEqual(self.send('id', 'test.fast')['code'], 'rejected')
+
+    def test_slow_action_only_orders_mutations_for_its_group(self):
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def mutate(context, params):
+            calls.append(context.request_id)
+            if context.request_id == 'slow':
+                entered.set()
+                if not release.wait(8): raise RuntimeError('Test timed out')
+        self.gateway.register('test.mutate', mutate)
+        self.send('prior', 'test.pending')
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            slow = pool.submit(self.send, 'slow', 'test.mutate')
+            try:
+                self.assertTrue(entered.wait(2))
+                queued = pool.submit(self.send, 'next', 'test.mutate', 'B', 'kitchen')
+                done = pool.submit(self.gateway.complete, self.saved[0], UIResult('Finished'))
+                done.result(timeout=2)
+                self.assertEqual(self.send('prior', 'test.pending')['message'], 'Finished')
+                ping = pool.submit(self.send, 'ping', 'bridge.ping', 'B')
+                self.assertEqual(ping.result(timeout=2)['message'], 'Bridge connected')
+                other = pool.submit(self.send, 'other', 'test.mutate', 'B', 'porch')
+                self.assertEqual(other.result(timeout=2)['status'], 'ok')
+                self.assertFalse(queued.done())
+                self.assertEqual(calls, ['slow', 'other'])
+            finally:
+                release.set()
+            self.assertEqual(slow.result(timeout=2)['status'], 'ok')
+            self.assertEqual(queued.result(timeout=2)['status'], 'ok')
+        self.assertEqual(calls, ['slow', 'other', 'next'])
+
+    def test_inflight_retry_survives_cache_pressure_and_shares_failure(self):
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def wait(context, params):
+            calls.append(context.request_id)
+            entered.set()
+            release.wait(8)
+            raise UIEventError('rejected', 'Rejected')
+        self.gateway.register('test.wait', wait)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            slow = pool.submit(self.send, 'id', 'test.wait')
+            try:
+                self.assertTrue(entered.wait(2))
+                self.now += 11
+                for i in range(3):
+                    self.assertEqual(pool.submit(self.send, str(i)).result(timeout=2)['status'], 'ok')
+                retry = pool.submit(self.send, 'id', 'test.wait')
+                with self.assertRaises(UIEventError) as conflict:
+                    pool.submit(self.send, 'id').result(timeout=2)
+                self.assertEqual(conflict.exception.code, 'request_conflict')
+                self.assertFalse(retry.done())
+            finally:
+                release.set()
+            result = slow.result(timeout=2)
+            self.assertEqual(retry.result(timeout=2), result)
+        self.assertEqual(result['code'], 'rejected')
+        self.assertEqual(self.send('id', 'test.wait'), result)
+        self.assertEqual(calls, ['id'])
+
+    def test_queued_mutation_cannot_follow_a_room_into_another_group(self):
+        entered, queued, release = threading.Event(), threading.Event(), threading.Event()
+        class Groups(dict):
+            def get(self, key, default=None):
+                current = super().get(key, default)
+                if key == 'kitchen': queued.set()
+                return current
+        groups = self.gateway.household.coordinator = Groups(kitchen='den')
+        def wait(context, params):
+            entered.set()
+            release.wait(8)
+        self.gateway.register('test.wait', wait)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.send, 'first', 'test.wait')
+            try:
+                self.assertTrue(entered.wait(2))
+                second = pool.submit(self.send, 'next', 'test.pending', 'B', 'kitchen')
+                self.assertTrue(queued.wait(2))
+                groups['kitchen'] = 'porch'
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=2)['status'], 'ok')
+            self.assertEqual(second.result(timeout=2)['code'], 'room_changed')
+        self.assertEqual(self.saved, [])
 
 
 class UIEventsHTTP(unittest.TestCase):

@@ -53,6 +53,45 @@ class Identity(unittest.TestCase):
         reg=ControllerRegistry(self.root/'state',self.leases,neighbours=lambda:'')
         self.assertIsNone(reg('192.168.69.50'))
 
+    def test_lease_expiry_is_respected_even_inside_the_one_second_cache(self):
+        self.leases.write_text('1001 ' + A + ' 192.168.69.50 a *\n')
+        reg = ControllerRegistry(self.root/'state', self.leases, neighbours=lambda: '')
+        with patch('spotify_controllers.time.monotonic', return_value=100), \
+                patch('spotify_controllers.time.time', return_value=1000.9) as clock:
+            self.assertEqual(reg('192.168.69.50'), A)
+            clock.return_value = 1001
+            self.assertIsNone(reg('192.168.69.50'))
+
+    def test_reassignment_and_forget_invalidate_lookup_without_waiting_for_the_cache(self):
+        ip = '192.168.69.50'
+        self.leases.write_text(f'0 {A} {ip} * *\n')
+        reg = ControllerRegistry(self.root/'state', self.leases, neighbours=lambda: '')
+        with patch('spotify_controllers.time.monotonic', return_value=100):
+            self.assertEqual(reg(ip), A)
+            replacement = self.root / 'new-leases'
+            replacement.write_text(f'0 {B} {ip} * *\n')
+            replacement.replace(self.leases)
+            self.assertEqual(reg(ip), B)
+            (self.root/'state').write_text(json.dumps({'controllers': [{'mac': A}]}))
+            self.assertIsNone(reg(ip))
+
+    def test_ambiguous_leases_and_live_neighbours_have_one_owner_or_none(self):
+        first, second, unknown = '192.168.69.50', '192.168.69.51', '02:00:00:00:00:99'
+        neighbours = Mock(return_value='')
+        reg = ControllerRegistry(self.root/'state', self.leases, neighbours=neighbours)
+        self.leases.write_text(f'0 {A} {first} * *\n0 {B} {first} * *\n')
+        self.assertEqual(reg.addresses(), {})
+        self.leases.write_text(f'0 {A} {first} * *\n0 {A} {second} * *\n')
+        self.assertEqual(reg.addresses(fresh=True), {})
+        self.leases.write_text(f'0 {A} {first} * *\n0 {B} {second} * *\n')
+        neighbours.return_value = f'{first} dev sonos0 lladdr {B.upper()} REACHABLE\n'
+        self.assertEqual(reg.addresses(fresh=True), {first: B})
+        neighbours.return_value = f'{first} lladdr {unknown} REACHABLE\n{second} lladdr {A} STALE\n'
+        self.assertEqual(reg.addresses(fresh=True), {second: B})
+        self.leases.write_text(f'0 {A} {first} * *\n0 {unknown} {first} * *\n0 {B} invalid * *\n')
+        neighbours.return_value = ''
+        self.assertEqual(reg.addresses(fresh=True), {})
+
 
 class Notices(unittest.TestCase):
     def test_body_round_trips_attributes_and_newlines(self):
@@ -244,9 +283,9 @@ class PlaybackHTTP(unittest.TestCase):
         state = self.player.state
         before = (state.uri, state.metadata, state.transport, self.room.transport,
                   self.room.playing, self.room.queue_version(), list(self.backend.calls))
-        with patch.object(self.service, 'resolve_playback', wraps=self.service.resolve_playback) as resolve:
+        with patch.object(self.service, 'prepare_playback', wraps=self.service.prepare_playback) as prepare:
             status, body = soap(self.player, '/MediaRenderer/AVTransport/Control', 'AVTransport', action, args)
-            resolve.assert_called_once_with(self.uri, '', controller_ip='127.0.0.1')
+            prepare.assert_called_once_with(self.uri, '', controller_ip='127.0.0.1')
         self.assertEqual(status, 500)
         fault = ET.fromstring(body)
         self.assertEqual(next(n.text for n in fault.iter() if n.tag.endswith('errorCode')), '501')

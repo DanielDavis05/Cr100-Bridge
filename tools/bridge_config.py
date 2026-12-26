@@ -7,6 +7,7 @@ network reconciliation without importing either runtime.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -57,10 +58,21 @@ def update_config_file(path, change):
         return config
 
 
+def sonos_hosts(settings):
+    """Canonical discovery inputs for both the web and player processes."""
+    hosts = (settings or {}).get('hosts') or []
+    return [hosts] if isinstance(hosts, str) else list(hosts)
+
+
+def selection_key(key):
+    """HA selection keys omit the backend prefix used by component visibility."""
+    return key[3:] if isinstance(key, str) and key.startswith('ha:media_player.') else key
+
+
 def room_key(room):
     """The stable selection key for a config room: its entity, sonos:<UUID>, or sim:<name>."""
-    if room.get('entity'): return room['entity']
-    if room.get('backend'): return '%s:%s' % (room['backend'], room.get('id', ''))
+    if room.get('backend'): return selection_key('%s:%s' % (room['backend'], room.get('id', '')))
+    if room.get('entity'): return selection_key(room['entity'])
     return 'sim:' + room.get('name', '')
 
 
@@ -75,18 +87,58 @@ def room_for(key):
     return {'entity': key}
 
 
+def library_key(config):
+    """Match the player's library reference precedence for both HA config forms."""
+    menu = config.get('music_menu') or {}
+    library = menu.get('library')
+    return room_key(library) if library else selection_key(menu.get('library_entity'))
+
+
+def preferred_library_key(config):
+    """The user's choice, even while Sonos has no active room for that library."""
+    active = library_key(config)
+    if active or config.get('backend') != 'sonos': return active
+    preferred = (config.get('sonos') or {}).get('library_id')
+    return 'sonos:' + preferred if preferred else None
+
+
+def room_settings(config, name):
+    """Migrate old ha:media_player.* preference keys, keeping canonical values on conflict."""
+    stored = config.get(name) or {}
+    values = {selection_key(key): value for key, value in stored.items()}
+    values.update({key: value for key, value in stored.items() if selection_key(key) == key})
+    return values
+
+
+def speaker_revision(config):
+    """Fingerprint only the persisted inputs to speaker selection, under the writer's lock on save."""
+    snapshot = {key: config.get(key) for key in (
+        'backend', 'rooms', 'player_slots', 'room_icons', 'room_airplay', 'room_airplay_options',
+        'room_devices_area', 'sonos')}
+    snapshot['library'] = library_key(config)
+    snapshot['ha_url'] = (config.get('home_assistant') or {}).get('url')
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+
+
 def apply_rooms(config, wanted, library, source, listing, platforms, automatic=False):
     """Make the config's rooms the wanted ones ({'key', 'name', 'icon'}), in order, and the
     Music menu read from library (a shown speaker's key, or None)."""
+    if len(wanted) > MAX_SLOTS:
+        raise ConfigError(400, 'The controller can show at most %d speakers.' % MAX_SLOTS)
     prefix = 'sonos:' if source == 'sonos' else 'media_player.'
     rooms = config.get('rooms', [])
     existing = {room_key(r): r for r in rooms}
-    slots = dict(config.get('player_slots') or {})
+    slots = room_settings(config, 'player_slots')
+    kept = room_settings(config, 'room_icons')
+    kept_airplay = room_settings(config, 'room_airplay')
+    kept_airplay_opts = room_settings(config, 'room_airplay_options')
+    kept_areas = room_settings(config, 'room_devices_area')
     for index, room in enumerate(rooms):   # rooms from before slots keep their position
-        slots.setdefault(room_key(room), int(room.get('slot', index)))
+        key = room_key(room)
+        slots[key] = int(room.get('slot', slots.get(key, index)))
     new_rooms, names, keys = [], set(), set()
     for item in wanted:
-        key = item.get('key') if isinstance(item, dict) else None
+        key = selection_key(item.get('key')) if isinstance(item, dict) else None
         if not isinstance(key, str) or key in keys: raise ConfigError(400, 'Each speaker can appear once.')
         keys.add(key)
         if key.startswith(prefix):
@@ -98,13 +150,17 @@ def apply_rooms(config, wanted, library, source, listing, platforms, automatic=F
             ref = None   # a simulated room from the config file
         else:
             raise ConfigError(400, 'Unknown speaker %s.' % key)
-        custom = (item.get('name') or '').strip()
+        previous = existing.get(key, {})
+        if source == 'sonos' and not previous:
+            previous = ((config.get('sonos') or {}).get('room_preferences') or {}).get(key, {})
+        custom = (item.get('name', previous.get('name')) or '').strip()
         if len(custom) > MAX_ROOM_NAME:
             raise ConfigError(400, 'Keep room names to %d characters.' % MAX_ROOM_NAME)
-        default = listing.get(ref) if ref else existing[key].get('name')
-        if not default and ref in existing:
-            default = existing[ref].get('name') or existing[ref].get('last_known_name')
+        # An offline speaker's alias is not a source name. Keep the two separate
+        # even on installations that have never recorded a last_known_name.
+        default = listing.get(ref) if ref else previous.get('name')
         if custom == default: custom = ''
+        if not default: default = previous.get('last_known_name')
         name = custom or default or (ref.split('.', 1)[-1].replace('_', ' ').title() if source == 'ha' else ref)
         if name.lower() in names:
             if not automatic: raise ConfigError(400, 'Two rooms are both named %s.' % name)
@@ -115,20 +171,17 @@ def apply_rooms(config, wanted, library, source, listing, platforms, automatic=F
             custom = name
         names.add(name.lower())
         room = room_for(ref) if ref else {}
-        previous = existing.get(key, {})
-        if source == 'sonos' and not previous:
-            previous = ((config.get('sonos') or {}).get('room_preferences') or {}).get(key, {})
         # An explicit empty area means no area; truthiness would lose that choice.
         if 'devices_area' in previous: room['devices_area'] = previous['devices_area']
+        elif key in kept_areas: room['devices_area'] = kept_areas[key]
         # Per-speaker AirPlay 2 toggle and optional overrides.
-        hidden_airplay = config.get('room_airplay') or {}
-        hidden_airplay_opts = (config.get('room_airplay_options') or {}).get(key) or {}
+        hidden_airplay_opts = kept_airplay_opts.get(key) or {}
         if 'airplay' in item:
             airplay_on = bool(item.get('airplay'))
         elif 'airplay' in previous:
             airplay_on = bool(previous.get('airplay'))
         else:
-            airplay_on = bool(hidden_airplay.get(key))
+            airplay_on = bool(kept_airplay.get(key))
         if airplay_on:
             room['airplay'] = True
         airplay_name = (item['airplay_name'] if 'airplay_name' in item
@@ -144,9 +197,9 @@ def apply_rooms(config, wanted, library, source, listing, platforms, automatic=F
         if airplay_format:
             room['airplay_format'] = airplay_format
         if custom or not ref or (source != 'sonos' and not listing.get(ref)): room['name'] = name
-        if source == 'sonos' and ref:
-            room['last_known_name'] = listing.get(ref) or existing.get(key, {}).get('last_known_name') or name
-        icon = item.get('icon') or ''
+        if source == 'sonos' and ref and default:
+            room['last_known_name'] = default
+        icon = item.get('icon', previous.get('icon', kept.get(key))) or ''
         if icon and icon not in room_icons.ICONS: raise ConfigError(400, 'Unknown room icon %s.' % icon)
         icon = room_icons.picture(icon)
         if icon and icon != room_icons.guess(name): room['icon'] = icon   # else follow the name
@@ -163,15 +216,13 @@ def apply_rooms(config, wanted, library, source, listing, platforms, automatic=F
         assigned[key] = slots[key] = free[0]
     for key, room in new_rooms: room['slot'] = assigned[key]
     config['rooms'] = [room for _, room in new_rooms]
-    # Icons and AirPlay preferences of speakers hidden now are kept, so showing one again restores them.
-    kept = dict(config.get('room_icons') or {})
-    kept_airplay = dict(config.get('room_airplay') or {})
-    kept_airplay_opts = dict(config.get('room_airplay_options') or {})
+    # Keep per-speaker preferences across hiding and showing a room.
     for room in rooms:
         if room_key_ref(room):
             rkey = room_key(room)
             if room.get('icon'): kept[rkey] = room['icon']
             if room.get('airplay'): kept_airplay[rkey] = True
+            if 'devices_area' in room: kept_areas[rkey] = room['devices_area']
             opts = {k: room[k] for k in ('airplay_name', 'airplay_format') if room.get(k)}
             if opts: kept_airplay_opts[rkey] = opts
     for key, room in new_rooms:
@@ -179,13 +230,18 @@ def apply_rooms(config, wanted, library, source, listing, platforms, automatic=F
             kept.pop(key, None)
             kept_airplay.pop(key, None)
             kept_airplay_opts.pop(key, None)
-    if kept: config['room_icons'] = kept
-    else: config.pop('room_icons', None)
-    if kept_airplay: config['room_airplay'] = kept_airplay
-    else: config.pop('room_airplay', None)
-    if kept_airplay_opts: config['room_airplay_options'] = kept_airplay_opts
-    else: config.pop('room_airplay_options', None)
+            kept_areas.pop(key, None)
+    for field, values in (('room_icons', kept), ('room_airplay', kept_airplay),
+                          ('room_airplay_options', kept_airplay_opts), ('room_devices_area', kept_areas)):
+        if values: config[field] = values
+        else: config.pop(field, None)
     config['player_slots'] = {k: v for k, v in slots.items() if k.startswith(('media_player.', 'sonos:'))}
+    preferred = library = selection_key(library)
+    # Keep the existing preference without binding the active Music menu to
+    # an absent room. A new library must be one of the shown speakers.
+    if (source == 'sonos' and library and library.startswith('sonos:') and library not in keys
+            and library == preferred_library_key(config)):
+        library = None
     if library is not None and (library not in keys or not library.startswith(prefix)
                                 or (source == 'ha' and platforms.get(library, 'sonos') != 'sonos')):
         raise ConfigError(400, 'Choose a Sonos speaker that is shown on the controller for the library.')
@@ -200,9 +256,12 @@ def apply_rooms(config, wanted, library, source, listing, platforms, automatic=F
         for room in rooms + config['rooms']:
             if room.get('backend') == 'sonos': preferences[room_key(room)] = dict(room)
         if not automatic:
-            hidden = (set(settings.get('hidden', [])) | (set(listing) - keys)) - keys
+            # Discovery can outrun the editor. Only a previously shown room can
+            # become newly hidden, never a room that merely appeared in listing.
+            removed = {key for key in existing if key.startswith('sonos:')} - keys
+            hidden = (set(settings.get('hidden', [])) | removed) - keys
             settings['hidden'] = sorted(hidden)
-            if library: settings['library_id'] = library[len('sonos:'):]
+            if preferred: settings['library_id'] = preferred[len('sonos:'):]
             else: settings.pop('library_id', None)
 
 

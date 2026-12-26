@@ -10,14 +10,13 @@ import http.client
 import ipaddress
 import json
 from pathlib import Path
-import socket
 import subprocess
 import threading
 import time
 
 import pytest
 
-from tests.e2e.harness.bridge_proc import BridgeStack, free_port
+from tests.e2e.harness.bridge_proc import BridgeStack
 from tests.e2e.harness.soap_client import build_remote_packet, parse_remote_packet
 
 import controller_remote
@@ -265,6 +264,10 @@ def test_webui_browser_full_user_journey(tmp_path: Path):
             page = context.new_page()
             page.on('console', lambda m: console_errors.append(m.text) if m.type == 'error' else None)
             page.on('pageerror', lambda err: page_errors.append(str(err)))
+            # Radio fetches its language directory on opening the tab. Keep
+            # this browser journey independent of the live RadioTime service.
+            page.route('**/api/radio/language-options', lambda route: route.fulfill(
+                json={'languages': [{'id': 'l1', 'label': 'English'}]}))
 
             # 1. First-boot setup gate in real Chromium (submit via Enter / CR100 softkey).
             page.goto(base_url, wait_until='domcontentloaded')
@@ -325,6 +328,8 @@ def test_webui_browser_full_user_journey(tmp_path: Path):
                 page.wait_for_timeout(350)
                 view_text = page.locator('#view').inner_text()
                 assert view_text.strip(), f'Tab {tab} rendered empty view'
+                if tab == 'radio':
+                    page.locator('#view option[value="l1"]').wait_for(state='attached', timeout=5000)
 
             # 3. Verify legacy #home-assistant hash renders the Speaker Source view.
             page.goto(base_url + '/#home-assistant', wait_until='domcontentloaded')

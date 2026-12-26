@@ -220,7 +220,12 @@ class StalledClientTests(unittest.TestCase):
         self.assertTrue(proc.stdout.closed)
 
     def test_stalled_wav_releases_only_slot(self):
-        self.stall('wav', 0.15)
+        # Real-time silence alone can take the entire recovery deadline to
+        # fill loopback buffers. Send a burst once the WAV reader is attached.
+        self.feed.max_buffer_bytes = 1024 * 1024
+        response = self.stall('wav', 0.15)
+        self.assertEqual(response.read(44), cast_stream.wav_header())
+        self.feed.write(bytes(self.feed.max_buffer_bytes))
         self.assert_recovered()
 
     def test_stalled_mp3_reaps_encoder_and_releases_only_slot(self):

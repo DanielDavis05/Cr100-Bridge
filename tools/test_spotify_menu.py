@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 from urllib.parse import quote
 
@@ -220,6 +221,107 @@ class Menus(unittest.TestCase):
         self.settings['controller_menus'][MAC_A]['items'][0]['label']='Find music'
         self.assertNotEqual(a,version(IP_A));self.assertEqual(b,version(IP_B))
         self.folders.revision='2';self.assertNotEqual(b,version(IP_B))
+
+    def test_catalog_version_tracks_warm_aliases_eviction_and_cold_restart(self):
+        self.client.grant_id = lambda: 'same-account'
+
+        def revision():
+            update = self.dispatch(IP_B, 'getLastUpdate', {})
+            version = update.findtext('.//m:catalog', namespaces=NS)
+            self.assertEqual(version, update.findtext('.//m:favorites', namespaces=NS))
+            self.assertTrue(0 < int(version) <= 2147483647)
+            return version
+
+        args = {'id': 'tracks', 'term': 'song'}
+        descriptor, warm = self.service.descriptor(), revision()
+        alias = self.first_id(self.dispatch(IP_B, 'search', args))
+        self.assertEqual(self.service.resolve_playback(self.uri(alias), controller_ip=IP_B), (TRACK_URI, 'music'))
+        self.assertEqual(revision(), warm)
+
+        self.service.close()
+        self.service = SpotifyService('127.0.0.1', self.service.port, self.client, menu_settings=self.settings,
+                                      controller_resolver=self.service.controller_resolver,
+                                      folder_provider=Folders(), log=self.logs.append)
+        self.assertEqual(self.service.descriptor(), descriptor)
+        cold = revision()
+        self.assertNotEqual(warm, cold)
+        with self.assertRaisesRegex(ValueError, 'Refresh Spotify'):
+            self.service.resolve_playback(self.uri(alias), controller_ip=IP_B)
+
+        with patch('spotify_service.SCOPED_CONTEXT_LIMIT', 2):
+            self.assertEqual(self.first_id(self.dispatch(IP_B, 'search', args)), alias)
+            self.assertEqual(revision(), cold)
+            self.client.responses['/search'] = {'tracks': {'items': [item(ident='2' * 22)]}}
+            self.dispatch(IP_B, 'search', dict(args, term='different'))
+            self.assertNotEqual(revision(), cold)
+            with self.assertRaisesRegex(ValueError, 'Refresh Spotify'):
+                self.service.resolve_playback(self.uri(alias), controller_ip=IP_B)
+
+    def test_prepared_playback_rechecks_issued_route_caller_and_grant(self):
+        args = {'id': 'tracks', 'term': 'song'}
+        alias = self.first_id(self.dispatch(IP_B, 'search', args))
+        self.assertEqual(alias, self.first_id(self.dispatch(IP_A, 'search', args)))
+        uri = self.uri(alias)
+        result, check = self.service.prepare_playback(uri, controller_ip=IP_B)
+        self.assertEqual(result, (TRACK_URI, 'music'))
+        check()
+        with patch.object(self.service, 'controller_resolver', return_value=MAC_A), self.assertRaises(ValueError):
+            check()
+        self.settings['controller_menus'][MAC_B]['items'][0]['locked'] = True
+        with self.assertRaises(FeatureLocked):
+            check()
+        self.settings['controller_menus'][MAC_B]['items'][0]['locked'] = False
+        self.service.invalidate_catalog()
+        with self.assertRaises(ValueError):
+            check()
+        _, check = self.service.prepare_playback(uri, controller_ip=IP_B)
+        self.service.issued_contexts.clear()
+        with self.assertRaises(ValueError):
+            check()
+        self.dispatch(IP_B, 'search', args)
+        _, check = self.service.prepare_playback(uri, controller_ip=IP_B)
+        self.client.grant_id = lambda: 'new-login'
+        with self.assertRaises(ValueError):
+            check()
+        self.assertFalse(self.service.issued_contexts or self.service.search_continuations)
+
+    def test_search_continuation_follows_controller_but_is_independent_of_its_preview(self):
+        args = {'id': 'tracks', 'term': 'song', 'count': 1}
+        rows = [item(), item(ident='2' * 22)]
+        self.client.responses['/search'] = {'tracks': {'items': rows}}
+        first = self.first_id(self.dispatch(IP_B, 'search', args))
+        self.client.responses['/search'] = {'tracks': {'items': rows[::-1]}}
+        with patch('spotify_service.time.monotonic', return_value=10 ** 12):
+            with self.service.request_context('127.0.0.1', preview=MAC_B):
+                preview_first = self.first_id(result(self.service, 'search', args))
+                preview_next = self.first_id(result(self.service, 'search', dict(args, index=1)))
+            self.assertNotEqual(first, preview_first)
+            self.assertEqual(first, preview_next)
+            with self.assertRaises(ValueError):
+                self.service.resolve_playback(self.uri(preview_first), controller_ip=IP_B)
+            with patch.object(self.service, 'controller_resolver', return_value=MAC_B):
+                real_next = self.first_id(self.dispatch('192.0.2.3', 'search', dict(args, index=1)))
+            self.assertEqual(real_next, preview_first)
+        self.assertEqual(len(self.client.calls), 2)
+
+    def test_prepared_folder_playback_does_not_walk_the_tree_again(self):
+        self.add_pin(MAC_B)
+        nested = self.first_id(self.dispatch(IP_B, 'getMetadata', {'id': scoped_id('entry_pin', 'folder:outer')}))
+        playlist = self.first_id(self.dispatch(IP_B, 'getMetadata', {'id': nested}))
+        track = self.first_id(self.dispatch(IP_B, 'getMetadata', {'id': playlist}))
+        before = list(self.client.calls)
+        with patch.object(self.folders, 'find', side_effect=AssertionError('unexpected tree walk')), \
+                patch.object(self.service, '_resolve_scope', wraps=self.service._resolve_scope) as resolve:
+            metadata = didl('00030000' + quote(track, safe=''), res=self.uri(track))
+            selection, check = self.service.prepare_playback(self.uri(track), metadata, controller_ip=IP_B)
+            self.assertEqual(selection, (TRACK_URI, 'music'))
+            check()
+            check()
+            self.folders.revision = '2'
+            with self.assertRaises(ValueError):
+                check()
+            resolve.assert_called_once_with(track)
+        self.assertEqual(self.client.calls, before)
 
     def test_request_context_is_thread_local(self):
         barrier=threading.Barrier(2)

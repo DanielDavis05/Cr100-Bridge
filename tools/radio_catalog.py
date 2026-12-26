@@ -14,11 +14,53 @@ import json
 import re
 import threading
 from zoneinfo import ZoneInfo
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 from radio_store import RadioStore, DEFAULT_SETTINGS
 from radiotime import (RadioTimeClient, RadioTimeError, merge_metadata,
                        outlines, unavailable_url)
+
+RADIO_URI = 'x-rincon-mp3radio://bridge-radio/'
+RADIO_SERVICE_ID = 254
+_RADIO_SCHEMES = ('x-sonosapi-stream', 'x-sonosapi-radio', 'x-sonos-http',
+                  'x-sonosapi-show', 'x-sonosapi-rtrecent')
+
+
+def radio_uri(item_id):
+    return RADIO_URI + quote(item_id, safe='')
+
+
+def guide_identity(identity):
+    if re.fullmatch(r'[spt]\d+', identity):
+        return {'s': 'station:', 'p': 'show:', 't': 'episode:'}[identity[0]] + identity
+    return identity
+
+
+def native_identity(value):
+    # The firmware prepends service flags to favorite resources and menu IDs.
+    identity = unquote(re.sub(r'^[FS]?[0-9a-fA-F]{8}', '', value))
+    return guide_identity(identity.removesuffix(':browse').removesuffix(':favorite'))
+
+
+def radio_id(uri, *, native=False):
+    """Parse transport and favorite resources. Only native writes can omit sid."""
+    uri = str(uri or '')
+    for prefix in (RADIO_URI, 'x-cr100-radio:'):
+        if uri.startswith(prefix):
+            identity = unquote(uri[len(prefix):].partition('?')[0].partition('#')[0])
+            return guide_identity(identity) or None
+    if uri.partition(':')[0] not in _RADIO_SCHEMES:
+        return None
+    parsed = urlsplit(uri)
+    sid = parse_qs(parsed.query, keep_blank_values=True).get('sid')
+    if sid != [str(RADIO_SERVICE_ID)] and not (native and sid is None):
+        return None
+    identity = native_identity(parsed.path)
+    if parsed.scheme == 'x-sonos-http':
+        identity = guide_identity(identity.removesuffix('.mp3'))
+    if re.fullmatch(r'(?:station:s\d+|show:p\d+|episode:t\d+|custom:[\w-]+)', identity):
+        return identity
+    return None
 
 
 @dataclasses.dataclass
@@ -67,6 +109,7 @@ class CatalogPage:
     title: str = ''
     object_id: str = '0'
     start: int = 0
+    update_id: int = 0
 
     def __iter__(self):
         return iter(self.items)
@@ -109,17 +152,31 @@ def _guide(identity):
 def _clean_identity(identity):
     if not isinstance(identity, str):
         raise ValueError('Radio identity must be text')
-    if identity.startswith('x-cr100-radio:'):
-        from urllib.parse import unquote
-        identity = unquote(identity[len('x-cr100-radio:'):])
-    if re.fullmatch(r'[spt]\d+', identity):
-        identity = {'s': 'station', 'p': 'show', 't': 'episode'}[identity[0]] + ':' + identity
-    return identity
+    return radio_id(identity) or guide_identity(identity)
 
 
 def _item_from_dict(data):
     fields = {field.name for field in dataclasses.fields(RadioItem)}
     return RadioItem(**{key: copy.deepcopy(value) for key, value in data.items() if key in fields})
+
+
+def _saved_item(state, identity):
+    sources = ('favorites', 'history') if state['settings']['history'] else ('favorites',)
+    for key in sources:
+        for row in state[key]:
+            if row['id'] == identity:
+                return _item_from_dict(row)
+    return None
+
+
+@dataclasses.dataclass
+class _Directory:
+    """A request writes only to the directory it started reading."""
+    revision: int
+    items: collections.OrderedDict = dataclasses.field(default_factory=collections.OrderedDict)
+    views: collections.OrderedDict = dataclasses.field(default_factory=collections.OrderedDict)
+    cursor_chains: collections.OrderedDict = dataclasses.field(default_factory=collections.OrderedDict)
+    language_labels: dict = dataclasses.field(default_factory=dict)
 
 
 class RadioCatalog:
@@ -130,41 +187,37 @@ class RadioCatalog:
         self.zip_resolver = zip_resolver or self.client.zip_location
         self.timezone = timezone
         self.lock = threading.RLock()
-        self._items = collections.OrderedDict()
-        self._views = collections.OrderedDict()
-        self._cursor_chains = collections.OrderedDict()
-        self._language_labels = {}
-        self._directory_revision = self.store.snapshot()['radio_directory_update_id']
+        self._directory = _Directory(self.store.snapshot()['radio_cache_update_id'])
 
     def _sync_revision(self, state=None):
         state = state or self.store.snapshot()
-        revision = state['radio_directory_update_id']
-        clear = False
+        revision = state['radio_cache_update_id']
         with self.lock:
-            if revision != self._directory_revision:
-                self._directory_revision = revision
-                self._views.clear()
-                self._cursor_chains.clear()
-                clear = True
-        if clear:
-            self.client.clear_cache()
-        return state
+            if revision > self._directory.revision:
+                self.client.clear_cache()
+                self._directory = _Directory(revision)
+            # A delayed local snapshot must not roll the current revision back.
+            directory = self._directory if revision == self._directory.revision else _Directory(revision)
+        return state, directory
 
-    def _register(self, item):
+    def _register(self, item, directory=None, *, complete=False):
         with self.lock:
-            old = self._items.get(item.id)
-            if old:
-                metadata = dict(old.metadata)
-                metadata.update(item.metadata)
-                item.metadata = metadata
-            self._items[item.id] = copy.deepcopy(item)
-            self._items.move_to_end(item.id)
-            while len(self._items) > 20000:
-                self._items.popitem(last=False)
+            items = (directory or self._directory).items
+            old = items.get(item.id)
+            if old and not complete:
+                if item.kind == 'station':
+                    item.metadata = merge_metadata(old.metadata, item.metadata)
+                else:
+                    item.metadata = {**old.metadata, **item.metadata}
+            items[item.id] = copy.deepcopy(item)
+            items.move_to_end(item.id)
+            while len(items) > 20000:
+                items.popitem(last=False)
         return item
 
-    def root(self):
-        settings = self.store.settings()
+    def root(self, state=None):
+        state, directory = self._sync_revision(state)
+        settings = state['settings']
         location = settings.get('location') or {}
         local_title = 'Local Radio'
         label = location.get('label') or location.get('name') or location.get('city')
@@ -176,10 +229,10 @@ class RadioCatalog:
         if settings.get('show_language'):
             ids.append('language')
         ids.append('settings')
-        return [self._register(RadioItem(identity, local_title if identity == 'local' else ROOT_TITLES[identity], 'folder'))
+        return [self._register(RadioItem(identity, local_title if identity == 'local' else ROOT_TITLES[identity], 'folder'), directory)
                 for identity in ids]
 
-    def _folder(self, url, title, metadata=None, section=None, chain=None, event=None):
+    def _folder(self, url, title, metadata=None, section=None, chain=None, event=None, *, directory=None):
         payload = {'url': self.client.url(url)}
         if section is not None:
             payload['section'] = section
@@ -188,9 +241,9 @@ class RadioCatalog:
         if event is not None:
             payload['event'] = event
         return self._register(RadioItem('radio:' + _encoded(payload), title, 'folder',
-                                       url=payload['url'], metadata=copy.deepcopy(metadata or {})))
+                                       url=payload['url'], metadata=copy.deepcopy(metadata or {})), directory)
 
-    def _row(self, row, parent_url, index, section=(), chain=None):
+    def _row(self, row, parent_url, index, section, chain, directory):
         title = str(row.get('text') or row.get('name') or row.get('title') or '')
         target = row.get('URL') or row.get('url') or ''
         guide = str(row.get('guide_id') or '')
@@ -211,10 +264,10 @@ class RadioCatalog:
         metadata = copy.deepcopy(row)
         if row.get('children') is not None:
             metadata.pop('children', None)
-            return self._folder(parent_url, title, metadata, list(section) + [index])
+            return self._folder(parent_url, title, metadata, list(section) + [index], directory=directory)
         if row.get('type') == 'text':
             return self._register(RadioItem('message:' + _encoded({'url': parent_url, 'index': index, 'section': section}),
-                                           title, 'message', description=str(row.get('subtext') or ''), metadata=metadata)) if title else None
+                                           title, 'message', description=str(row.get('subtext') or ''), metadata=metadata), directory) if title else None
         if re.fullmatch(r'[spt]\d+', guide):
             kind = {'s': 'station', 'p': 'show', 't': 'episode'}[guide[0]]
             metadata['guide_id'] = guide
@@ -229,7 +282,7 @@ class RadioCatalog:
             return self._register(RadioItem(kind + ':' + guide, title, kind, url=target, image=image,
                                            description=str(row.get('subtext') or row.get('description') or ''),
                                            artist=str(row.get('current_artist') or ''),
-                                           album=str(row.get('current_album') or ''), duration=duration, metadata=metadata))
+                                           album=str(row.get('current_album') or ''), duration=duration, metadata=metadata), directory)
         if row.get('type') == 'link' and target:
             if urlsplit(target).hostname != 'opml.radiotime.com':
                 return None
@@ -237,32 +290,32 @@ class RadioCatalog:
                 metadata['cursor'] = True
                 target = self.client.url(target)
                 with self.lock:
-                    state = self._cursor_chains.get(chain or parent_url)
+                    state = directory.cursor_chains.get(chain or parent_url)
                     if target == parent_url or state and target in state['urls']:
                         self.log({'event': 'radio-cursor-loop', 'url': target})
                         return None
-                return self._folder(target, title, metadata, chain=chain or parent_url)
-            return self._folder(target, title, metadata)
+                return self._folder(target, title, metadata, chain=chain or parent_url, directory=directory)
+            return self._folder(target, title, metadata, directory=directory)
         # Nonstation artist profiles still browse through real provider links.
         if row.get('type') == 'text' or not target:
             return self._register(RadioItem('message:' + _encoded({'url': parent_url, 'index': index, 'section': section}),
-                                           title, 'message', description=str(row.get('subtext') or ''), metadata=metadata))
+                                           title, 'message', description=str(row.get('subtext') or ''), metadata=metadata), directory)
         return None
 
-    def _convert(self, response, section=None, flatten_stations=True, chain=None):
+    def _convert(self, response, section=None, flatten_stations=True, chain=None, *, directory):
         chain_id = chain or response.url + ('#section=' + json.dumps(section) if section else '')
         with self.lock:
             # A newly fetched first view starts a fresh chain. Section folders
             # have their own chain, so opening Shows cannot erase the station
             # IDs already seen before following More Stations.
-            previous = self._cursor_chains.get(chain_id) if chain else None
+            previous = directory.cursor_chains.get(chain_id) if chain else None
             previous_ids = set(previous['ids']) if previous and chain else set()
             if previous is None:
-                previous = self._cursor_chains[chain_id] = {'ids': set(), 'urls': set()}
+                previous = directory.cursor_chains[chain_id] = {'ids': set(), 'urls': set()}
             previous['urls'].add(response.url)
-            self._cursor_chains.move_to_end(chain_id)
-            while len(self._cursor_chains) > 512:
-                self._cursor_chains.popitem(last=False)
+            directory.cursor_chains.move_to_end(chain_id)
+            while len(directory.cursor_chains) > 512:
+                directory.cursor_chains.popitem(last=False)
         rows = response.body
         path = []
         for index in section or []:
@@ -282,12 +335,12 @@ class RadioCatalog:
                 and re.fullmatch(r's\d+', str(child.get('guide_id'))) for child in children)
             if flatten_stations and children is not None and (row.get('key') == 'stations' or airing_group):
                 for child_index, child in enumerate(row['children']):
-                    item = self._row(child, response.url, child_index, tuple(path + [index]), chain_id)
+                    item = self._row(child, response.url, child_index, tuple(path + [index]), chain_id, directory)
                     if item and item.id not in seen and item.id not in previous_ids:
                         seen.add(item.id)
                         result.append(item)
                 continue
-            item = self._row(row, response.url, index, tuple(path), chain_id)
+            item = self._row(row, response.url, index, tuple(path), chain_id, directory)
             if item and item.id not in seen and item.id not in previous_ids:
                 seen.add(item.id)
                 result.append(item)
@@ -333,6 +386,7 @@ class RadioCatalog:
         return params
 
     def language_choices(self):
+        _, directory = self._sync_revision()
         response = self.client.browse(c='lang', locale='en-US')
         result, seen = [], set()
         for row in response.body:
@@ -343,7 +397,7 @@ class RadioCatalog:
                 result.append({'id': guide, 'label': label})
         if result:
             with self.lock:
-                self._language_labels.update({choice['id']: choice['label'] for choice in result})
+                directory.language_labels.update({choice['id']: choice['label'] for choice in result})
         return sorted(result, key=lambda choice: choice['label'].casefold())
 
     def validate_language(self, identity):
@@ -361,36 +415,37 @@ class RadioCatalog:
                                      any(not isinstance(value, str) or not re.fullmatch(r'r\d+', value) for value in ancestors)):
             raise ValueError('Invalid location navigation history')
         ancestors = set(ancestors or [])
+        self._sync_revision()
         response = self.client.browse(id=region_id)
         choices, seen = [], set()
         has_stations = False
         for row in outlines(response.body):
-            if row.get('guide_id', '').startswith('s') or row.get('item') == 'station':
+            if re.fullmatch(r's\d+', str(row.get('guide_id') or '')) or row.get('item') == 'station':
                 has_stations = True
-            if row.get('type') != 'link' or not row.get('URL'):
+            if row.get('type') != 'link':
                 continue
-            query = dict(parse_qsl(urlsplit(row['URL']).query))
-            identity = query.get('id', '')
+            query = dict(parse_qsl(urlsplit(row.get('URL') or '').query))
+            identity = query.get('id') or str(row.get('guide_id') or '')
             if (not re.fullmatch(r'r\d+', identity) or identity == region_id or identity in ancestors
                     or query.get('filter') or query.get('pivot') or query.get('offset')
                     or row.get('key') in ('localCountry', 'parent', 'pivotLocation')):
                 continue
             if identity not in seen:
                 seen.add(identity)
-                choices.append({'id': identity, 'label': row.get('text') or identity})
+                choices.append({'id': identity, 'label': str(row.get('text') or row.get('name') or identity)})
         choices.sort(key=lambda choice: choice['label'].casefold())
-        return {'id': region_id, 'title': response.head.get('title', 'Location'),
+        return {'id': region_id, 'title': (getattr(response, 'head', None) or {}).get('title', 'Location'),
                 'locations': choices, 'selectable': region_id != 'r0' and not choices and has_stations}
 
-    def _remote(self, object_id):
+    def _remote(self, object_id, directory):
         if object_id.startswith('station-info:'):
             identity = object_id[len('station-info:'):]
             item = self.metadata(identity)
             if item.kind == 'custom':
                 return [self._register(RadioItem('message:' + _encoded({'custom': identity}),
-                                                item.description or 'Custom station; no provider schedule', 'message'))]
+                                                item.description or 'Custom station; no provider schedule', 'message'), directory)]
             response = self.client.options(_guide(identity))
-            return [self._folder(row['URL'], row.get('text', row['key']), row)
+            return [self._folder(row['URL'], row.get('text', row['key']), row, directory=directory)
                     for row in outlines(response.body)
                     if row.get('key') in ('nowplaying', 'schedule', 'related') and row.get('URL')]
         if object_id in ROOT_REMOTE:
@@ -398,7 +453,7 @@ class RadioCatalog:
             if object_id != 'language':
                 params.update(self._browse_params())
             response = self.client.browse(**params)
-            items = self._convert(response)
+            items = self._convert(response, directory=directory)
             if object_id in ('music', 'talk', 'sports'):
                 # These are taxonomy links; station/editorial collection contents
                 # retain their provider ordering when opened.
@@ -412,13 +467,13 @@ class RadioCatalog:
                 response = self.client.browse(id=location.get('region_id') or location['id'], **self._browse_params())
             else:
                 response = self.client.local(**self._browse_params())
-            items = self._convert(response, flatten_stations=False)
+            items = self._convert(response, flatten_stations=False, directory=directory)
             return items
         if object_id.startswith('show:'):
             item = self.metadata(object_id)
             url = item.url or self.client.url('Tune.ashx', dict(c='pbrowse', id=_guide(object_id)))
             response = self.client.request(url)
-            return self._convert(response)
+            return self._convert(response, directory=directory)
         if object_id.startswith('radio:'):
             payload = _decoded(object_id[6:])
             if not isinstance(payload, dict) or not isinstance(payload.get('url'), str):
@@ -435,11 +490,11 @@ class RadioCatalog:
             settings = self.store.settings()
             response = self.client.request(url)
             if query.get('c') == 'schedule':
-                return self._schedule_items(response)
+                return self._schedule_items(response, directory)
             if (query.get('id', '').startswith(('g', 'c')) and not query.get('filter') and not query.get('pivot')
                     and not payload.get('section') and settings['station_order'] == 'popular'):
                 response = self._popular_response(response)
-            items = self._convert(response, payload.get('section'), chain=payload.get('chain'))
+            items = self._convert(response, payload.get('section'), chain=payload.get('chain'), directory=directory)
             if query.get('pivot') == 'name' and not query.get('filter'):
                 station_buckets = {item.title for item in items
                                    if dict(parse_qsl(urlsplit(item.url).query)).get('filter', '').startswith('s:')}
@@ -450,7 +505,7 @@ class RadioCatalog:
             # Local broadcast sections preserve frequency ordering; this works
             # on both '88.5 | Name' and older 'Name 88.5' labels.
             with self.lock:
-                registered = self._items.get(object_id)
+                registered = directory.items.get(object_id)
             if registered and registered.title in ('FM', 'AM'):
                 def frequency(item):
                     match = re.search(r'\d+(?:\.\d+)?', item.title)
@@ -463,34 +518,50 @@ class RadioCatalog:
                 supplied = {item.metadata.get('key') for item in items}
                 if settings['station_order'] == 'name' and not query.get('filter'):
                     response = self.client.request(url, dict(pivot='name', filter='s'))
-                    return self._convert(response)
+                    return self._convert(response, directory=directory)
                 # Only expose axes the API actually advertised in this response.
                 # Original raw section wrappers can contain those links.
                 for row in outlines(response.body):
                     key = row.get('key', '')
                     if key in ('popular', 'pivotLocation', 'pivotName') and row.get('URL') and key not in supplied:
-                        extras.append(self._folder(row['URL'], row.get('text', ''), row))
+                        extras.append(self._folder(row['URL'], row.get('text', ''), row, directory=directory))
                         supplied.add(key)
                 items += extras
             return items
         raise RadioTimeError('No such Radio folder', 'id', 404)
 
-    def children(self, object_id='0'):
-        state = self._sync_revision()
+    @staticmethod
+    def saved_items(state, object_id):
+        if object_id == 'recent':
+            rows = state['history'] if state['settings']['history'] else []
+        else:
+            kinds = ('show',) if object_id == 'favorites:shows' else ('station', 'custom')
+            rows = [row for row in state['favorites'] if row['kind'] in kinds]
+        # A saved alias and a historical profile belong to the local list, not
+        # the live directory entry used to resolve a stream.
+        return [_item_from_dict(item) for item in rows]
+
+    @staticmethod
+    def update_id(state, object_id):
+        if object_id in ('favorites:stations', 'favorites:shows'):
+            return state['radio_favorites_update_id']
+        if object_id in ('recent', 'continue'):
+            return state['radio_directory_update_id']
+        return state['radio_directory_update_id'] + state['radio_favorites_update_id']
+
+    def children(self, object_id='0', *, state=None):
+        state, directory = self._sync_revision(state)
         object_id = _clean_identity(object_id)
         if object_id == '0':
-            return self.root()
+            return self.root(state)
         if object_id == 'favorites':
-            return [self._register(RadioItem(identity, ROOT_TITLES[identity], 'folder'))
+            return [self._register(RadioItem(identity, ROOT_TITLES[identity], 'folder'), directory)
                     for identity in ('favorites:stations', 'favorites:shows', 'recent', 'continue')]
-        if object_id.startswith('favorites:'):
-            kind = 'show' if object_id == 'favorites:shows' else 'station'
-            return [self._register(_item_from_dict(item)) for item in self.store.favorites(kind)]
-        if object_id == 'recent':
-            return [self._register(_item_from_dict(item)) for item in self.store.history()]
+        if object_id in ('favorites:stations', 'favorites:shows', 'recent'):
+            return self.saved_items(state, object_id)
         if object_id == 'continue':
-            marks = self.store.snapshot()['bookmarks'] if self.store.settings()['episode_resume'] else {}
-            history = {item['id']: item for item in self.store.history()}
+            marks = state['bookmarks'] if state['settings']['episode_resume'] else {}
+            history = {item['id']: item for item in state['history']} if state['settings']['history'] else {}
             result = []
             for identity, mark in sorted(marks.items(), key=lambda pair: pair[1].get('updated_at', 0), reverse=True):
                 if mark.get('position', 0) <= 0 or mark.get('duration') and mark['position'] >= mark['duration']:
@@ -498,7 +569,7 @@ class RadioCatalog:
                 try:
                     item = _item_from_dict(history[identity]) if identity in history else self.metadata(identity)
                     item.metadata['bookmark'] = mark
-                    result.append(self._register(item))
+                    result.append(item)
                 except RadioTimeError:
                     continue
             return result
@@ -510,12 +581,12 @@ class RadioCatalog:
             return [self._register(RadioItem('search-recent:' + _encoded(query), query, 'action',
                                             metadata={'action': 'repeat_search', 'query': query,
                                                       'search_type': object_id.split(':', 1)[1]}))
-                    for query in self.store.searches()]
+                    for query in state['searches'] if state['settings']['history']]
         if object_id == 'settings':
             return self.settings_items()
         if object_id == 'station-info':
             result, seen = [], set()
-            for saved in self.store.favorites('stations') + self.store.history():
+            for saved in state['favorites'] + (state['history'] if state['settings']['history'] else []):
                 if saved.get('kind') not in ('station', 'custom') or saved['id'] in seen:
                     continue
                 seen.add(saved['id'])
@@ -524,38 +595,39 @@ class RadioCatalog:
             return result
         if object_id.startswith('settings:'):
             return self.settings_choices(object_id.split(':', 1)[1])
-        signature = json.dumps((state['settings'], state['radio_directory_update_id']), sort_keys=True)
-        cache_key = (object_id, signature)
+        cache_key = object_id
         with self.lock:
-            found = self._views.get(cache_key)
+            found = directory.views.get(cache_key)
             if found is not None:
-                self._views.move_to_end(cache_key)
+                directory.views.move_to_end(cache_key)
                 return copy.deepcopy(found)
-        items = self._remote(object_id)
+        items = self._remote(object_id, directory)
         with self.lock:
-            self._views[cache_key] = copy.deepcopy(items)
-            while len(self._views) > 512:
-                self._views.popitem(last=False)
+            directory.views[cache_key] = copy.deepcopy(items)
+            while len(directory.views) > 512:
+                directory.views.popitem(last=False)
         return items
 
     def browse(self, object_id='0', start=0, count=100):
         if type(start) is not int or type(count) is not int or start < 0 or count < 0:
             raise ValueError('Invalid Radio page range')
-        items = self.children(object_id)
+        state, directory = self._sync_revision()
+        items = self.children(object_id, state=state)
         title = ROOT_TITLES.get(object_id, '')
         if not title:
             with self.lock:
-                item = self._items.get(object_id)
+                item = directory.items.get(object_id)
             title = item.title if item else ''
-        return CatalogPage(items[start:start + min(count or 100, 100)], len(items), title, object_id, start)
+        return CatalogPage(items[start:start + min(count or 100, 100)], len(items), title, object_id, start,
+                           self.update_id(state, object_id))
 
     def search(self, query, kind='stations', start=0, count=100):
-        self._sync_revision()
+        _, directory = self._sync_revision()
         kind = {'station': 'stations', 'show': 'shows', 'host': 'hosts'}.get(kind, kind)
         if kind not in ('stations', 'shows', 'hosts'):
             raise ValueError('Unknown Radio search type')
         response = self.client.search(query, kind, **self._browse_params())
-        items = self._convert(response)
+        items = self._convert(response, directory=directory)
         allowed = ('station',) if kind == 'stations' else ('show',)
         items = [item for item in items if item.kind in allowed]
         self.store.add_search(query)
@@ -587,19 +659,19 @@ class RadioCatalog:
                            str(response.head.get('title', 'Search Results')), 'search:' + kind, start)
 
     def metadata(self, identity):
-        self._sync_revision()
+        state, directory = self._sync_revision()
         identity = _clean_identity(identity)
         if identity in ROOT_TITLES:
             if identity == 'local':
                 return next(item for item in self.root() if item.id == 'local')
             return RadioItem(identity, ROOT_TITLES[identity], 'folder')
         if identity.startswith('custom:'):
-            item = self.store.custom(identity)
+            item = next((row for row in state['custom_stations'] if row['id'] == identity), None)
             if not item:
                 raise RadioTimeError('Custom station no longer exists', 'id', 404)
-            return self._register(_item_from_dict(item))
+            return _item_from_dict(item)
         with self.lock:
-            existing = copy.deepcopy(self._items.get(identity))
+            existing = copy.deepcopy(directory.items.get(identity))
         if re.fullmatch(r'(?:station:s\d+|show:p\d+|episode:t\d+)', identity):
             try:
                 response = self.client.describe(_guide(identity))
@@ -607,19 +679,16 @@ class RadioCatalog:
                 # Offline directory access must not make saved favorites or
                 # their native hover metadata disappear. Playback resolution
                 # still reports its own network failure honestly.
-                saved = next((row for row in self.store.favorites() + self.store.history() if row['id'] == identity), None)
-                if existing or saved:
-                    item = existing or _item_from_dict(saved)
+                item = existing or _saved_item(state, identity)
+                if item:
                     item.metadata['profile_stale'] = True
-                    return self._register(item)
+                    return item
                 raise
             profile = next((row for row in response.body if row.get('element') in ('station', 'show', 'topic')), None)
             if profile is None:
-                if existing:
-                    return existing
-                saved = next((row for row in self.store.favorites() + self.store.history() if row['id'] == identity), None)
-                if saved:
-                    return self._register(_item_from_dict(saved))
+                item = existing or _saved_item(state, identity)
+                if item:
+                    return item
                 raise RadioTimeError('Radio item is no longer available', 'id', 404)
             kind = identity.split(':', 1)[0]
             metadata = merge_metadata(existing.metadata if existing else {}, profile)
@@ -633,9 +702,9 @@ class RadioCatalog:
                 item = RadioItem(identity, '', kind, metadata=metadata)
             item.title = str(profile.get('name') or profile.get('title') or item.title or _guide(identity))
             item.description = str(profile.get('description') or item.description)
-            item.image = str(metadata.get('artwork') or item.image)
-            item.artist = str(metadata.get('song_artist') or item.artist)
-            item.album = str(metadata.get('song_album') or item.album)
+            item.image = str(metadata.get('artwork') or ('' if kind == 'station' else item.image))
+            item.artist = str(metadata.get('song_artist') or ('' if kind == 'station' else item.artist))
+            item.album = str(metadata.get('song_album') or ('' if kind == 'station' else item.album))
             if kind == 'show' and not item.url:
                 item.url = self.client.url('Tune.ashx', dict(c='pbrowse', id=_guide(identity)))
             if kind == 'episode':
@@ -643,12 +712,12 @@ class RadioCatalog:
                     item.duration = int(float(profile.get('duration') or item.duration or 0))
                 except (ValueError, TypeError):
                     pass
-            return self._register(item)
+            return self._register(item, directory, complete=True)
         if existing:
             return existing
         if identity.startswith('radio:'):
             payload = _decoded(identity[6:])
-            return self._register(RadioItem(identity, 'Radio', 'folder', url=self.client.url(payload['url'])))
+            return self._register(RadioItem(identity, 'Radio', 'folder', url=self.client.url(payload['url'])), directory)
         raise RadioTimeError('Unknown Radio item', 'id', 404)
 
     def resolve(self, identity, formats=None):
@@ -708,14 +777,14 @@ class RadioCatalog:
                     display = 'Controller Language'
                 else:
                     with self.lock:
-                        cached = self._language_labels.get(value)
+                        cached = self._directory.language_labels.get(value)
                     if not cached and isinstance(value, str) and re.fullmatch(r'l\d+', value):
                         try:
                             self.language_choices()
                         except RadioTimeError:
                             pass
                         with self.lock:
-                            cached = self._language_labels.get(value)
+                            cached = self._directory.language_labels.get(value)
                     display = cached or value
             else:
                 display = labels.get(key, {}).get(value, value)
@@ -793,11 +862,11 @@ class RadioCatalog:
         raise ValueError('Unknown Radio action')
 
     def schedule(self, identity, **params):
-        self._sync_revision()
+        _, directory = self._sync_revision()
         response = self.client.schedule(_guide(_clean_identity(identity)), **params)
-        return self._schedule_items(response)
+        return self._schedule_items(response, directory)
 
-    def _schedule_items(self, response):
+    def _schedule_items(self, response, directory):
         """Local labels and unique airings; each folder opens real show options."""
         zone = self.timezone() if callable(self.timezone) else self.timezone
         zone = ZoneInfo(zone or 'UTC')
@@ -825,18 +894,18 @@ class RadioCatalog:
             if start_utc:
                 metadata['start_utc'] = start_utc
             result.append(self._folder(target, title, metadata,
-                                       event={'start_utc': start_utc or row.get('start'), 'index': index}))
+                                       event={'start_utc': start_utc or row.get('start'), 'index': index}, directory=directory))
         return result
 
     def options(self, identity):
-        self._sync_revision()
+        _, directory = self._sync_revision()
         response = self.client.options(_guide(_clean_identity(identity)))
-        return self._convert(response)
+        return self._convert(response, directory=directory)
 
     def clear_cache(self):
+        state = self.store.snapshot()
         with self.lock:
-            self._views.clear()
-            self._cursor_chains.clear()
-        self.client.clear_cache()
+            self.client.clear_cache()
+            self._directory = _Directory(max(state['radio_cache_update_id'], self._directory.revision))
 
     new_session = clear_cache

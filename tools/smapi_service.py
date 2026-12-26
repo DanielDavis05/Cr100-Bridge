@@ -6,11 +6,16 @@ here so adding a service does not copy the diagnostic server implementation.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import contextmanager
+import hashlib
 import html
+import io
 import ipaddress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import re
+import secrets
 import threading
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
@@ -21,6 +26,8 @@ SERVICE_TYPE_SUFFIX = 7
 LIST_VERSION = '2'
 ACCOUNT_NAME = 'bridge'
 MAX_REQUEST_BYTES = 1 << 20
+ART_BYTES = 4 * 1024 * 1024
+ART_PIXELS = 16_000_000
 _NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]*\Z')
 # The web UI's controller preview browses as a named controller. Only the bridge itself
 # may ask for that, and only for read-only browse calls.
@@ -33,9 +40,54 @@ def text(value):
     return html.escape(str(value), quote=False)
 
 
+def artwork_jpeg(data):
+    """Convert a provider's bounded image response to a CR100 baseline JPEG."""
+    from PIL import Image
+    if len(data) > ART_BYTES:
+        raise ValueError('Image too large')
+    try:
+        with Image.open(io.BytesIO(data)) as picture:
+            if picture.width * picture.height > ART_PIXELS:
+                raise ValueError('Image dimensions too large')
+            picture.thumbnail((200, 200))
+            output = io.BytesIO()
+            picture.convert('RGB').save(output, 'JPEG', quality=85, progressive=False)
+            return output.getvalue()
+    except Image.DecompressionBombError:
+        raise ValueError('Image dimensions too large') from None
+
+
 def collection(item_id, title, item_type='container', children=(), can_play=False, artist=''):
     return {'id': item_id, 'itemType': item_type, 'title': title, 'canPlay': can_play,
             'canEnumerate': True, 'artist': artist, 'children': list(children)}
+
+
+class IssuedItems(OrderedDict):
+    """Bound item IDs and their advertised lifetime under the provider's lock."""
+
+    def __init__(self):
+        super().__init__()
+        self.epoch = secrets.token_hex(16)
+        self.evictions = 0
+
+    def remember(self, key, value, limit):
+        self[key] = value
+        self.move_to_end(key)
+        while len(self) > limit:
+            self.popitem(last=False)
+            self.evictions += 1
+
+    def clear(self):
+        super().clear()
+        self.epoch = secrets.token_hex(16)
+        self.evictions = 0
+
+    def revision(self, *context):
+        # Discovery identifies the listener. getLastUpdate identifies its
+        # in-memory mappings, including a cold start on exactly the same port.
+        data = json.dumps([self.epoch, self.evictions, *context], sort_keys=True, separators=(',', ':'))
+        digest = hashlib.sha256(data.encode()).digest()
+        return str(int.from_bytes(digest[:4], 'big') % 2147483647 + 1)
 
 
 class SmapiFault(Exception):

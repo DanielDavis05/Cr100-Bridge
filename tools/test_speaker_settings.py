@@ -9,7 +9,7 @@ import http.client
 import threading
 import unittest
 import xml.etree.ElementTree as ET
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from backends import Backend, BackendError, Room
 from room_capabilities import RoomBinding
@@ -343,6 +343,51 @@ class SpeakerSettings(unittest.TestCase):
         self.sonos.coordinators['member'] = None
         self.assertFalse(any(ident.endswith(':sleep_timer') for ident, _ in self.browse(self.room_id())))
         self.assertEqual(self.sonos.calls, [])
+
+    def test_timer_generation_is_rechecked_after_initial_action_validation(self):
+        self.direct.data['RemainingSleepTimerDuration'] = '0:05:00'
+        cancel = self.choice('sleep_timer', 'Cancel sleep timer')
+        def replace_timer(operation):
+            self.direct.data.update(CurrentSleepTimerGeneration='8', RemainingSleepTimerDuration='0:30:00')
+        with patch.object(self.direct, 'require', side_effect=replace_timer):
+            self.apply(cancel, status=500)
+        self.assertEqual(self.sonos.calls, [])
+
+    def test_unselected_coordinator_event_retires_cancel_before_and_after_readback(self):
+        from sonos_backend import SonosBackend, Speaker
+        from test_sonos_settings import Native, A as member, B as leader, BASE_A, BASE_B
+
+        native = Native()
+        backend = SonosBackend(listener=Mock(), log=self.logs.append)
+        self.addCleanup(backend.close)
+        backend.speakers = {member: Speaker(member, BASE_A, 'Member'), leader: Speaker(leader, BASE_B, 'Leader')}
+        backend.groups = [(leader, [leader, member])]
+        provider = backend.settings
+        provider.reader, provider.soap, provider.clock = native.reader, native.soap, lambda: self.now
+        room = backend.room(member)
+        self.rows = [('sonos-member', 'Living Room', room)]
+        timer = native.states[BASE_B]
+        timer['RemainingSleepTimerDuration'] = '0:05:00'
+        provider.refresh()
+        self.assertEqual(provider.registered, {member})
+        stale = self.choice('sleep_timer', 'Cancel sleep timer')
+        before = len(native.calls)
+        timer.update(CurrentSleepTimerGeneration='2', RemainingSleepTimerDuration='0:30:00')
+        backend.on_avt(leader, {'LastChange': '<Event xmlns:r="urn:schemas-rinconnetworks-com:metadata-1-0/">'
+                        '<InstanceID val="0"><r:SleepTimerGeneration val="2"/></InstanceID></Event>'})
+        self.assertNotIn('sleep_timer', room.operation_capabilities())
+        self.assertIn('bass', room.operation_capabilities())
+        self.assertNotIn('CurrentSleepTimerGeneration', room.settings_values())
+        self.apply(stale, status=500)
+        self.assertEqual(len(native.calls), before)  # no I/O on event or stale action
+        provider.refresh()
+        self.assertEqual(room.settings_values()['CurrentSleepTimerGeneration'], '2')
+        self.apply(stale, status=500)
+        self.assertFalse(native.writes)
+        self.assertEqual(timer['RemainingSleepTimerDuration'], '0:30:00')
+        self.apply(self.choice('sleep_timer', 'Cancel sleep timer'))
+        self.assertEqual(native.writes, [(BASE_B, 'AVTransport', 'ConfigureSleepTimer',
+                                        {'InstanceID': 0, 'NewSleepTimerDuration': ''})])
 
     def test_stale_unissued_altered_unavailable_changed_binding_or_state_never_write(self):
         self.apply('ss:a:invented', status=500)

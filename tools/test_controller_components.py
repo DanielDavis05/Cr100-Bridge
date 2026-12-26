@@ -139,7 +139,6 @@ class ControllerComponentsHTTP(unittest.TestCase):
         for player in self.house.devices():
             with player.state.lock:
                 player.state.subscriptions.clear()
-                player.published.clear()
 
     def test_http_topology_and_about_endpoints_use_actual_controller_identity(self):
         for source, endpoint, wanted, hidden in (
@@ -289,6 +288,63 @@ class ControllerComponentsHTTP(unittest.TestCase):
                                  headers={'SID': sid, 'TIMEOUT': 'Second-300'})[0], 200)
         self.assertEqual(request(self.den, IP_A, 'UNSUBSCRIBE', '/ZoneGroupTopology/Event',
                                  headers={'SID': sid})[0], 200)
+
+    def test_intervening_group_read_does_not_consume_leadership_change(self):
+        server, events = self.callback_server()
+        self.subscribe(self.hall, UNKNOWN, server, 'management', 'GroupManagement')
+        self.subscribe(self.hall, UNKNOWN, server, 'topology')
+        initial = {path: body for path, _, body in (events.get(timeout=3), events.get(timeout=3))}
+        self.assertEqual(field(initial['/management'], 'GroupCoordinatorIsLocal'), '1')
+        self.backend.groups.update(den=['den', 'hall'], hall=['den', 'hall'])
+        self.assertTrue(self.house.sync_groups())  # Devices reads before the delayed flush.
+        self.house.dirty.add(self.hall.config.udn)
+        self.house.flush()
+        changed = {path: body for path, _, body in (events.get(timeout=3), events.get(timeout=3))}
+        self.assertEqual(field(changed['/management'], 'GroupCoordinatorIsLocal'), '0')
+        self.assertEqual(field(changed['/management'], 'LocalGroupUUID'), self.den.config.udn + ':1')
+        self.assertIn(['Den', 'Hall'], groups(topology_body(changed['/topology'])))
+
+    def test_proxy_volume_tracks_member_changes_and_initial_transient_reversion(self):
+        self.backend.groups.update(den=['den', 'hall'], hall=['den', 'hall'])
+        self.house.flush()
+        server, events = self.callback_server()
+        den, hall = self.den.state.backend, self.hall.state.backend
+        with (patch.object(hall, 'reported_volume', 50), patch.object(den, 'reported_volume', 20)):
+            self.subscribe(self.hall, IP_B, server, 'scoped', 'GroupRenderingControl')
+            self.assertEqual(field(events.get(timeout=3)[2], 'GroupVolume'), '50')
+            hall.reported_volume = 20
+            self.hall.publish_changed('GroupRenderingControl')
+            self.assertEqual(field(events.get(timeout=3)[2], 'GroupVolume'), '20')
+            den.reported_volume, hall.reported_volume = 21, 19
+            self.assertEqual(self.house.group_volume(self.den.config.udn), (20, 0))
+            self.house.dirty.add(self.den.config.udn)  # Hidden leader only.
+            self.house.flush()
+            self.assertEqual(field(events.get(timeout=3)[2], 'GroupVolume'), '19')
+
+    def test_hidden_physical_leader_has_one_proxy_despite_member_order(self):
+        self.backend.groups.update(den=['hidden', 'den', 'hall'], hall=['hidden', 'hall', 'den'])
+        self.house.sync_groups()
+        self.assertIn(['Den', 'Hall'], groups(self.house.topology()))
+        den, hall = self.den.config.udn, self.hall.config.udn
+        self.assertEqual(self.house.group_target(den), self.house.group_target(hall))
+        self.assertEqual(self.house.group_target(hall)[1][0], 'hidden')
+        self.assertEqual(self.house.view_coordinator(hall, IP_B), hall)
+        self.backend.groups['den'], self.backend.groups['hall'] = self.backend.groups['hall'], self.backend.groups['den']
+        self.assertFalse(self.house.sync_groups())
+
+    def test_conflicting_leaders_keep_last_complete_group_and_defer_writes(self):
+        self.backend.groups.update(den=['den', 'hall'], hall=['den', 'hall'])
+        self.house.sync_groups()
+        self.backend.groups['den'] = ['hall', 'den']
+        self.house.sync_groups()
+        self.assertIn(['Den', 'Hall'], groups(self.house.topology()))
+        with self.assertRaisesRegex(zp.UPnPError, 'grouping'):
+            self.den.state.action('GroupRenderingControl', 'SetGroupVolume',
+                                  {'InstanceID': '0', 'DesiredVolume': '10'})
+        self.assertEqual(self.backend.calls, [])
+        self.backend.groups['hall'] = ['hall', 'den']
+        self.house.sync_groups()
+        self.assertEqual(self.house.group_id(self.den.config.udn), self.hall.config.udn + ':1')
 
     def test_a_policy_change_revokes_an_existing_endpoint_subscription(self):
         server, events = self.callback_server()

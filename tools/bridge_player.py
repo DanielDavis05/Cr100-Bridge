@@ -19,7 +19,9 @@ does not depend on Home Assistant.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
+import math
 import os
 import secrets
 from pathlib import Path
@@ -29,7 +31,8 @@ import time
 from typing import Protocol
 
 from backends import BackendError
-from bridge_queue import BridgeQueue, MAX_ENTRIES, matches
+from bridge_queue import BridgeQueue, QueueEntry, matches
+from provider_playback import check_writes
 from queue_policy import can_continue
 from relay_stream import Segment
 
@@ -58,6 +61,7 @@ class Speaker(Protocol):
         ...
 
     def can_play_url(self) -> bool: ...
+    def can_pause(self) -> bool: ...
     def play_url(self, url: str) -> None: ...
     def pause(self) -> None: ...
     def resume(self) -> None: ...
@@ -68,6 +72,37 @@ class Speaker(Protocol):
 
 
 # --- routes -----------------------------------------------------------------------
+@dataclass
+class _UncertainEdit:
+    queue: BridgeQueue
+    autoplay: bool
+    deadline: float
+    # An Up Next edit can be verified by occurrence UID even for identical tracks.
+    uids: dict | None = None
+    previous: dict | None = None
+    position: float = 0.0
+
+
+def _unknown_outcome(error):
+    # A plain BackendError is a rejected command. SpotifyConnectError can also
+    # mean a lost reply, or a failed seek *after* the list was accepted.
+    return (not isinstance(error, BackendError) or hasattr(error, 'http_status')
+            or isinstance(error.__cause__, OSError) or getattr(error, 'uncertain', False))
+
+
+def _spotify_ref(snapshot):
+    uri = snapshot.get('content_id') or ''
+    # A playlist or other Spotify selection cannot be a track in our finite
+    # list either, even if the integration has no display metadata yet.
+    return uri if isinstance(uri, str) and uri.startswith('spotify:') else None
+
+
+def _reported_entry(entry, snapshot):
+    if entry is None: return False
+    ref = _spotify_ref(snapshot)
+    return entry.ref == ref if ref else matches(entry, snapshot.get('title'), snapshot.get('artist'))
+
+
 class ConnectRoute:
     """Spotify Connect: the speaker streams the bridge queue's tracks itself."""
     name = 'connect'
@@ -77,10 +112,13 @@ class ConnectRoute:
         self.receiver = None
         self.pending_uids = {}  # visible row number -> unique Connect occurrence
         self.pending_position = None  # edited list or selection awaiting Play
+        self.paused_title = self.paused_ref = None  # the receiver may still show a removed occurrence
         self.sent_version = None
         self.autoplay_context = False
-        self.uncertain = None  # replacement may have reached this receiver before an error
-        self.stale_title = None
+        self.uncertain = None  # staged list may have reached this receiver before an error
+        self.before_command = None  # last speaker observation before a skip, start or seek
+        self.commanded_at = 0.0
+        self.skipped = set()        # intermediate tracks during a burst of skips
         self.started_at = 0.0
         # Home Assistant integrations poll some speakers every 10-30 s (SoundTouch), and a
         # speaker waking from standby reports "unknown" or its old source meanwhile. The
@@ -90,7 +128,7 @@ class ConnectRoute:
         self.lost_since = None
         # Some speakers (SoundTouch via HA) report no position: keep a track clock.
         self.clock_entry, self.clock_base, self.clock_since = None, 0.0, None
-        self.clock_reset_at = -REPORT_LAG    # when the clock last started a new track
+        self.rollover_at = None  # the previous track ran out before HA reported its successor
         self.expected, self.expected_at = None, 0.0     # 'playing' / 'paused' just commanded
 
     @staticmethod
@@ -118,39 +156,78 @@ class ConnectRoute:
         entry = self.player.queue.current
         self.clock_entry = entry.ref if entry else None   # sync() refines this to what the speaker reports
         self.clock_base, self.clock_since = float(position), time.monotonic() + latency if playing else None
-        self.clock_reset_at = time.monotonic()
+        self.rollover_at = None
 
     def _elapsed(self):
         running = max(0.0, time.monotonic() - self.clock_since) if self.clock_since is not None else 0.0
         return self.clock_base + running
 
-    def start(self, index, position=0.0, queue=None):
+    def _await_report(self, snapshot, skipped=None):
+        """A cached HA sample can outlive both a command and a subsequent edit."""
+        self.before_command, self.commanded_at = snapshot, time.monotonic()
+        if skipped is not None: self.skipped.add(skipped)
+
+    def _observe(self, snapshot):
+        before = self.before_command
+        if before is None: return
+        entry = self.player.queue.current
+        title, artist = snapshot.get('title'), snapshot.get('artist')
+        ref = _spotify_ref(snapshot)
+        elapsed = max(0, time.monotonic() - self.commanded_at)
+        holding = elapsed < COMMAND_HOLD
+        if not (title or ref):
+            if holding: return
+        elif not _reported_entry(entry, snapshot):
+            # A third, distinct track can supersede our command. Earlier tracks
+            # in a burst of skips can still be arriving one poll at a time. A
+            # real return to an earlier song must win after the polling grace.
+            unchanged = (ref == _spotify_ref(before) if ref else
+                         (title, artist) == (before.get('title'), before.get('artist')))
+            if holding and (unchanged or any(_reported_entry(row, snapshot) for row in self.skipped)):
+                return
+        elif holding:
+            # HA extrapolates media_position while playing. Small increments
+            # along the pre-command timeline are still the old observation.
+            position, prior = snapshot.get('position') or 0, before.get('position') or 0
+            if (abs(position - self._elapsed()) > CONNECT_LATENCY
+                    and (not position or prior - 1 <= position <= prior + elapsed + 1)):
+                return
+        self.before_command = None
+        self.skipped.clear()
+
+    def start(self, index, position=0.0, queue=None, *, restarting=False):
         if queue is None: queue = self.player.queue
         previous = self.player.speaker.snapshot()
-        self.uncertain = None
-        self.player.speaker.wake()
+        if restarting:
+            if not self.controls(previous): raise BackendError('Spotify playback changed. Reopen the queue.')
+        else:
+            check_writes()
+            self.player.speaker.wake()
         refs, offset, shuffle = queue.receiver_list(index)
         autoplay = self.player.service.autoplay_enabled()
-        same_track = matches(queue.current, previous.get('title'), previous.get('artist'))
+        check_writes()
         try:
             result = self.connect.play_list(self.url, refs, offset, int(position * 1000),
                                             shuffle=shuffle, repeat=queue.repeat,
                                             autoplay=autoplay)
             receiver = result['device_id']
-        except Exception:
-            # Play can reach the receiver before a timeout or a failed follow-up seek.
-            # Only a new, distinctive report can resolve that ambiguity.
-            if queue is not self.player.queue and self.confirmed and not same_track:
-                self.uncertain = queue, time.monotonic() + CONNECT_CONFIRM, autoplay
+        except Exception as error:
+            if queue is not self.player.queue and self.receiver and _unknown_outcome(error):
+                self.uncertain = _UncertainEdit(queue, autoplay, time.monotonic() + CONNECT_CONFIRM,
+                                                previous=previous, position=position)
             raise
+        self.uncertain = None
         self.pending_uids.clear()
         self.autoplay_context = autoplay
+        if receiver != self.receiver or previous.get('source') != self.source:
+            self.source = None
         self.receiver, self.started_at = receiver, time.monotonic()
-        self.source, self.lost_since = None, None
+        self.lost_since = None
         self.sent_version, self.pending_position = queue.version, None
-        self.stale_title = None if same_track else previous.get('title')
+        self.paused_title = self.paused_ref = None
         self._clock(position)
         self.clock_entry = queue.current.ref
+        self._await_report(previous)
         self._expect('playing')
 
     def _upcoming(self):
@@ -162,17 +239,32 @@ class ConnectRoute:
         title = state.track.metadata.get('title')
         origin = getattr(getattr(state, 'play_origin', None), 'feature_identifier', '')
         reported = (snapshot.get('title') or '').casefold()
+        ref = _spotify_ref(snapshot)
         if (cluster.active_device_id != self.receiver or not state.track.uri or not state.queue_revision
                 or snapshot.get('source') != self.source or not self.beyond_queue(snapshot)
                 or snapshot.get('state') not in ('playing', 'paused')
                 or (origin and origin != 'cr100-bridge')
-                or (title and reported != title.casefold() and not reported.endswith(' - ' + title.casefold()))):
+                or (ref and ref != state.track.uri)
+                or (not ref and title and reported != title.casefold() and not reported.endswith(' - ' + title.casefold()))):
             raise BackendError('Spotify playback changed. Reopen the queue.')
         return state
 
-    def insert_pending(self, entries, as_next):
+    def _send_pending(self, state, rows, candidate, uids):
+        from spotify_up_next import set_up_next
+        check_writes()
+        try:
+            set_up_next(self.connect, self.receiver, state, rows)
+        except Exception as error:
+            if _unknown_outcome(error):
+                self.uncertain = _UncertainEdit(candidate, self.autoplay_context,
+                                                time.monotonic() + CONNECT_CONFIRM, uids)
+            raise
+        self.pending_uids = uids
+        self.sent_version = candidate.version
+
+    def insert_pending(self, entries, as_next, candidate):
         """Insert explicit occurrences ahead of recommendations without restarting audio."""
-        from spotify_up_next import MAX_QUEUE, set_up_next
+        from spotify_up_next import MAX_QUEUE
         state = self._upcoming()
         upcoming = list(state.next_tracks)
         end = max((i + 1 for i, row in enumerate(upcoming) if row.provider == 'queue'), default=0)
@@ -182,31 +274,39 @@ class ConnectRoute:
                   'metadata': {'is_queued': 'true'}} for entry in entries]
         at = 0 if as_next else end
         upcoming[at:at] = added
-        set_up_next(self.connect, self.receiver, state, upcoming[:MAX_QUEUE])
         first = self.player.queue.numbers()[0 if as_next else 1] + 1
-        self.pending_uids = {(i if i < first else i + len(entries)): uid for i, uid in self.pending_uids.items()}
-        self.pending_uids.update((first + offset, row['uid']) for offset, row in enumerate(added))
-        self.sent_version = self.player.queue.version + 1
+        uids = {(i if i < first else i + len(entries)): uid for i, uid in self.pending_uids.items()}
+        uids.update((first + offset, row['uid']) for offset, row in enumerate(added))
+        self._send_pending(state, upcoming[:MAX_QUEUE], candidate, uids)
 
-    def remove_pending(self, number):
-        from spotify_up_next import set_up_next
+    def remove_pending(self, number, candidate):
         uid = self.pending_uids.get(number)
+        uids = {(i if i < number else i - 1): u for i, u in self.pending_uids.items() if i != number}
         if uid:
             state = self._upcoming()
             rows = [row for row in state.next_tracks if not (row.uid == uid and row.provider == 'queue')]
             if len(rows) != len(state.next_tracks) - 1:
                 raise BackendError('Spotify playback changed. Reopen the queue.')
-            set_up_next(self.connect, self.receiver, state, rows)
-        self.pending_uids = {(i if i < number else i - 1): u for i, u in self.pending_uids.items() if i != number}
-        self.sent_version = self.player.queue.version + 1
+            self._send_pending(state, rows, candidate, uids)
+        else:
+            self.pending_uids = uids
+            self.sent_version = candidate.version
 
     def _command(self, endpoint, value=None):
         if self.receiver is None: raise BackendError('Spotify playback on this speaker has ended')
+        snapshot = self.player.speaker.snapshot()
+        # During wake-up HA may still be reporting an unrelated input. A
+        # Spotify identity, however, already describes the target receiver.
+        spotify = _spotify_ref(snapshot) or 'spotify' in (snapshot.get('source') or '').casefold()
+        if (self.confirmed or spotify) and not self.controls(snapshot):
+            raise BackendError('Spotify playback changed. Reopen the queue.')
+        check_writes()
         self.connect.command(self.receiver, endpoint, value)
 
     def pause(self):
+        position = self.position(self.player.speaker.snapshot())
         self._command('pause')
-        self._freeze()
+        self._clock(position, playing=False)
         self._expect('paused')
 
     def resume(self):
@@ -218,21 +318,35 @@ class ConnectRoute:
     def release(self): self.receiver = None
 
     def next(self):
+        if self.pending_position is not None:
+            if self.player.queue.advance() is None: raise BackendError('There is no next track in the queue')
+            self.pending_position = 0
+            return
+        previous, entry = self.player.speaker.snapshot(), self.player.queue.current
         self._command('skip_next')
         self.player.queue.advance()
         self._clock(0)
+        self._await_report(previous, entry)
 
     def previous(self):
+        if self.pending_position is not None:
+            self.player.queue.back()
+            self.pending_position = 0
+            return
+        previous, entry = self.player.speaker.snapshot(), self.player.queue.current
         self._command('skip_prev')
         self.player.queue.back()
         self._clock(0)
+        self._await_report(previous, entry)
 
     def seek(self, seconds):
         if self.pending_position is not None:
             self.pending_position = max(0, seconds)
             return
+        previous = self.player.speaker.snapshot()
         self._command('seek_to', int(max(0, seconds) * 1000))
         self._clock(max(0, seconds), self.clock_since is not None)
+        self._await_report(previous)
 
     def set_mode(self, shuffle, repeat):
         self._command('set_shuffling_context', bool(shuffle and not self.player.queue.explicit_order))
@@ -246,25 +360,83 @@ class ConnectRoute:
     # --- following the speaker --------------------------------------------------------
     def _reports_queue(self, snapshot):
         title = snapshot.get('title') or ''
+        ref = _spotify_ref(snapshot)
+        if ref: return any(row.ref == ref for row in self.player.queue.snapshot())
         return bool(title) and any(matches(entry, title, snapshot.get('artist', ''))
                                    for entry in self.player.queue.snapshot())
 
+    def _adopt(self, snapshot):
+        edit = self.uncertain
+        self.player.queue = edit.queue
+        self.uncertain = self.pending_position = self.expected = self.before_command = None
+        self.skipped.clear()
+        self.sent_version = edit.queue.version
+        self.autoplay_context = edit.autoplay
+        self.pending_uids = edit.uids or {}
+        if edit.uids is None:
+            self.paused_title = self.paused_ref = None
+            if _reported_entry(edit.queue.current, snapshot):
+                self._clock(snapshot.get('position') or edit.position, snapshot.get('state') == 'playing', latency=0)
+            else:
+                # Connect may already have acknowledged the new list while HA
+                # still shows the removed row and its offset.
+                self._clock(edit.position, latency=0)
+                self._await_report(edit.previous)
+        self.player.changed()
+
     def _reconcile(self, snapshot):
-        with self.player.lock:
-            if self.uncertain is None or self.player.route is not self: return
-            candidate, deadline, autoplay = self.uncertain
-            if time.monotonic() >= deadline:
-                self.uncertain = None
-            elif (snapshot.get('available') and snapshot.get('state') == 'playing'
-                  and snapshot.get('source') == self.source and not self._reports_queue(snapshot)
-                  and matches(candidate.current, snapshot.get('title'), snapshot.get('artist'))):
-                self.player.queue = candidate
-                self.uncertain = self.pending_position = self.expected = None
-                self.sent_version = candidate.version
-                self.autoplay_context = autoplay
-                self.pending_uids.clear()
-                self._clock(snapshot.get('position') or 0, latency=0)
-                self.player.changed()
+        # Only a distinctive new title can settle a replacement from HA alone.
+        # For an append, an unchanged current title says nothing about the tail.
+        edit = self.uncertain
+        if (edit.uids is None and self.confirmed and time.monotonic() < edit.deadline
+                and snapshot.get('available') and snapshot.get('state') == 'playing'
+                and snapshot.get('source') == self.source and not self._reports_queue(snapshot)
+                and not _reported_entry(edit.queue.current, edit.previous)
+                and _reported_entry(edit.queue.current, snapshot)):
+            self._adopt(snapshot)
+
+    @staticmethod
+    def _matches_list(state, queue):
+        refs, index, shuffle = queue.receiver_list(queue.cursor)
+        if getattr(state.track, 'uri', None) != refs[index]: return False
+        before = [row.uri for row in state.prev_tracks if row.uri != 'spotify:delimiter']
+        after = [row.uri for row in state.next_tracks if row.uri != 'spotify:delimiter']
+        if shuffle:
+            return sorted(before + [state.track.uri] + after) == sorted(refs)
+        return before == refs[:index] and after == refs[index + 1:]
+
+    def resolve_edit(self):
+        """Require receiver evidence before retrying a write with a lost reply."""
+        edit = self.uncertain
+        if edit is None: return
+        unknown = 'Could not verify the previous Spotify edit. Reopen the queue before trying again.'
+        if not callable(getattr(self.connect, 'queue_state', None)): raise BackendError(unknown)
+        try:
+            cluster = self.connect.queue_state()
+            state = cluster.player_state
+            origin = getattr(getattr(state, 'play_origin', None), 'feature_identifier', '')
+            snapshot = self.player.speaker.snapshot()
+            if (cluster.active_device_id != self.receiver or not state.queue_revision
+                    or (origin and origin != 'cr100-bridge')
+                    or not snapshot.get('available') or snapshot.get('state') not in ('playing', 'paused', 'buffering')
+                    or (self.confirmed and snapshot.get('source') != self.source)):
+                raise BackendError(unknown)
+            if edit.uids is None:
+                applied = self._matches_list(state, edit.queue)
+                unchanged = self._matches_list(state, self.player.queue)
+            else:
+                seen = {row.uid for row in state.next_tracks if row.provider == 'queue'}
+                if getattr(state.track, 'uid', ''): seen.add(state.track.uid)
+                old, new = set(self.pending_uids.values()), set(edit.uids.values())
+                applied = new <= seen and not (old - new) & seen
+                unchanged = old <= seen and not (new - old) & seen
+        except (OSError, AttributeError, TypeError, ValueError) as error:
+            raise BackendError(unknown) from error
+        if applied and not unchanged:
+            self._adopt(snapshot)
+            raise BackendError('Spotify applied the previous edit. Refresh the queue.')
+        if not unchanged or applied: raise BackendError(unknown)
+        self.uncertain = None
 
     def active(self, snapshot):
         if self.receiver is None: return False
@@ -272,40 +444,76 @@ class ConnectRoute:
         now = time.monotonic()
         state, source = snapshot.get('state'), snapshot.get('source') or ''
         live = snapshot.get('available') and state in ('playing', 'paused', 'buffering')
+        if live and (not self.confirmed or source == self.source): self._observe(snapshot)
         if not self.confirmed:
-            stale = self.stale_title and snapshot.get('title') == self.stale_title and now - self.started_at < REPORT_LAG
+            stale = self.before_command is not None and not _reported_entry(self.player.queue.current, snapshot)
             if live and state == 'playing' and source and not stale and self._reports_queue(snapshot):
                 self.source = source
                 self.player.log({'event': 'bridge-route-confirmed', 'room': self.player.key, 'source': source,
                                  'seconds': round(now - self.started_at, 1)})
                 return True
             return now - self.started_at < CONNECT_CONFIRM
-        if live and source == self.source:
+        if live and source == self.source and not self.foreign(snapshot):
             self.lost_since = None
             return True
         if self.lost_since is None: self.lost_since = now
         return now - self.lost_since < LOST_GRACE
 
+    def foreign(self, snapshot):
+        """A finite list cannot explain a different song on the same source."""
+        if not snapshot.get('available'): return False
+        if self.confirmed and snapshot.get('source') and snapshot.get('source') != self.source:
+            return True
+        if snapshot.get('state') not in ('playing', 'paused', 'buffering'): return False
+        if not self.confirmed and time.monotonic() - self.started_at >= CONNECT_CONFIRM: return True
+        ref, title = _spotify_ref(snapshot), snapshot.get('title')
+        if self.pending_position is not None and (ref == self.paused_ref if ref else title == self.paused_title):
+            return False
+        return bool(self.before_command is None and not (self.confirmed and self.autoplay_context) and (ref or title)
+                    and not self._reports_queue(snapshot))
+
+    def controls(self, snapshot):
+        """The display grace period must never authorize a write to another source."""
+        if not self.confirmed or snapshot.get('source') == self.source: self._observe(snapshot)
+        if self.foreign(snapshot): return False
+        if not self.confirmed: return True
+        if (not snapshot.get('available') or snapshot.get('source') != self.source
+                or snapshot.get('state') not in ('playing', 'paused', 'buffering')):
+            return False
+        if self.beyond_queue(snapshot):
+            # During recommendations the HA title alone cannot distinguish a
+            # bridge session from a different selection in the Spotify app.
+            if not callable(getattr(self.connect, 'queue_state', None)): return False
+            try: self._upcoming()
+            except (BackendError, OSError): return False
+        return True
+
     def _track_key(self, snapshot):
         """What the speaker is playing: a queue entry, or (past the queue, Autoplay) its title."""
-        entry, title = self.player.queue.current, snapshot.get('title') or ''
-        if self.confirmed and title and (entry is None or not matches(entry, title, snapshot.get('artist', ''))):
-            return 'speaker:' + title
+        entry, identity = self.player.queue.current, _spotify_ref(snapshot) or snapshot.get('title')
+        if self.confirmed and identity and not _reported_entry(entry, snapshot):
+            return 'speaker:' + identity
         return entry.ref if entry else None
 
     def sync(self, snapshot):
-        if self.pending_position is not None or self.lost_since is not None: return
-        title = snapshot.get('title') or ''
+        with self.player.lock:
+            if self.player.route is not self or self.player.observation is not snapshot: return
+            self._sync(snapshot)
+
+    def _sync(self, snapshot):
+        if self.pending_position is not None or self.before_command is not None or self.lost_since is not None: return
+        title, ref = snapshot.get('title') or '', _spotify_ref(snapshot)
         # Only a confirmed receiver list can identify an occurrence.
-        if self.confirmed and title and self.sent_version == self.player.queue.version:
-            if self.player.queue.locate(title, snapshot.get('artist', '')):
+        if self.confirmed and (ref or title) and self.sent_version == self.player.queue.version:
+            if self.player.queue.locate(title, snapshot.get('artist', ''), ref=ref):
                 self.pending_uids.pop(self.player.queue.numbers()[0], None)
         key = self._track_key(snapshot)
         if key is not None and key != self.clock_entry:             # the speaker moved to another track
-            # A late report of a change the clock already made (Next, Seek, a track that
-            # ran out) keeps the clock; any other change starts the track from zero now.
-            if time.monotonic() - self.clock_reset_at >= REPORT_LAG:
-                self._clock(0, snapshot.get('state') == 'playing', latency=0)
+            # Next and Seek already set clock_entry. Only a natural rollover
+            # can have a running clock for a different, as yet unknown track.
+            if self.rollover_at is None or time.monotonic() - self.rollover_at >= REPORT_LAG:
+                self._clock(snapshot.get('position') or 0, snapshot.get('state') == 'playing', latency=0)
+            self.rollover_at = None
             self.clock_entry = key
             self.player.service.save()
         if self.confirmed:
@@ -318,6 +526,7 @@ class ConnectRoute:
     def transport(self, snapshot):
         # Spotify acknowledged the command; until the speaker's report catches up, show
         # what was commanded so the controller's progress bar keeps moving.
+        if self.pending_position is not None: return 'PAUSED_PLAYBACK'
         if not self.confirmed or self.lost_since is not None: return 'PLAYING' if self.clock_since else 'PAUSED_PLAYBACK'
         state = self._reported_state(snapshot)
         if state == 'playing': return 'PLAYING'
@@ -326,24 +535,26 @@ class ConnectRoute:
 
     def position(self, snapshot):
         if self.pending_position is not None: return self.pending_position
-        if self.confirmed and snapshot.get('position'): return snapshot['position']
+        reported = self.confirmed and self.before_command is None and self.lost_since is None
+        if reported and self.expected != 'paused' and snapshot.get('position'): return snapshot['position']
         elapsed = self._elapsed()
         entry = self.player.queue.current
-        duration = (snapshot.get('duration') if self.confirmed else None) or (entry.duration if entry else None)
+        duration = (snapshot.get('duration') if reported else None) or (entry.duration if entry else None)
         if duration and self.clock_since is not None and elapsed > duration + 1:
             # The track ran out before the speaker's report: the next one is playing.
             self.clock_base, self.clock_since = elapsed - duration, time.monotonic()
-            self.clock_reset_at = time.monotonic()
+            self.rollover_at = time.monotonic()
             return self.clock_base
         return min(elapsed, duration) if duration else elapsed
 
     def track(self, snapshot):
         """Queue metadata when it matches what the speaker reports, else the speaker's own."""
         entry, title = self.player.queue.current, snapshot.get('title') or ''
-        reported = self.confirmed and title and self.pending_position is None
-        if entry is not None and (not reported or matches(entry, title, snapshot.get('artist', ''))):
+        reported = (self.confirmed and (title or _spotify_ref(snapshot))
+                    and self.pending_position is None and self.before_command is None)
+        if entry is not None and (not reported or _reported_entry(entry, snapshot)):
             duration = (snapshot.get('duration') if reported else None) or entry.duration
-            return entry.title, entry.artist, entry.album, entry.art or snapshot.get('picture', ''), duration
+            return entry.title, entry.artist, entry.album, entry.art or (snapshot.get('picture', '') if reported else ''), duration
         if title:
             artist = snapshot.get('artist', '')
             if artist and title.casefold().startswith(artist.casefold() + ' - '):
@@ -356,7 +567,8 @@ class ConnectRoute:
         if self.receiver is None: return None
         wall = time.time() - (time.monotonic() - self.clock_since) if self.clock_since is not None else None
         return {'name': self.name, 'url': self.url, 'receiver': self.receiver, 'source': self.source,
-                'pending_position': self.pending_position, 'autoplay_context': self.autoplay_context,
+                'pending_position': self.pending_position, 'paused_title': self.paused_title, 'paused_ref': self.paused_ref,
+                'autoplay_context': self.autoplay_context,
                 'pending_uids': {str(i): uid for i, uid in self.pending_uids.items()},
                 'clock_entry': self.clock_entry, 'clock_base': self.clock_base, 'clock_wall': wall}
 
@@ -365,6 +577,8 @@ class ConnectRoute:
         now = time.monotonic()
         if data.get('pending_position') is not None:
             self.pending_position = float(data['pending_position'])
+            if not math.isfinite(self.pending_position) or self.pending_position < 0: raise ValueError
+            self.paused_title, self.paused_ref = data.get('paused_title'), data.get('paused_ref')
         else:
             self.sent_version = self.player.queue.version
         self.autoplay_context = data.get('autoplay_context') is True
@@ -375,13 +589,24 @@ class ConnectRoute:
         self.receiver, self.source = data['receiver'], data.get('source')
         self.started_at = now - CONNECT_CONFIRM if self.source else now
         self.clock_entry, self.clock_base = data.get('clock_entry'), float(data.get('clock_base') or 0)
+        if not math.isfinite(self.clock_base) or self.clock_base < 0: raise ValueError
         wall = data.get('clock_wall')
         self.clock_since = now - (time.time() - wall) if isinstance(wall, (int, float)) else None
-        self.clock_reset_at = -REPORT_LAG
+        self.rollover_at = None
 
     def beyond_queue(self, snapshot):
         """The speaker plays something past the queue (Spotify Autoplay)."""
-        return self.pending_position is None and (self._track_key(snapshot) or '').startswith('speaker:')
+        return (self.pending_position is None and self.before_command is None
+                and (self._track_key(snapshot) or '').startswith('speaker:'))
+
+
+@dataclass
+class _RelayStation:
+    stream: object
+    current: QueueEntry | None
+    history: list[str]
+    candidates: list[str]
+    pending: list[int] | None  # after exhaustion only newly added occurrences are eligible
 
 
 class RelayRoute:
@@ -398,23 +623,28 @@ class RelayRoute:
         self.requested_at = 0.0
         self.token = streamer.register(self)
         self.streaming = False          # a speaker connection is consuming the feed
-        self._reset_station()
+        self.source = self.prior_media = None
+        self.station = self._reset_station()
 
-    def _reset_station(self):
-        self.recommendation = self.station = None
-        self.history, self.candidates = [], []
-        self.pending = None  # after exhaustion only newly added occurrences are eligible
+    @staticmethod
+    def _reset_station():
+        """Prepare a fresh recommendation context to swap with the decoder generation."""
+        return _RelayStation(None, None, [], [], None)
+
+    @property
+    def recommendation(self):
+        return self.station.current
 
     def added(self, result, as_next):
-        if self.pending is None: return
+        if self.station.pending is None: return
         first, count = int(result['FirstTrackNumberEnqueued']), int(result['NumTracksAdded'])
-        existing = [row if row < first else row + count for row in self.pending]
+        existing = [row if row < first else row + count for row in self.station.pending]
         added = list(range(first, first + count))
-        self.pending = added + existing if as_next else existing + added
+        self.station.pending = added + existing if as_next else existing + added
 
     def removed(self, number):
-        if self.pending is not None:
-            self.pending = [row if row < number else row - 1 for row in self.pending if row != number]
+        if self.station.pending is not None:
+            self.station.pending = [row if row < number else row - 1 for row in self.station.pending if row != number]
 
     def can_continue(self):
         service, queue = self.player.service, self.player.queue
@@ -424,7 +654,7 @@ class RelayRoute:
 
     def has_next(self):
         queue = self.player.queue
-        queued = queue.has_next() if self.pending is None else bool(self.pending) or queue.repeat != 'off'
+        queued = queue.has_next() if self.station.pending is None else bool(self.station.pending) or queue.repeat != 'off'
         return queued or self.can_continue()
 
     def beyond_queue(self, snapshot):
@@ -447,37 +677,62 @@ class RelayRoute:
         with self.lock:
             self.generation += 1
             self.offset, self.state = float(position), state
+            if state == 'STOPPED': self.streaming = False
             self.lock.notify_all()
 
     def start(self, index, position=0.0):
+        snapshot = self.player.speaker.snapshot()
+        check_writes()
         self.player.queue.select(index + 1)
-        self._reset_station()
+        self.station = self._reset_station()
         self._bump(position)
         self.failures = 0
-        snapshot = self.player.speaker.snapshot()
-        if not (self.streaming and snapshot.get('state') == 'playing'):
-            self.requested_at = time.monotonic()
+        if not (self.streaming and snapshot.get('state') == 'playing' and not self.foreign(snapshot)):
+            self.source = None
+            self.prior_media = snapshot.get('source'), snapshot.get('content_id') or ''
             self.player.speaker.wake()
-            self.player.speaker.play_url(self.url)
+            self._play_url()
+
+    def _play_url(self):
+        url = self.url
+        check_writes()
+        self.requested_at = time.monotonic()
+        self.player.speaker.play_url(url)
+
+    def can_pause(self):
+        check = getattr(self.player.speaker, 'can_pause', None)
+        return bool(check()) if callable(check) else check is not False
 
     def pause(self):
-        with self.lock: self.state = 'PAUSED_PLAYBACK'
+        if not self.can_pause(): raise BackendError('Pause is not supported by this speaker.')
+        check_writes()
         self.player.speaker.pause()
+        with self.lock:
+            # Invalidate progress, completion and failure callbacks from the old
+            # decoder together, at the offset reached when Pause was accepted.
+            self._bump(self.offset, 'PAUSED_PLAYBACK')
 
     def resume(self):
-        with self.lock:
-            self.state = 'PLAYING'
-            self.lock.notify_all()
         snapshot = self.player.speaker.snapshot()
+        if self.foreign(snapshot): raise BackendError('The speaker is playing a different source.')
         if snapshot.get('state') == 'paused' and self.streaming:
+            check_writes()
             self.player.speaker.resume()
-        else:   # the speaker dropped the connection: reconnect from the saved position
             self._bump(self.offset)
-            self.requested_at = time.monotonic()
-            self.player.speaker.play_url(self.url)
+        else:   # the speaker dropped the connection: reconnect from the saved position
+            paused_at = self.offset
+            self._bump(paused_at)
+            try:
+                self._play_url()
+            except Exception:
+                self._bump(paused_at, 'PAUSED_PLAYBACK')
+                raise
 
     def stop(self):
+        foreign = self.foreign(self.player.speaker.snapshot())
+        check_writes()
         self._bump(self.offset, 'STOPPED')
+        if foreign: return
         try: self.player.speaker.stop()
         except BackendError: pass
 
@@ -493,17 +748,31 @@ class RelayRoute:
         if self.offset > 3:
             self._bump(0.0, self.state); return
         if self.recommendation is None: self.player.queue.back()
-        self._reset_station()
+        self.station = self._reset_station()
         self._bump(0.0, self.state if self.state != 'STOPPED' else 'PLAYING')
 
     def seek(self, seconds): self._bump(max(0.0, seconds), self.state)
     def set_mode(self, shuffle, repeat): pass       # the bridge queue already applies it
 
+    def foreign(self, snapshot):
+        if not snapshot.get('available') or snapshot.get('state') not in ('playing', 'paused', 'buffering'):
+            return False
+        source, content = snapshot.get('source'), snapshot.get('content_id') or ''
+        if self.source and source and self.source != source: return True
+        if self.token in content: return False
+        if self.source is None and (source or content) and (source, content) == self.prior_media:
+            # The HTTP fetch often precedes the first HA update. Only tolerate
+            # the exact pre-Play selection, and only within startup grace.
+            return time.monotonic() - self.requested_at >= RELAY_START
+        return bool(content or (source and self.source is not None and source != self.source))
+
     def active(self, snapshot):
-        if self.state == 'STOPPED' and not self.streaming: return False
+        if self.state == 'STOPPED' or self.foreign(snapshot): return False
+        content = snapshot.get('content_id') or ''
+        if self.token in content: self.source = snapshot.get('source') or ''
+        if self.state == 'PAUSED_PLAYBACK': return True
         if not snapshot.get('available'): return False
         if time.monotonic() - self.requested_at < RELAY_START: return True
-        content = snapshot.get('content_id') or ''
         return self.streaming or (self.token in content and snapshot.get('state') in ('playing', 'paused', 'buffering'))
 
     def sync(self, snapshot): pass
@@ -523,12 +792,13 @@ class RelayRoute:
     def segment(self):
         with self.lock:
             while self.state == 'PAUSED_PLAYBACK':
-                self.lock.wait(1)
+                if getattr(self.streamer, 'closed', False): return None
+                self.lock.wait(.25)
             if self.state == 'STOPPED': return None
             generation, offset = self.generation, self.offset
-        entry = self.recommendation or self.player.queue.current
-        if entry is None: return None
-        self.streaming = True
+            entry = self.recommendation or self.player.queue.current
+            if entry is None: return None
+            self.streaming = True
         self.player.changed()
         try:
             audio = self.sources.open_audio(entry)
@@ -539,7 +809,7 @@ class RelayRoute:
 
     def progress(self, generation, seconds):
         with self.lock:
-            if generation == self.generation: self.offset = seconds
+            if generation == self.generation and self.state == 'PLAYING': self.offset = seconds
 
     def _advance_queue(self, finished):
         if finished and self.recommendation and self.player.queue.repeat == 'one':
@@ -548,30 +818,33 @@ class RelayRoute:
         queue = self.player.queue
         # Changing shuffle can move old rows ahead of the cursor. Once the
         # queue has finished, only a new request or explicit repeat can play them.
-        if self.pending is not None and not (finished and queue.repeat == 'one'):
-            if self.pending:
-                queue.select(self.pending.pop(0))
+        if self.station.pending is not None and not (finished and queue.repeat == 'one'):
+            if self.station.pending:
+                queue.select(self.station.pending.pop(0))
             elif queue.repeat == 'off':
                 return False
             else:
-                self.pending = None
+                self.station.pending = None
                 if queue.advance(finished=finished) is None: return False
         elif queue.advance(finished=finished) is None:
             return False
-        self.station = self.recommendation = None
-        self.candidates = []
+        self.station.stream = self.station.current = None
+        self.station.candidates = []
         self._bump(0, self.state)
         return True
 
     def _advance(self, generation, finished):
         with self.player.lock:
             if generation != self.generation: return False
+            if finished:
+                if self.state != 'PLAYING': return False
+                self.failures = 0
             if self._advance_queue(finished): return True
             if not self.can_continue(): return False
             queue = self.player.queue
             seed = queue.current.ref
-            station, candidates = self.station, list(self.candidates)
-            history = [row.ref for row in queue.snapshot()] + self.history
+            station, candidates = self.station.stream, list(self.station.candidates)
+            history = [row.ref for row in queue.snapshot()] + self.station.history
         # A natural completion runs on the stream thread. Stop, a new selection
         # or a queue edit must still be able to win during a catalogue lookup.
         candidate = None
@@ -597,32 +870,30 @@ class RelayRoute:
             if generation != self.generation or self.player.queue is not queue: return False
             if self._advance_queue(finished): return True
             if not candidate or not self.can_continue(): return False
-            self.pending = []
-            self.station, self.candidates, self.recommendation = station, candidates, candidate
-            self.history.append(candidate.ref)
+            self.station = _RelayStation(station, candidate, self.station.history + [candidate.ref], candidates, [])
             self._bump(0, self.state)
             return True
 
     def finished(self, generation):
         if not self._advance(generation, finished=True):
             with self.player.lock:
-                if generation != self.generation: return
+                if generation != self.generation or self.state != 'PLAYING': return
                 self._bump(0.0, 'STOPPED')
                 self.streaming = False
-        self.failures = 0
         self.player.changed()
 
     def failed(self, generation, message):
         self.player.log({'event': 'bridge-relay-entry-failed', 'room': self.player.key, 'error': message})
-        with self.lock:
-            if generation != self.generation: return
-        self._reset_station()
-        self.failures += 1
-        if self.failures >= MAX_FAILURES or self.player.queue.advance(finished=False) is None:
-            self._bump(0.0, 'STOPPED')
-            self.streaming = False
-        else:
-            self._bump(0.0, 'PLAYING')
+        station = self._reset_station()
+        with self.player.lock:
+            if generation != self.generation or self.state != 'PLAYING': return
+            self.station = station
+            self.failures += 1
+            if self.failures >= MAX_FAILURES or self.player.queue.advance(finished=False) is None:
+                self._bump(0.0, 'STOPPED')
+                self.streaming = False
+            else:
+                self._bump(0.0, 'PLAYING')
         self.player.changed()
 
     def disconnected(self):
@@ -631,6 +902,53 @@ class RelayRoute:
     def close(self):
         self.release()
         self.streamer.unregister(self.token)
+
+
+class PausedRoute:
+    """A local selection after a handoff. Only Play may acquire a renderer again."""
+    name = 'paused'
+
+    def __init__(self, player, position):
+        self.player = player
+        self.seek(position)
+        snapshot = player.speaker.snapshot()
+        self.prior_media = snapshot.get('source'), snapshot.get('content_id'), snapshot.get('title')
+
+    def foreign(self, snapshot):
+        media = snapshot.get('source'), snapshot.get('content_id'), snapshot.get('title')
+        return (snapshot.get('available') and snapshot.get('state') in ('playing', 'buffering', 'paused')
+                and any(media) and media != self.prior_media)
+
+    def active(self, snapshot): return not self.foreign(snapshot)
+    def transport(self, snapshot): return 'PAUSED_PLAYBACK'
+    def position(self, snapshot): return self.offset
+    def beyond_queue(self, snapshot): return False
+    def has_next(self): return self.player.queue.has_next()
+    def sync(self, snapshot): pass
+    def set_mode(self, shuffle, repeat): pass
+    def pause(self): pass
+    def release(self): pass
+    def stop(self): self.player.route = None
+
+    def track(self, snapshot):
+        entry = self.player.queue.current
+        return (entry.title, entry.artist, entry.album, entry.art, entry.duration) if entry else None
+
+    def seek(self, position):
+        position = float(position)
+        if not math.isfinite(position): raise ValueError('Invalid playback position')
+        self.offset = max(0.0, position)
+
+    def next(self):
+        if self.player.queue.advance() is None: raise BackendError('There is no next track in the queue')
+        self.offset = 0
+
+    def previous(self):
+        self.player.queue.back()
+        self.offset = 0
+
+    def export(self):
+        return {'name': self.name, 'position': self.offset}
 
 
 # --- the player -----------------------------------------------------------------------
@@ -643,8 +961,11 @@ class BridgePlayer:
         self.lock = threading.RLock()
         self.route = None
         self.relay = None
+        self.observation = None
+        self.idle_route = None         # keep watching for takeover after a dropped stream
         self.queue_selected = False     # the CR100 chose the queue as what Play plays
         self.transition_until = 0.0
+        self.transition_timer = None
         self.on_change = on_change
         self.log = service.log
 
@@ -656,100 +977,165 @@ class BridgePlayer:
 
     def export(self):
         with self.lock:
-            route = self.route.export() if isinstance(self.route, ConnectRoute) else None
+            route = self.route.export() if isinstance(self.route, (ConnectRoute, PausedRoute)) else None
             return dict(self.queue.export(), queue_selected=self.queue_selected, route=route)
 
     def restore(self, data):
         if not isinstance(data, dict) or not self.queue.restore(data): return
-        self.queue_selected = bool(data.get('queue_selected'))
+        self.queue_selected = bool(data.get('queue_selected') and len(self.queue))
         route = data.get('route')
-        if isinstance(route, dict) and route.get('name') == 'connect' and isinstance(route.get('url'), str) \
-                and isinstance(route.get('receiver'), str) and self.service.connect is not None:
-            restored = ConnectRoute(self, self.service.connect, route['url'])
-            try:
-                restored.restore(route)
-            except (KeyError, TypeError, ValueError):
+        if not self.queue_selected or not isinstance(route, dict): return
+        # The queue survives independently of permission to control a receiver.
+        self.queue_selected = False
+        if self.queue.current is None: return
+        try:
+            if route.get('name') == 'paused':
+                if self.speaker.snapshot().get('state') in ('playing', 'buffering'): return
+                restored = PausedRoute(self, route['position'])
+            elif route.get('name') == 'connect':
+                restored = self._restore_connect(route)
+                if restored is None: return
+            else:
                 return
-            self.route = restored
-            self.log({'event': 'bridge-session-restored', 'room': self.key, 'tracks': len(self.queue)})
+        except (BackendError, KeyError, OSError, TypeError, ValueError, OverflowError):
+            return
+        self.route, self.queue_selected = restored, True
+        self.log({'event': 'bridge-session-restored', 'room': self.key, 'tracks': len(self.queue)})
+
+    def _restore_connect(self, data):
+        service = self.service
+        configured = service.connect_urls.get(self.key)
+        if (configured is False or not service.connect_available() or not ConnectRoute.eligible(self.queue.snapshot())
+                or not callable(getattr(service.connect, 'receiver_info', None))
+                or not all(isinstance(data.get(k), str) and data[k] for k in ('url', 'receiver', 'source'))):
+            return None
+        name = getattr(self.speaker, 'name', '')
+        url = service.connect_url(self.key, name)
+        if configured and url != data['url']: return None
+        if not url and service.discover is not None: return None
+        # If no discovery adapter is installed, require a matching receiver
+        # name as well as the saved device identity at the old address.
+        info = service.connect.receiver_info(url or data['url'])
+        if not isinstance(info, dict): return None
+        if not url and (not name or info.get('remoteName') != name): return None
+        if info.get('deviceID') != data['receiver']: return None
+        restored = ConnectRoute(self, service.connect, url or data['url'])
+        restored.restore(data)
+        snapshot = self.speaker.snapshot()
+        if (not snapshot.get('available') or snapshot.get('state') not in ('playing', 'paused', 'buffering')
+                or not snapshot.get('source') or snapshot.get('source') != restored.source or restored.foreign(snapshot)):
+            return None
+        if restored.pending_position is None and not restored._reports_queue(snapshot):
+            if not restored.autoplay_context or not callable(getattr(service.connect, 'queue_state', None)): return None
+            restored._upcoming()
+        return restored if service.connect_urls.get(self.key) == configured else None
+
+    def restore_paused(self, number, position):
+        """Restore an interrupted queue locally, without waking or playing the speaker."""
+        with self.lock:
+            if self.route is not None and self.active:
+                raise BackendError('The speaker has a newer playback selection.')
+            paused = PausedRoute(self, position)
+            self.queue.select(number)
+            self.route, self.queue_selected, self.idle_route = paused, True, None
+        self.changed()
 
     # --- state ------------------------------------------------------------------------
     @property
     def active(self):
-        route = self.route
-        if route is None: return False
-        snapshot = self.speaker.snapshot()
-        if route.active(snapshot):
-            route.sync(snapshot)       # follow what the speaker reports before any read
-            return True
-        # Decide again under the lock: a Play that is still starting this route (Spotify
-        # sign-in can take seconds) holds it, and the route is valid once it returns.
-        with self.lock:
-            if self.route is not route: return self.route is not None and self.active
-            snapshot = self.speaker.snapshot()
-            if route.active(snapshot):
-                route.sync(snapshot)
-                return True
-            self.log({'event': 'bridge-route-ended', 'room': self.key, 'route': route.name,
-                      'state': snapshot.get('state'), 'source': snapshot.get('source'),
-                      'available': snapshot.get('available')})
-            if (isinstance(route, ConnectRoute) and route.confirmed and snapshot.get('available')
-                    and snapshot.get('source') and snapshot['source'] != route.source):
-                self.queue_selected = False
-            route.release(); self.route = None
-        self.changed()
-        return False
+        return self._read(lambda route, snapshot: True, False)
 
-    def snapshot(self):
-        snapshot = self.speaker.snapshot()
-        if self.route is not None: self.route.sync(snapshot)
-        return snapshot
+    def _read(self, read, default=None):
+        """Read one observation of the same route on both sides of synchronization."""
+        # Initial Connect sign-in can take seconds. Do not block a poll for a
+        # route that hasn't even been published yet.
+        if self.route is None and self.idle_route is None: return default
+        with self.lock:
+            route = self.route
+            if route is None:
+                if self.idle_route is not None and self.idle_route.foreign(self.speaker.snapshot()):
+                    self.release()
+                return default
+            snapshot = self.observation = self.speaker.snapshot()
+            active = route.active(snapshot)
+            if not active:
+                self.log({'event': 'bridge-route-ended', 'room': self.key, 'route': route.name,
+                          'state': snapshot.get('state'), 'source': snapshot.get('source'),
+                          'available': snapshot.get('available')})
+                if route.foreign(snapshot): self.queue_selected = False
+                elif self.queue_selected: self.idle_route = route
+                route.release()
+                self.route = None
+        if not active:
+            self.changed()
+            return default
+        route.sync(snapshot)
+        with self.lock:
+            if self.route is not route: return default
+            if self.observation is not snapshot: route.sync(self.observation)
+            return read(route, self.observation)
 
     def transport(self):
-        if not self.active: return 'STOPPED'
-        state = self.route.transport(self.snapshot())
+        state = self._read(lambda route, snapshot: route.transport(snapshot), 'STOPPED')
         if state == 'PLAYING' and time.monotonic() < self.transition_until: return 'TRANSITIONING'
         return state
 
     def _transition(self):
         """Report TRANSITIONING now and PLAYING (with a change event) once audio resumes."""
         self.transition_until = time.monotonic() + TRANSITION
-        timer = threading.Timer(TRANSITION + 0.2, self.changed)
+        if self.transition_timer is not None: self.transition_timer.cancel()
+        if TRANSITION <= 0: return
+        timer = self.transition_timer = threading.Timer(TRANSITION + 0.2, self.changed)
         timer.daemon = True
         timer.start()
 
     def position(self):
-        return self.route.position(self.snapshot()) if self.active else 0
+        return self._read(lambda route, snapshot: route.position(snapshot), 0)
 
     def track(self):
-        if self.active: return self.route.track(self.snapshot())
-        return None
+        return self._read(lambda route, snapshot: route.track(snapshot))
 
     def autoplay_status(self):
         """Report continuation only when the route can use it."""
-        if not self.active: return None
-        route = self.route
+        return self._read(self._autoplay_status)
+
+    def _autoplay_status(self, route, snapshot):
         if isinstance(route, RelayRoute):
             if not route.can_continue(): return None
         elif not can_continue(self.service.autoplay_enabled(), self.queue.repeat,
                               isinstance(route, ConnectRoute) and route.autoplay_context):
             return None
-        return 'active' if route.beyond_queue(self.snapshot()) else 'armed'
+        return 'active' if route.beyond_queue(snapshot) else 'armed'
 
     def capabilities(self):
-        if not self.active: return frozenset(('play',)) if len(self.queue) else frozenset()
-        operations = {'play', 'pause', 'stop', 'seek', 'shuffle', 'repeat'}
-        if isinstance(self.route, ConnectRoute) or self.route.has_next(): operations.add('next')
+        return self._read(self._capabilities, frozenset(('play',)) if len(self.queue) else frozenset())
+
+    def _capabilities(self, route, snapshot):
+        operations = {'play', 'stop', 'seek', 'shuffle', 'repeat'}
+        if not isinstance(route, RelayRoute) or route.can_pause(): operations.add('pause')
+        if isinstance(route, ConnectRoute) or route.has_next(): operations.add('next')
         if self.queue.has_previous(): operations.add('previous')
         return frozenset(operations)
 
     def can_play(self):
         """A route could exist for this room's music (before anything is queued)."""
-        return self.service.connect_available() or self.service.relay_available(self.speaker)
+        return ((self.service.connect_urls.get(self.key) is not False and self.service.connect_available())
+                or self.service.relay_available(self.speaker))
 
     # --- queue edits -----------------------------------------------------------------
+    def queue_page(self):
+        """Return one immutable view of the displayed rows and their revision."""
+        with self.lock, self.queue.lock:
+            return self.queue.snapshot(), self.queue.version
+
+    def _check_revision(self, revision):
+        if revision is not None and revision != self.queue.version:
+            raise BackendError('Queue changed. Refresh the queue before removing a track.')
+
     def replace(self, uri, kind):
-        self.replace_entries(self.service.sources.expand(uri, kind))
+        entries = self.service.sources.expand(uri, kind)
+        check_writes()
+        self.replace_entries(entries)
 
     def replace_entries(self, entries):
         with self.lock:
@@ -759,74 +1145,90 @@ class BridgePlayer:
             candidate.version = old.version
             candidate.replace(entries)
             route = self.choose_route(candidate.snapshot())
+            check_writes()  # discovery may have blocked since expansion
             self.log({'event': 'bridge-play', 'room': self.key, 'route': route.name, 'tracks': len(candidate)})
             if isinstance(route, ConnectRoute):
                 route.start(0, queue=candidate)
                 self.queue = candidate
             else:
                 # A URL fetch may arrive synchronously during play_url.
-                station = route.station, route.recommendation, route.candidates, route.history, route.pending
-                previous = route.offset, route.state, route.failures, route.requested_at
+                previous = (route.station, route.offset, route.state, route.failures, route.requested_at,
+                            route.source, route.prior_media)
                 self.queue = candidate
                 try:
                     route.start(0)
                 except Exception:
                     self.queue = old
-                    route.station, route.recommendation, route.candidates, route.history, route.pending = station
-                    offset, state, route.failures, route.requested_at = previous
+                    (route.station, offset, state, route.failures, route.requested_at,
+                     route.source, route.prior_media) = previous
                     route._bump(offset, state)
                     raise
             if self.route is not None and self.route is not route: self.route.release()
-            self.route, self.queue_selected = route, True
+            self.route, self.queue_selected, self.idle_route = route, True, None
             self._transition()
         self.changed()
 
     def _edit_state(self):
         """Read the old occurrence and position before changing the list."""
+        if isinstance(self.route, ConnectRoute): self.route.resolve_edit()
         if not self.active: return None, 0
-        route, snapshot = self.route, self.speaker.snapshot()
-        if isinstance(route, ConnectRoute):
-            route.uncertain = None
+        route, snapshot = self.route, self.observation
+        if isinstance(route, ConnectRoute) and route.foreign(snapshot):
+            self.release()
+            return None, 0
         if route.beyond_queue(snapshot): return None, 0
         return route.transport(snapshot), route.position(snapshot)
 
     def enqueue(self, uri, kind, as_next=False):
-        return self.enqueue_entries(self.service.sources.expand(uri, kind), as_next)
+        entries = self.service.sources.expand(uri, kind)
+        check_writes()
+        return self.enqueue_entries(entries, as_next)
 
     def enqueue_entries(self, entries, as_next=False):
         entries = list(entries)
         with self.lock:
             state, position = self._edit_state()
+            check_writes()
             route = self.route
-            if not state and isinstance(route, ConnectRoute) and route.beyond_queue(self.speaker.snapshot()):
-                if not route.eligible(entries) or len(self.queue) + len(entries) > MAX_ENTRIES:
-                    raise BackendError('This selection cannot be added to Spotify Up Next.')
-                route.insert_pending(entries, as_next)
-            result = self.queue.add(entries, as_next)
-            if isinstance(route, RelayRoute): route.added(result, as_next)
-            if state and isinstance(self.route, ConnectRoute):
-                self._restart_in_place(state, position)
+            if isinstance(route, ConnectRoute):
+                candidate = self.queue.copy()
+                result = candidate.add(entries, as_next)
+                if not route.eligible(entries):
+                    raise BackendError('Only Spotify tracks can be added during Connect playback.')
+                if state: self._restart_in_place(state, position, candidate)
+                else: route.insert_pending(entries, as_next, candidate)
+                self.queue = candidate
+            else:
+                result = self.queue.add(entries, as_next)
+                if isinstance(route, RelayRoute): route.added(result, as_next)
         self.changed()
         return result
 
-    def remove(self, number):
+    def remove(self, number, revision=None):
         with self.lock:
+            self._check_revision(revision)
             state, position = self._edit_state()
+            self._check_revision(revision)   # synchronization can resolve a pending edit
             current = self.queue.numbers()[0]
-            if not state and isinstance(self.route, ConnectRoute) and 1 <= number <= len(self.queue):
-                self.route.remove_pending(number)
-            self.queue.remove(number)
-            if isinstance(self.route, RelayRoute): self.route.removed(number)
-            if not len(self.queue) and self.route is not None:
-                self.stop()
-                self.release()
-            elif state and (isinstance(self.route, ConnectRoute) or number == current):
-                self._restart_in_place(state, 0 if number == current else position)
+            route = self.route
+            if isinstance(route, ConnectRoute):
+                candidate = self.queue.copy()
+                candidate.remove(number)
+                if not state: route.remove_pending(number, candidate)
+                elif len(candidate): self._restart_in_place(state, 0 if number == current else position, candidate)
+                else: route.stop()
+                self.queue = candidate
+            else:
+                self.queue.remove(number)
+                if isinstance(route, RelayRoute): route.removed(number)
+                if not len(self.queue) and route is not None: route.stop()
+                elif state and number == current: self._restart_in_place(state, 0)
+            if not len(self.queue): self.release()
         self.changed()
 
     def clear(self):
         with self.lock:
-            if self.active: self.stop()
+            self._stop_owned()
             self.queue.clear()
             self.release()
         self.changed()
@@ -834,24 +1236,39 @@ class BridgePlayer:
     def select(self, number):
         """Seek TRACK_NR: make it current, playing at once if the queue is playing."""
         with self.lock:
+            if isinstance(self.route, ConnectRoute): self.route.resolve_edit()
             state = self.transport()
-            self.queue.select(number)
-            self.queue_selected = True
-            if self.route is not None: self._restart_in_place(state, 0)
+            if self.route is not None and self.route.foreign(self.observation): self.release()
+            if isinstance(self.route, ConnectRoute):
+                candidate = self.queue.copy()
+                candidate.select(number)
+                self._restart_in_place(state, 0, candidate)
+                self.queue = candidate
+            else:
+                self.queue.select(number)
+                if self.route is not None: self._restart_in_place(state, 0)
+            self.queue_selected, self.idle_route = True, None
         self.changed()
 
     def use_queue(self):
-        with self.lock: self.queue_selected = True
+        with self.lock: self.queue_selected, self.idle_route = True, None
+        self.service.save()
 
-    def _restart_in_place(self, state, position):
+    def _restart_in_place(self, state, position, candidate=None):
         if isinstance(self.route, ConnectRoute):
-            self.route.uncertain = None
-            self.route.pending_position = position
-        if state in ('PLAYING', 'TRANSITIONING'):
+            if state in ('PLAYING', 'TRANSITIONING'):
+                self.route.start(candidate.cursor, position, queue=candidate, restarting=True)
+                self._transition()
+            else:
+                if self.route.pending_position is None:
+                    self.route.paused_title = self.observation.get('title')
+                    self.route.paused_ref = _spotify_ref(self.observation)
+                self.route.pending_position = position
+        elif state in ('PLAYING', 'TRANSITIONING'):
             self.route.start(self.queue.cursor, position)
             self._transition()
-        elif isinstance(self.route, RelayRoute):
-            self.route._reset_station()
+        else:
+            if isinstance(self.route, RelayRoute): self.route.station = self.route._reset_station()
             self.route.seek(position)  # invalidate the old decoder even while paused
 
     # --- transport ------------------------------------------------------------------
@@ -866,28 +1283,32 @@ class BridgePlayer:
     def play(self):
         with self.lock:
             if not len(self.queue): raise BackendError('The queue is empty')
-            state = self.transport() if self.active else None
+            previous = self.route or self.idle_route
+            state = self.transport()
+            if self.route is not None and self.route.foreign(self.observation): self.release()
+            if previous is not None and not self.queue_selected:
+                raise BackendError('The speaker has a different playback selection.')
             if isinstance(self.route, ConnectRoute) and self.route.pending_position is not None:
-                self.route.start(self.queue.cursor, self.route.pending_position)
+                self.route.start(self.queue.cursor, self.route.pending_position, restarting=True)
                 self._transition()
-            elif state == 'PAUSED_PLAYBACK':
+            elif state == 'PAUSED_PLAYBACK' and not isinstance(self.route, PausedRoute):
                 self.route.resume()
                 self._transition()
             elif state in ('PLAYING', 'TRANSITIONING'):
                 pass        # already playing (Play Now's Seek TRACK_NR started the chosen track)
             else:
                 route = self.choose_route()
-                if self.route is not None and self.route is not route:
-                    self.route.release(); self.route = None
+                position = self.route.offset if isinstance(self.route, PausedRoute) else 0
                 self.log({'event': 'bridge-play', 'room': self.key, 'route': route.name,
                           'tracks': len(self.queue)})
                 # Publish the route only once the speaker has accepted it, so a reader
                 # never judges a route that has no receiver yet.
                 if self.queue.cursor is None: self.queue.select(1)
-                route.start(self.queue.cursor)
+                route.start(self.queue.cursor, position)
+                if self.route is not None and self.route is not route: self.route.release()
                 self.route = route
                 self._transition()
-            self.queue_selected = True
+            self.queue_selected, self.idle_route = True, None
         self.changed()
 
     def _require_active(self):
@@ -897,9 +1318,16 @@ class BridgePlayer:
         with self.lock: self._require_active(); self.route.pause()
         self.changed()
 
+    def _stop_owned(self):
+        if not self.active: return
+        route = self.route
+        if isinstance(route, ConnectRoute) and not route.controls(self.observation):
+            self.release()
+            return
+        route.stop()
+
     def stop(self):
-        with self.lock:
-            if self.route is not None: self.route.stop()
+        with self.lock: self._stop_owned()
         self.changed()
 
     def next(self):
@@ -916,12 +1344,15 @@ class BridgePlayer:
 
     def set_mode(self, shuffle, repeat):
         with self.lock:
+            if repeat not in ('one', 'off', 'all'): raise ValueError('Invalid repeat mode')
             if not shuffle and self.queue.explicit_order and isinstance(self.route, ConnectRoute):
                 state, position = self._edit_state()
-                self.queue.set_mode(shuffle, repeat)
-                if state: self._restart_in_place(state, position)
+                candidate = self.queue.copy()
+                candidate.set_mode(shuffle, repeat)
+                if state: self._restart_in_place(state, position, candidate)
+                elif self.route is not None: self.route.set_mode(shuffle, repeat)
+                self.queue = candidate
             else:
-                if repeat not in ('one', 'off', 'all'): raise ValueError('Invalid repeat mode')
                 if self.active: self.route.set_mode(shuffle, repeat)
                 self.queue.set_mode(shuffle, repeat)
         self.changed()
@@ -929,9 +1360,14 @@ class BridgePlayer:
     def release(self):
         """Another selection (radio, line-in, a station) replaces the bridge queue's playback."""
         with self.lock:
+            selected = self.queue_selected or self.route is not None
+            if self.transition_timer is not None:
+                self.transition_timer.cancel()
+                self.transition_timer = None
             if self.route is not None: self.route.release()
-            self.route = None
+            self.route = self.idle_route = None
             self.queue_selected = False
+        if selected: self.service.save()
 
     def close(self):
         self.release()
@@ -952,25 +1388,37 @@ class BridgePlayback:
         self.log, self.clock = log, clock
         self.players = {}
         self.lock = threading.RLock()
-        self.discovered, self.discovered_at, self.discovery_failed_at = {}, 0.0, -DISCOVERY_RETRY
+        self.ready = threading.Condition(self.lock)
+        self.discovery = threading.Condition()
+        self.discovered, self.discovering = {}, None  # normalized name -> (URL or None, expiry)
         # Queues and Connect sessions survive a bridge restart or config reload.
         self.state_file = Path(state_file) if state_file else None
-        self.saved, self.loading = self._load(), False
+        self.saved, self.loading = self._load(), set()
         self.dirty, self.writer, self.closing = threading.Event(), None, False
 
     def player(self, key, speaker, on_change=None):
-        with self.lock:
+        with self.ready:
+            self.ready.wait_for(lambda: key not in self.loading)
             player = self.players.get(key)
-            if player is None:
-                player = self.players[key] = BridgePlayer(self, key, speaker, on_change)
-                saved = self.saved.pop(key, None)
-                if saved is not None:
-                    self.loading = True
-                    try: player.restore(saved)
-                    finally: self.loading = False
-            else:
+            if player is not None:
                 player.speaker, player.on_change = speaker, on_change or player.on_change
+                return player
+            if self.closing: raise BackendError('Bridge playback has stopped.')
+            player = BridgePlayer(self, key, speaker, on_change)
+            saved = self.saved.get(key)
+            self.loading.add(key)
+        # Receiver verification can block. Keep the old saved data available
+        # to the writer and allow other rooms to open or save in the meantime.
+        try:
+            if saved is not None: player.restore(saved)
+            with self.lock:
+                self.saved.pop(key, None)
+                self.players[key] = player
             return player
+        finally:
+            with self.ready:
+                self.loading.remove(key)
+                self.ready.notify_all()
 
     # --- persistence -------------------------------------------------------------------
     def _load(self):
@@ -984,19 +1432,20 @@ class BridgePlayback:
 
     def save(self):
         """Schedule a write. Callers may hold a player's lock, so never write here."""
-        if self.state_file is None or self.loading or self.closing: return
-        self.dirty.set()
-        if self.writer is None:
-            with self.lock:
-                if self.writer is None:
-                    self.writer = threading.Thread(target=self._write_loop, name='bridge-state', daemon=True)
-                    self.writer.start()
+        if self.state_file is None: return
+        with self.lock:
+            if self.closing: return
+            self.dirty.set()
+            if self.writer is None:
+                self.writer = threading.Thread(target=self._write_loop, name='bridge-state', daemon=True)
+                self.writer.start()
 
     def _write_loop(self):
-        while not self.closing:
-            if not self.dirty.wait(1): continue
+        while self.dirty.wait():
+            if self.closing: return
             time.sleep(.5)                      # coalesce bursts (a Play Now is several actions)
             self.dirty.clear()
+            if self.closing: return
             self.write()
 
     def write(self):
@@ -1045,23 +1494,33 @@ class BridgePlayback:
         if configured is False: return None
         if configured: return configured
         if self.discover is None or not name: return None
-        now = self.clock()
-        with self.lock:
-            fresh = now - self.discovered_at < CONNECT_CACHE
-            wanted = ' '.join(name.casefold().split())
-            if fresh and wanted in self.discovered: return self.discovered[wanted]
-            if now - self.discovery_failed_at < DISCOVERY_RETRY and not fresh: return None
+        wanted = ' '.join(name.casefold().split())
+        if not wanted: return None
+        with self.discovery:
+            now = self.clock()
+            cached = self.discovered.get(wanted)
+            if cached and now < cached[1]: return cached[0]
+            if self.discovering is not None:
+                pending = self.discovering
+                pending.add(wanted)
+                self.discovery.wait_for(lambda: self.discovering is not pending)
+                cached = self.discovered.get(wanted)
+                return cached[0] if cached and self.clock() < cached[1] else None
+            self.discovering = {wanted}
         try:
-            found = self.discover()
+            found = {' '.join(label.casefold().split()): url for label, url in self.discover().items()
+                     if isinstance(label, str) and isinstance(url, str) and url}
         except Exception as error:
             self.log({'event': 'connect-discovery-failed', 'error': str(error)})
             found = {}
-        with self.lock:
-            if found:
-                self.discovered, self.discovered_at = {' '.join(k.casefold().split()): v for k, v in found.items()}, now
-            else:
-                self.discovery_failed_at = now
-            return self.discovered.get(wanted)
+        with self.discovery:
+            now = self.clock()
+            self.discovered = {k: v for k, v in self.discovered.items() if now < v[1]}
+            for label, url in found.items(): self.discovered[label] = url, now + CONNECT_CACHE
+            for label in self.discovering - found.keys(): self.discovered[label] = None, now + DISCOVERY_RETRY
+            self.discovering = None
+            self.discovery.notify_all()
+            return self.discovered[wanted][0]
 
     def connect_route(self, player, entries):
         if not self.connect_available() or not ConnectRoute.eligible(entries): return None
@@ -1086,11 +1545,18 @@ class BridgePlayback:
         return 'Relay playback for %s needs the bridge playback sign-in' % ', '.join(n.title() for n in names)
 
     def close(self):
-        with self.lock: players = list(self.players.values())
-        if self.dirty.is_set(): self.write()
-        self.closing = True
+        with self.ready:
+            if self.closing: return
+            self.closing = True
+            self.dirty.set()                    # wake an idle writer
+            self.ready.wait_for(lambda: not self.loading)
+            players = list(self.players.values())
+        if self.writer is not None: self.writer.join()
+        self.write()                            # one final snapshot before teardown
         for player in players: player.close()
         if self.streamer is not None: self.streamer.close()
+        close = getattr(self.connect, 'close', None)
+        if callable(close): close()
 
 
 def spotify_connect_discovery(browse, connect, timeout=2.0):

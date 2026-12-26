@@ -8,6 +8,7 @@ display metadata. Nothing here performs I/O; routes in bridge_player.py play it.
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import random
 import threading
@@ -50,6 +51,16 @@ class BridgeQueue:
 
     def snapshot(self):
         with self.lock: return list(self.entries)
+
+    def copy(self):
+        """Stage an edit without changing the live cursor, permutation or RNG."""
+        with self.lock:
+            other = BridgeQueue(copy.copy(self.rng))
+            other.entries, other.cursor = list(self.entries), self.cursor  # entries are immutable
+            other.shuffle, other.repeat = self.shuffle, self.repeat
+            other.order, other.explicit_order = list(self.order), self.explicit_order
+            other.version = self.version
+            return other
 
     @property
     def current(self) -> QueueEntry | None:
@@ -97,7 +108,8 @@ class BridgeQueue:
         with self.lock:
             return {'entries': [dataclasses.asdict(entry) for entry in self.entries], 'cursor': self.cursor,
                     'shuffle': self.shuffle, 'repeat': self.repeat,
-                    'explicit_order': list(self.order) if self.explicit_order else None}
+                    'explicit_order': list(self.order) if self.explicit_order else None,
+                    'shuffle_order': list(self.order) if self.shuffle and not self.explicit_order else None}
 
     def restore(self, data):
         """Load an export(); invalid data leaves the queue empty."""
@@ -120,10 +132,13 @@ class BridgeQueue:
             self.entries, self.cursor = entries[:MAX_ENTRIES], cursor
             self.shuffle, self.repeat = bool(data.get('shuffle')), repeat
             self._changed()
+            self.explicit_order = False
             order = data.get('explicit_order')
+            explicit = order is not None
+            if not explicit: order = data.get('shuffle_order')
             if (self.shuffle and isinstance(order, list) and len(order) == len(entries)
                     and all(type(i) is int for i in order) and sorted(order) == list(range(len(entries)))):
-                self.order, self.explicit_order = list(order), True
+                self.order, self.explicit_order = list(order), explicit
         return True
 
     def replace(self, entries):
@@ -141,14 +156,19 @@ class BridgeQueue:
         with self.lock:
             index = self._index(number)
             del self.entries[index]
-            if self.explicit_order:
+            if self.shuffle:
+                # Choose the successor in playback order, then renumber the same
+                # permutation. Reshuffling here could put played rows back ahead.
+                if self.cursor == index:
+                    slot = self.order.index(index)
+                    if slot + 1 < len(self.order): self.cursor = self.order[slot + 1]
+                    else: self.cursor = self.order[slot - 1] if slot else None
                 self.order = [i - 1 if i > index else i for i in self.order if i != index]
             if self.cursor is not None:
                 if index < self.cursor: self.cursor -= 1
                 elif index == self.cursor and self.cursor >= len(self.entries):
                     self.cursor = len(self.entries) - 1 if self.entries else None
-            if self.explicit_order: self.version += 1
-            else: self._changed()
+            self.version += 1
 
     def clear(self):
         with self.lock:
@@ -243,17 +263,19 @@ class BridgeQueue:
         with self.lock:
             return bool(self.entries)
 
-    def locate(self, title, artist=''):
+    def locate(self, title, artist='', *, ref=None):
         """Point the cursor at the entry a speaker reports playing (Connect routes).
 
+        Prefer an authoritative track URI to possibly delayed display metadata.
         Searches forward from the cursor first, so repeated titles resolve to the
         occurrence the speaker most plausibly reached. Returns True when found.
         """
         with self.lock:
-            if not self.entries or not title: return False
+            if not self.entries or not (ref or title): return False
             start = self.cursor or 0
             for index in list(range(start, len(self.entries))) + list(range(0, start)):
-                if matches(self.entries[index], title, artist):
+                entry = self.entries[index]
+                if (entry.ref == ref if ref else matches(entry, title, artist)):
                     self.cursor = index
                     return True
             return False

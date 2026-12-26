@@ -52,9 +52,9 @@ def configure(house, backends, config_path, listen_ip, *, streamer=None, browse=
         autoplay = getattr(getattr(spotify, 'playback_policy', None), 'is_enabled', None)
     else:
         from music_service_registry import ServiceContext, provider_settings, spotify_playback_clients
-        from sonos_smapi import SPOTIFY_UPSTREAM_ID
+        from sonos_smapi import SPOTIFY_UPSTREAM_IDS
         services = getattr(house.music_service, 'services', [house.music_service])
-        if not any(getattr(s, 'upstream_service_id', None) == SPOTIFY_UPSTREAM_ID for s in services):
+        if not any(getattr(s, 'upstream_service_id', None) in SPOTIFY_UPSTREAM_IDS for s in services):
             return None
         sp_settings = provider_settings(config, 'spotify')
         if not sp_settings.get('client_id'):

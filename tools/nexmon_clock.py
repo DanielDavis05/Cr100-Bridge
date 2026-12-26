@@ -15,18 +15,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import errno
-import fcntl
 import math
 import os
 from pathlib import Path
 import select
 import socket
-import stat
 import struct
 import subprocess
 import sys
 import threading
 import time
+
+from nexmon_lease import LeasedHelper, acquire_lease
 
 GET_TSF = 433
 TSF_MAGIC = 0x51465354
@@ -130,7 +130,7 @@ _REQUEST = struct.Struct('<4sI')
 _RESPONSE = struct.Struct('<4sIIIQQQ')
 
 
-class _ProcessReader:
+class _ProcessReader(LeasedHelper):
     """One fixed-query child; never replace a killed child before poll reaps it.
 
     SIGKILL cannot terminate a task while its kernel callback is uninterruptible.
@@ -144,11 +144,7 @@ class _ProcessReader:
         self.lock_path = lock_path
         self._popen = popen
         self._io_lock = threading.Lock()
-        self._state_lock = threading.Lock()
-        self._pipe_lock = threading.Lock()
-        self._process = None
-        self._lease_fd = None
-        self._retiring = self._closed = False
+        super().__init__()
         self._sequence = self._starts = self._faults = 0
         self._last_fault = None
 
@@ -189,55 +185,20 @@ class _ProcessReader:
                 continue
         return bytes(result)
 
-    def _close_pipes(self, process):
-        with self._pipe_lock:
-            for stream in (process.stdin, process.stdout):
-                if stream:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-
     def _retire(self, reason):
         with self._state_lock:
-            process = self._process
-            self._retiring = True
             self._faults += 1
             self._last_fault = reason
-        if process:
-            try:
-                process.kill()
-            except (OSError, ProcessLookupError):
-                pass
-            self._close_pipes(process)
-            process.poll()  # WNOHANG only; retain the object/PID if not terminal.
-        self._release_lease()
-
-    def _release_lease(self):
-        with self._state_lock:
-            descriptor, self._lease_fd = self._lease_fd, None
-        if descriptor is not None:
-            # Do not LOCK_UN: the child shares this open-file description and
-            # must retain the flock until it really exits, even after SIGKILL.
-            os.close(descriptor)
+        super()._retire()
 
     def _acquire_lease(self):
         if self.lock_path is None:  # Private injected transports/tests only.
             return None
-        descriptor = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
-                             | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0), 0o600)
         try:
-            info = os.fstat(descriptor)
-            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
-                    or info.st_uid != os.geteuid()):
-                raise ClockUnavailable('Unsafe hardware clock helper lease file')
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise ClockUnavailable('Another hardware clock helper owns the radio lease') from error
-            return descriptor
-        except BaseException:
-            os.close(descriptor)
+            return acquire_lease(self.lock_path, 'hardware clock helper')
+        except OSError as error:
+            if error.errno in (errno.EBUSY, errno.EPERM):
+                raise ClockUnavailable(error.strerror) from error
             raise
 
     def _ensure_process(self):

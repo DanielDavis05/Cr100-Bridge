@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
@@ -139,10 +139,161 @@ class UpdateServiceIntegration(unittest.TestCase):
         self.assertIn('controller firmware will stay unchanged', bridge['MessageBody'])
         self.assertIn('controller firmware stays unchanged', bridge['IntroMessageBody'])
         for message in (official, custom, bridge):
-            for field in ('MessageHeader', 'IntroMessageHeader', 'ContinuePrompt', 'CancelPrompt'):
-                self.assertLessEqual(len(message[field].encode('utf-8')), 39)
-            for field in ('MessageBody', 'IntroMessageBody'):
-                self.assertLessEqual(len(message[field].encode('utf-8')), 510)
+            for name in ('MessageHeader', 'IntroMessageHeader', 'ContinuePrompt', 'CancelPrompt'):
+                self.assertLessEqual(len(message[name].encode('utf-8')), 39)
+            for name in ('MessageBody', 'IntroMessageBody'):
+                self.assertLessEqual(len(message[name].encode('utf-8')), 510)
+
+    def test_advertised_manifest_supersedes_bridge_or_inert_check_without_another_check(self):
+        for demonstration in (True, False):
+            with self.subTest(bridge=demonstration):
+                first = self.check(demonstration=demonstration)
+                old_path = urlsplit(first.get('ManifestURL')).path
+                self.assertEqual(self.update_http(IP_A, old_path)[0], 200)
+                self.stage()
+                item = ET.fromstring(self.service.available_update(IP_A))
+                path = urlsplit(item.get('ManifestURL')).path
+                self.assertNotEqual(self.update_http(IP_B, path)[0], 200)
+                self.assertEqual(self.update_http(IP_A, path, 'HEAD')[0], 200)
+                if demonstration:
+                    self.assertEqual(self.service.message(A)['MessageHeader'], 'Bridge software update')
+                status, body, _ = self.update_http(IP_A, path)
+                self.assertEqual(status, 200)
+                target = ET.fromstring(body).find(".//image[@model='2']").get('version')
+                prompt = self.service.message(A)
+                self.assertEqual(prompt['MessageHeader'], 'Official controller firmware')
+                self.assertIn(target, prompt['MessageBody'])
+                self.assertNotIn('stay unchanged', prompt['MessageBody'])
+                self.assertNotEqual(self.update_http(IP_A, old_path)[0], 200)
+                if demonstration:
+                    self.assertEqual(self.service.coordinator.status(A)['status'], 'cancelled')
+                self.manager.cancel_controller(A)
+                self.assertEqual(self.service.message(A)['AllowUpdate'], 'false')
+
+    def test_release_lookup_cannot_replace_a_manifest_fetched_while_it_was_running(self):
+        service = self.service
+        service.release_updater = Mock()
+        fetched = {}
+
+        def lookup():
+            self.stage()
+            item = ET.fromstring(service.available_update(IP_A))
+            path = urlsplit(item.get('ManifestURL')).path
+            status, body, *_ = service.request('GET', path, IP_A, {}, b'')
+            self.assertEqual(status, 200)
+            fetched['url'] = item.get('ManifestURL')
+            fetched['image'] = ET.fromstring(body).find(".//image[@model='2']")
+            return dict(available=True, current_commit='a' * 40, target_commit='b' * 40)
+
+        service.release_updater.check_for_update.side_effect = lookup
+        result = service.check(IP_A, dict(UpdateType='Software', CachedOnly='0', Version=''))
+        self.assertEqual(ET.fromstring(result['UpdateItem']).get('ManifestURL'), fetched['url'])
+        self.assertTrue(service.offers[A]['manifest_fetched'])
+        self.assertIsNone(service.coordinator.status(A))
+        message = service.message(A)
+        self.assertIn(fetched['image'].get('version'), message['MessageBody'])
+        self.assertNotIn('unchanged', message['MessageBody'])
+        self.assertEqual(service.request('HEAD', urlsplit(fetched['image'].text).path, IP_A, {}, b'')[0], 200)
+
+    def test_older_release_lookup_does_not_replace_a_newer_check_for_the_same_controller(self):
+        service = self.service
+        service.release_updater = Mock()
+        args = dict(UpdateType='Software', CachedOnly='0', Version='')
+        newer = {}
+
+        def lookup():
+            release = dict(available=True, current_commit='a' * 40, target_commit='c' * 40)
+            with patch.object(service.release_updater, 'check_for_update', return_value=release):
+                newer.update(service.check(IP_A, args))
+            return dict(release, target_commit='b' * 40)
+
+        service.release_updater.check_for_update.side_effect = lookup
+        self.assertEqual(service.check(IP_A, args), newer)
+        self.assertEqual(service.coordinator.status(A)['target_commit'], 'c' * 40)
+        self.assertIn('cccccccc', service.message(A)['MessageBody'])
+
+    def test_release_lookup_rechecks_firmware_armed_without_a_manifest_fetch(self):
+        service = self.service
+        service.release_updater = Mock()
+        args = dict(UpdateType='Software', CachedOnly='0', Version='')
+
+        def lookup():
+            service.check(IP_B, args, demonstration=True)
+            self.stage(force=True)
+            return dict(available=True, current_commit='a' * 40, target_commit='b' * 40)
+
+        service.release_updater.check_for_update.side_effect = lookup
+        result = service.check(IP_A, args)
+        self.assertIn(self.manager.selection(A)['token'], result['UpdateItem'])
+        self.assertTrue(self.manager.status(A)['prompt_acknowledged'])
+        self.assertIsNone(service.coordinator.status(A))
+        self.assertEqual(service.message(B)['MessageHeader'], 'Bridge software update')
+
+    def controller_first_recovery(self):
+        self.stage()
+        selection = self.manager.selection(A)
+        token = selection['token']
+        self.manager.controller_started(token, A)
+        self.manager.controller_delivered(token, A, size=selection['size'])
+        self.service.observe(IP_A, 'Sonos/25.2-50130 (CR100)')
+        return token
+
+    def test_release_lookup_does_not_retire_a_newer_player_recovery_manifest(self):
+        service = self.service
+        service.release_updater = Mock()
+
+        def lookup():
+            self.controller_first_recovery()
+            item = ET.fromstring(service.available_update(IP_A))
+            path = urlsplit(item.get('ManifestURL')).path
+            self.assertEqual(service.request('GET', path, IP_A, {}, b'')[0], 200)
+            return dict(available=True, current_commit='a' * 40, target_commit='b' * 40)
+
+        service.release_updater.check_for_update.side_effect = lookup
+        result = service.check(IP_A, dict(UpdateType='Software', CachedOnly='0', Version=''))
+        self.assertEqual(result['UpdateItem'], service.available_update(IP_A))
+        self.assertIn('/recovery.upm', result['UpdateItem'])
+        self.assertEqual(service.message(A)['MessageHeader'], 'Finishing system update')
+        self.assertIsNone(service.coordinator.status(A))
+
+    def test_new_bridge_check_retires_pending_recovery_and_its_old_urls(self):
+        self.stage()
+        item = self.check()
+        path = urlsplit(item.get('ManifestURL')).path
+        status, body, _ = self.update_http(IP_A, path)
+        self.assertEqual(status, 200)
+        images = {image.get('model'): image.text for image in ET.fromstring(body).find('update_list')}
+        self.assertEqual(self.update_http(IP_A, urlsplit(images['2']).path)[0], 200)
+        self.service.observe(IP_A, 'Sonos/25.2-50130 (CR100)')
+        recovery = ET.fromstring(self.service.available_update(IP_A))
+        recovery_path = urlsplit(recovery.get('ManifestURL')).path
+        self.assertIn('/recovery.upm', recovery_path)
+        self.assertEqual(self.update_http(IP_A, recovery_path)[0], 200)
+        self.assertEqual(self.service.message(A)['MessageHeader'], 'Finishing system update')
+        bridge = self.check(current='25.2-50130', demonstration=True)
+        self.assertEqual(self.service.message(A)['MessageHeader'], 'Bridge software update')
+        self.assertIsNone(online_updates.UpdateManager(self.config).compatibility_selection(A))
+        self.assertEqual(self.manager.status(A)['status'], 'completed')
+        for old in (path, recovery_path):
+            self.assertNotEqual(self.update_http(IP_A, old)[0], 200)
+        self.assertEqual(self.begin(self.room, images['1'])[0], 500)
+        self.assertEqual(self.update_http(IP_A, urlsplit(bridge.get('ManifestURL')).path)[0], 200)
+        self.assertEqual(self.service.message(A)['MessageHeader'], 'Bridge software update')
+
+    def test_bridge_phase_normalizes_truncated_http_and_compressed_input(self):
+        updater = Mock(restart_callback=None)
+        service = update_service.UpdateService(self.house, self.manager, '127.0.0.1',
+                                               release_updater=updater, recover=False)
+        self.addCleanup(service.close)
+        self.assertIs(service.coordinator.activation_status, updater.activation_status)
+        receipt = service.coordinator.offer(A, ['one'], service.version,
+                                           release=dict(current_commit='a' * 40, target_commit='b' * 40))
+        for error in (http.client.IncompleteRead(b'partial'), EOFError('truncated gzip')):
+            with self.subTest(error=type(error).__name__):
+                updater.download.side_effect = error
+                with self.assertRaises(update_service.UpdateTransportError) as raised:
+                    service.run_bridge_phase(A, receipt['token'], 'one', 'DOWNLOAD', Mock())
+                self.assertIs(raised.exception.__cause__, error)
 
     def test_paired_native_build_report_completes_only_its_exact_downloaded_image(self):
         marker = 'cfw3:' + 'ab' * 32
@@ -156,11 +307,13 @@ class UpdateServiceIntegration(unittest.TestCase):
                 path='/SystemProperties/Control', extra_headers={
                     'User-Agent': 'Linux UPnP/1.0 Sonos/%s (CR100)' % version})[0]
 
-        self.assertEqual(report(IP_A, marker), 200)
+        self.assertEqual(report(IP_A, next(iter(online_updates.KNOWN_CFW_BUILDS))), 200)
         self.assertEqual(self.manager.status(A)['status'], 'armed')
         self.assertEqual(self.manager.firmware_identity(A)['classification'], 'custom')
         self.assertEqual(self.manager.firmware_identity(B)['classification'], 'stock')
-        self.manager.controller_started(self.manager.selection(A)['token'], A)
+        token = self.manager.selection(A)['token']
+        self.manager.controller_started(token, A)
+        self.manager.controller_delivered(token, A)
         self.assertEqual(report(IP_B, marker), 500)
         self.assertEqual(self.manager.firmware_identity(B)['classification'], 'stock')
         self.assertEqual(self.manager.status(A)['status'], 'downloading')
@@ -261,9 +414,14 @@ class UpdateServiceIntegration(unittest.TestCase):
             staged = self.manager.stage_controller(A, package, arm=False, current_version='25.2-50130')
             self.assertEqual(staged['cfw_release'], release)
             self.assertEqual(self.manager.firmware_identity(A)['release'], release)
+            # A different installed release makes the post-transfer signed
+            # report evidence of a change, unlike a periodic repeat.
+            self.assertEqual(report(IP_A, stale), 200)
             self.manager.arm_controller(A, current_version='25.2-50130',
                 expected_sha256=staged['sha256'], allow_unverified=True)
-            self.manager.controller_started(self.manager.selection(A)['token'], A)
+            token = self.manager.selection(A)['token']
+            self.manager.controller_started(token, A)
+            self.manager.controller_delivered(token, A)
             self.assertEqual(report(IP_B, signed), 200)
             self.assertEqual(report(IP_A, marker, 'CR100_CFWBuild'), 200)
             self.assertEqual(report(IP_A, stale), 500)
@@ -378,7 +536,13 @@ class UpdateServiceIntegration(unittest.TestCase):
         try:
             connection.request(method, path, headers=headers or {})
             response = connection.getresponse()
-            return response.status, response.read(), dict(response.getheaders())
+            body = response.read()
+            if method == 'GET' and response.status == 200 and response.getheader('Content-Type') == 'application/octet-stream':
+                # Reading Content-Length can finish before the server records
+                # its successful write. Model a subsequent controller boot.
+                wait_for(lambda: self.manager.status(ADDRESSES[source]).get('download_completed_at') is not None,
+                         timeout=2)
+            return response.status, body, dict(response.getheaders())
         finally:
             connection.close()
 
@@ -722,6 +886,66 @@ class UpdateServiceIntegration(unittest.TestCase):
                 self.assertEqual(self.manager.status(A)['status'], 'downloading')
                 self.manager.cancel_controller(A)
 
+    def test_matching_heartbeat_before_eof_cannot_hide_interruption_on_either_url(self):
+        marker = 'cfw3:' + 'ab' * 32
+        version = '25.2-50130'
+        package, _ = build_test_package(rootfs=build_test_cramfs(build_test_movie(marker)))
+        for suffix in ('25.2-50130/^25.2-50130', '25.2-50130/25.2-50130-1-2.upd',
+                       'begindefault-1-2.upd?cmaj=16'):
+            with self.subTest(suffix=suffix):
+                self.manager.stage_controller(A, package, current_version=version)
+                self.manager.report_build(A, marker, version)
+                token = self.manager.selection(A)['token']
+                path = '/updates/controller/%s/%s' % (token, suffix)
+                seen = []
+
+                def interrupted(source, output, _):
+                    output.write(source.read(16))
+                    seen.append(self.manager.report_build(A, marker, version))
+                    raise ConnectionResetError('Interrupted before EOF')
+
+                with patch('update_transport.shutil.copyfileobj', side_effect=interrupted):
+                    with self.assertRaises(http.client.IncompleteRead):
+                        self.update_http(IP_A, path)
+                wait_for(lambda: self.manager.status(A)['status'] == 'failed', timeout=2)
+                self.assertEqual([record['status'] for record in seen], ['downloading'])
+                self.assertNotIn('download_completed_at', self.manager.status(A))
+                self.assertIsNone(self.manager.compatibility_selection(A, token))
+
+    def test_withdrawal_during_download_blocks_new_checks_but_keeps_original_receipt(self):
+        self.manager.stage_controller(A, self.package, current_version='24.1-75101', source='latest')
+        item = self.check()
+        path = urlsplit(item.get('ManifestURL')).path
+        code, body, _ = self.update_http(IP_A, path)
+        self.assertEqual(code, 200)
+        package = urlsplit(ET.fromstring(body).find(".//image[@model='2']").text).path
+        legacy = urlsplit(item.get('UpdateURL')).path + 'default-1-2.upd'
+        withdrawn = threading.Event()
+
+        def transfer(source, output, _):
+            withdrawn.set()
+            output.write(source.read())
+
+        def warning(*_):
+            return 'Publisher withdrawal.' if withdrawn.is_set() else ''
+
+        with patch.object(online_updates, 'withdrawal_warning', side_effect=warning):
+            with patch('update_transport.shutil.copyfileobj', side_effect=transfer):
+                self.assertEqual(self.update_http(IP_A, package)[:2], (200, self.package))
+            self.assertTrue(self.manager.status(A)['withdrawn'])
+            self.assertIn('/clear.upm', self.service.available_update(IP_A))
+            self.assertEqual(self.service.message(A)['AllowUpdate'], 'false')
+            for old in (path, package, legacy):
+                self.assertNotEqual(self.update_http(IP_A, old)[0], 200)
+            fresh = self.check()
+            code, body, _ = self.update_http(IP_A, urlsplit(fresh.get('ManifestURL')).path)
+            self.assertEqual(code, 200)
+            self.assertIsNone(ET.fromstring(body).find(".//image[@model='2']"))
+            self.assertEqual(self.manager.status(A)['status'], 'downloading')
+            self.service.observe(IP_A, 'Sonos/25.2-50130 (CR100)')
+            self.assertEqual(self.manager.status(A)['status'], 'completed')
+            self.assertNotEqual(self.update_http(IP_A, package)[0], 200)
+
     def test_late_download_failure_cannot_fail_another_controller_or_replacement_token(self):
         self.stage()
         self.check()
@@ -894,12 +1118,43 @@ class UpdateServiceIntegration(unittest.TestCase):
                 self.finish_player()
                 wait_for(lambda: self.service.coordinator.status(A)['status'] == 'completed', timeout=3)
                 self.assertEqual(self.manager.status(A)['status'], 'completed')
+                self.assertIsNone(self.manager.compatibility_selection(A))
+                self.assertEqual(self.service.message(A)['AllowUpdate'], 'false')
+                self.assertNotEqual(self.update_http(IP_A, old_manifest)[0], 200)
+                self.assertIn('/clear.upm', self.service.available_update(IP_A))
                 self.assertEqual(self.service.version, self.service.base_version)
                 for player in self.house.devices():
                     self.assertEqual(player.config.boot_sequence, before[player.config.udn] + 1)
                 self.manager.cancel_controller(A)
                 self.assertNotEqual(self.update_http(IP_A, old_manifest)[0], 200)
                 self.assertEqual(self.begin(self.room, images['1'].text)[0], 500)
+        self.assertEqual(self.backend.calls, [])
+
+    def test_controller_first_recovery_accepts_a_second_begin_after_the_first_player_restarts(self):
+        token = self.controller_first_recovery()
+        item = ET.fromstring(self.service.available_update(IP_A))
+        path = urlsplit(item.get('ManifestURL')).path
+        self.assertIn('/recovery.upm', path)
+        before = {p.config.udn: p.config.boot_sequence for p in self.house.devices()}
+        for player in (self.room, self.bridge):
+            status, body, _ = self.update_http(IP_A, path)
+            self.assertEqual(status, 200, body)
+            image, = ET.fromstring(body).find('update_list')
+            self.assertEqual(image.get('model'), '1')
+            self.assertEqual(self.begin(player, image.text)[0], 200)
+            self.finish_player()
+            wait_for(lambda: self.service.coordinator.status(A)['status'] == 'completed', timeout=3)
+            self.assertIsNone(self.service.coordinator.active)
+            if player is self.room:
+                self.assertEqual(self.manager.compatibility_selection(A, token)['kind'], 'controller-recovery')
+                self.assertEqual(self.bridge.config.boot_sequence, before[self.bridge.config.udn])
+                self.assertEqual(self.service.message(A)['MessageHeader'], 'Finishing system update')
+        self.assertIsNone(self.manager.compatibility_selection(A, token))
+        self.assertNotEqual(self.update_http(IP_A, path)[0], 200)
+        self.assertIn('/clear.upm', self.service.available_update(IP_A))
+        for player in self.house.devices():
+            self.assertEqual(player.config.boot_sequence, before[player.config.udn] + 1)
+        self.assertIsNone(self.service.coordinator.installed_version)
         self.assertEqual(self.backend.calls, [])
 
     def test_recovery_available_software_gena_is_scoped_live_and_present_at_subscribe(self):
@@ -1026,6 +1281,22 @@ class UpdateServiceIntegration(unittest.TestCase):
         self.service.tick()
         self.assert_clear_manifest(self.service.available_update(IP_A))
         self.assertIsNone(self.manager.selection(A))
+        self.manager.stage_controller(A, self.package, arm=False)
+        restored = update_service.UpdateService(self.house, online_updates.UpdateManager(self.config),
+            '127.0.0.1', tls_port=None, http_port=0, tcp_port=0, phase_delay=0)
+        self.addCleanup(restored.close)
+        self.assertEqual(restored.available_update(IP_A), '')
+        restored.observe(IP_A, 'Sonos/25.2-50130 (CR100)')
+        restored.tick()
+        notice = restored.available_update(IP_A)
+        self.assertIn('/clear.upm', notice)
+        self.assertEqual(restored.available_update(IP_B), '')
+        path = urlsplit(ET.fromstring(notice).get('ManifestURL')).path
+        code, body, *_ = restored.request('GET', path, IP_A, {}, b'')
+        self.assertEqual(code, 200)
+        self.assertIsNone(ET.fromstring(body).find(".//image[@model='2']"))
+        self.manager.arm_controller(A)
+        self.assertEqual(restored.request('GET', path, IP_A, {}, b'')[0], 410)
 
     def test_controller_player_begin_rejects_wrong_source_url_flags_options_and_hidden_udn(self):
         images = self.controller_player_offer()

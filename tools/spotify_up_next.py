@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import dataclass, field
 import hashlib
 import re
 import secrets
@@ -10,6 +11,7 @@ import time
 
 from backends import BackendError
 from content import ContentError, Node, PAGE_LIMIT, TRACK_CLASS
+from provider_playback import guard_writes
 from sonos_upnp import UPnPFault, soap
 from spotify_client import SpotifyError
 from spotify_connect import DEVICE, SpotifyConnect, _base
@@ -23,16 +25,50 @@ CACHE_SECONDS = 3
 MAX_QUEUE = 80
 
 
+def _identity(track):
+    return track.uri, track.uid, track.provider
+
+
+def _queued(track):
+    return track.provider == 'queue' and track.uri != 'spotify:delimiter'
+
+
+def _number(args, name):
+    value = str(args.get(name, ''))
+    if not re.fullmatch('[0-9]{1,10}', value) or not 0 < int(value) <= 0xffffffff:
+        raise BackendError(STALE)
+    return int(value)
+
+
+def _encode_track(track):
+    if isinstance(track, dict):
+        return track
+    from google.protobuf.json_format import MessageToDict
+    return MessageToDict(track, preserving_proto_field_name=True)
+
+
+@dataclass
+class _View:
+    """Only rows actually returned to this controller at one queue revision."""
+    receiver_key: tuple
+    source: str
+    revision: tuple
+    update: int
+    seen: dict = field(default_factory=dict, compare=False)
+
+    def require(self, rows, indices):
+        for index in indices:
+            if not 0 <= index < len(rows) or self.seen.get(index) != _identity(rows[index]):
+                raise BackendError(STALE)
+
+
 def set_up_next(connect, receiver, state, tracks):
+    if not state.queue_revision:
+        raise BackendError(STALE)
     if len(state.next_tracks) >= MAX_QUEUE and state.next_tracks[-1].provider == 'queue':
         raise BackendError('Spotify Up Next is too long to edit safely from the controller.')
-    def encode(track):
-        if isinstance(track, dict): return track
-        from google.protobuf.json_format import MessageToDict
-        return MessageToDict(track, preserving_proto_field_name=True)
-
-    connect.queue_command(receiver, 'set_queue', next_tracks=[encode(t) for t in tracks],
-                          prev_tracks=[encode(t) for t in state.prev_tracks],
+    connect.queue_command(receiver, 'set_queue', next_tracks=[_encode_track(t) for t in tracks],
+                          prev_tracks=[_encode_track(t) for t in state.prev_tracks],
                           queue_revision=state.queue_revision)
 
 
@@ -96,7 +132,8 @@ class SpotifyUpNext:
             media = soap(base, 'AVTransport', 'GetMediaInfo', [('InstanceID', 0)], 4)
         except UPnPFault:
             raise BackendError(UNAVAILABLE) from None
-        if not media.get('CurrentURI', '').startswith(SOURCE) or self._key(room) != key:
+        if (not media.get('CurrentURI', '').startswith(SOURCE) or self._key(room) != key
+                or room.track_reference() != source or not self.applies(room)):
             raise BackendError(UNAVAILABLE)
         result = (receiver, state)
         self.snapshots[key] = (time.monotonic() + CACHE_SECONDS, source, *result)
@@ -109,7 +146,10 @@ class SpotifyUpNext:
     @staticmethod
     def _revision(receiver, state):
         return (receiver, state.session_id, state.playback_id, state.context_uri, state.queue_revision,
-                state.track.uri, tuple((track.uri, track.uid, track.provider) for track in state.next_tracks))
+                _identity(state.track), tuple(map(_identity, state.next_tracks)))
+
+    def _view(self, room, receiver, state):
+        return _View(self._key(room), room.track_reference(), self._revision(receiver, state), room.queue_version())
 
     def token(self, room):
         cached = self.snapshots.get(self._key(room))
@@ -169,7 +209,7 @@ class SpotifyUpNext:
                     uri=track.uri, artist=track.metadata.get('artist_name') or artists,
                     album=track.metadata.get('album_title') or (item.get('album') or {}).get('name', ''))
 
-    def browse(self, room, address, udn, object_id, flag, start, count):
+    def browse(self, room, address, udn, object_id, flag, start, count, *, with_update=False):
         with self.lock:
             view = (room.key, address)
             if not self.applies(room):
@@ -180,7 +220,14 @@ class SpotifyUpNext:
             except BackendError as error:
                 raise ContentError(720, str(error)) from None
             rows = self._rows(state)
+            current = self._view(room, receiver, state)
+            observed = self.views.get(view)
+            if observed != current:
+                if flag != 'BrowseMetadata' and start:
+                    raise ContentError(720, STALE)
+                observed = current
             if flag == 'BrowseMetadata':
+                page = []
                 if object_id == 'Q:0':
                     nodes = [Node('Q:0', 'Q:', 'Spotify Up Next', None, None, True,
                                   'object.container', child_count=len(rows))]
@@ -189,32 +236,41 @@ class SpotifyUpNext:
                     index = int(match[1]) if match else 0
                     if not 1 <= index <= len(rows):
                         raise ContentError(701, 'No such Spotify queue item')
-                    self._metadata([rows[index - 1]])
-                    nodes = [self._node(rows[index - 1], index)]
-                return room.content.didl(nodes, udn, queue_source='spotify'), 1, 1
-            if object_id != 'Q:0':
-                raise ContentError(701, 'No such Spotify queue container')
-            revision = self._revision(receiver, state)
-            if start and self.views.get(view) != revision:
-                raise ContentError(720, STALE)
-            self.views[view] = revision
+                    start, page = index - 1, [rows[index - 1]]
+                    self._metadata(page)
+                    nodes = [self._node(page[0], index)]
+                result = room.content.didl(nodes, udn, queue_source='spotify'), 1, 1
+            else:
+                if object_id != 'Q:0' or start < 0 or count < 0:
+                    raise ContentError(701, 'No such Spotify queue container')
+                page = rows[start:start + min(count or PAGE_LIMIT, PAGE_LIMIT)]
+                self._metadata(page)
+                nodes = [self._node(track, i) for i, track in enumerate(page, start + 1)]
+                result = room.content.didl(nodes, udn), len(nodes), len(rows)
+                self.watch = (room, time.monotonic() + 120)
+                if self.thread is None:
+                    self.thread = threading.Thread(target=self._poll, name='spotify-up-next', daemon=True)
+                    self.thread.start()
+            observed.seen.update((i, _identity(track)) for i, track in enumerate(page, start))
+            self.views[view] = observed
             self.views.move_to_end(view)
             while len(self.views) > 128:
                 self.views.popitem(last=False)
-            self.watch = (room, time.monotonic() + 120)
-            if self.thread is None:
-                self.thread = threading.Thread(target=self._poll, name='spotify-up-next', daemon=True)
-                self.thread.start()
-            page = rows[start:start + min(count or PAGE_LIMIT, PAGE_LIMIT)]
-            self._metadata(page)
-            nodes = [self._node(track, i) for i, track in enumerate(page, start + 1)]
-            return room.content.didl(nodes, udn), len(nodes), len(rows)
+            return (*result, observed.update) if with_update else result
 
     def _set_queue(self, receiver, state, tracks):
         set_up_next(self.connect, receiver, state, tracks)
 
-    def _edit(self, room, receiver, state, tracks):
-        self._set_queue(receiver, state, tracks)
+    def _check_view(self, room, view, *, fresh=False):
+        if (not self.applies(room) or self._key(room) != view.receiver_key or room.track_reference() != view.source
+                or self._view(room, *self._read(room, fresh=fresh)) != view):
+            raise BackendError(STALE)
+
+    def _edit(self, room, receiver, state, tracks, view):
+        # set_queue is conditional on the Spotify queue_revision. Check
+        # that the physical route still matches after command preparation.
+        with guard_writes(lambda: self._check_view(room, view)):
+            self._set_queue(receiver, state, tracks)
         self.snapshots.clear()
         room.queue_edited()
 
@@ -225,12 +281,13 @@ class SpotifyUpNext:
             receiver, state = self._read(room, fresh=True)
             track = {'uri': uri, 'provider': 'queue', 'metadata': {'is_queued': 'true'}}
             existing = self._rows(state)
-            pending = sum(t.provider == 'queue' for t in state.next_tracks)
+            pending = sum(map(_queued, state.next_tracks))
             if pending >= MAX_QUEUE:
                 raise BackendError('Spotify Up Next is full.')
             if as_next and pending:
                 track['uid'] = 'q' + secrets.token_hex(8)
-                self._edit(room, receiver, state, [track, *state.next_tracks][:MAX_QUEUE])
+                self._edit(room, receiver, state, [track, *state.next_tracks][:MAX_QUEUE],
+                           self._view(room, receiver, state))
             else:
                 self.connect.queue_command(receiver, 'add_to_queue', track=track)
                 self.snapshots.clear()
@@ -255,41 +312,54 @@ class SpotifyUpNext:
             receiver, state = self._read(room, fresh=True)
             if use_queue:
                 return {}
-            if observed != self._revision(receiver, state):
+            current = self._view(room, receiver, state)
+            # Older controllers omit UpdateID or send zero. They still need a
+            # matching observed occurrence and speaker revision.
+            if (not address or observed != current or not state.queue_revision
+                    or str(args.get('UpdateID', '0')) not in ('0', str(current.update))):
                 raise BackendError(STALE)
             rows = self._rows(state)
             upcoming = list(state.next_tracks)
             if play_row:
-                index = int(args['Target']) - 1
+                index = _number(args, 'Target') - 1
+                observed.require(rows, [index])
                 if index == 0:
                     return {}
-                if not 0 < index < len(rows):
+                # skip_next addresses a track, not an offset. Never guess
+                # between two otherwise indistinguishable queued occurrences.
+                if sum(_identity(t) == _identity(rows[index]) for t in rows[1:]) != 1:
                     raise BackendError(STALE)
-                from google.protobuf.json_format import MessageToDict
-                self.connect.queue_command(receiver, 'skip_next',
-                                           track=MessageToDict(rows[index], preserving_proto_field_name=True))
+                # Spotify's skip_next has no conditional revision field.
+                # Recheck after credentials and the server have resolved.
+                with guard_writes(lambda: self._check_view(room, current, fresh=True)):
+                    self.connect.queue_command(receiver, 'skip_next', track=_encode_track(rows[index]))
                 self.snapshots.clear()
                 return {}
             if clear:
-                updated = [t for t in upcoming if t.provider != 'queue']
+                observed.require(rows, (i for i, t in enumerate(rows) if i and t.provider == 'queue'))
+                updated = [t for t in upcoming if not _queued(t)]
             elif remove:
-                match = ROW.fullmatch(args.get('ObjectID', ''))
+                match = ROW.fullmatch(args.get('ObjectID') or '')
                 index = int(match[1]) - 1 if match else -1
                 if not 0 < index < len(rows) or rows[index].provider != 'queue':
                     raise BackendError('Only tracks added to the Spotify queue can be removed.')
+                observed.require(rows, [index])
                 positions = [i for i, t in enumerate(upcoming) if t.uri != 'spotify:delimiter']
                 del upcoming[positions[index - 1]]
-                self._edit(room, receiver, state, upcoming)
+                self._edit(room, receiver, state, upcoming, current)
                 return {}
             else:
-                start = int(args['StartingIndex']) - 1
-                count = int(args['NumberOfTracks'])
-                before = int(args['InsertBefore']) - 1
+                start = _number(args, 'StartingIndex') - 1
+                count = _number(args, 'NumberOfTracks')
+                before = _number(args, 'InsertBefore') - 1
                 queued_rows = [i for i, t in enumerate(rows) if i and t.provider == 'queue']
-                if not queued_rows or count <= 0 or start not in queued_rows or start + count - 1 not in queued_rows \
+                if not queued_rows or start not in queued_rows or start + count - 1 not in queued_rows \
                         or any(t.provider != 'queue' for t in rows[start:start + count]) \
                         or not queued_rows[0] <= before <= queued_rows[-1] + 1:
                     raise BackendError('Only tracks added to the Spotify queue can be reordered.')
+                # Include the insertion anchor when it is a real row. An
+                # end-of-queue insertion instead requires the final row.
+                observed.require(rows, range(min(start, before), min(len(rows), max(start + count, before + 1))))
                 if start <= before <= start + count:
                     return {}
                 moved = rows[start:start + count]
@@ -297,7 +367,7 @@ class SpotifyUpNext:
                 insert = sum(i < before and not start <= i < start + count for i in queued_rows)
                 queued[insert:insert] = moved
                 ordered = iter(queued)
-                updated = [next(ordered) if t.provider == 'queue' else t for t in upcoming]
+                updated = [next(ordered) if _queued(t) else t for t in upcoming]
             if updated != upcoming:
-                self._edit(room, receiver, state, updated)
+                self._edit(room, receiver, state, updated, current)
             return {}
