@@ -9,7 +9,7 @@ Includes:
   Spotify Web API (/v1/me, /playlists, /albums, /tracks, /search, /artists),
   spclient rootlist folders + autoplay protobuf + connect-state commands, apresolve,
   and a ZeroConf Spotify Connect receiver (/spotifyzc).
-- FakeGitHubReleases: serves /repos/<repo>/commits/<ref>, /compare/<a>...<b>, and
+- FakeGitHubReleases: serves /repos/<repo>/commits?per_page=1&sha=<ref>, /compare/<a>...<b>, and
   /tar.gz/<sha> carrying a real tar.gz archive for BridgeReleaseUpdater E2E tests.
 """
 from __future__ import annotations
@@ -270,11 +270,11 @@ class FakeGitHubServer:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 srv.requests.append(self.path)
-                if self.path.startswith(f'/repos/{srv.repo}/commits/'):
-                    body = json.dumps({
+                if self.path.startswith(f'/repos/{srv.repo}/commits?per_page=1&sha='):
+                    body = json.dumps([{
                         'sha': srv.head_sha,
                         'commit': {'message': 'E2E release commit\n\nDetails', 'committer': {'date': '2026-12-09T12:00:00Z'}},
-                    }).encode()
+                    }]).encode()
                     self.send_response(200)
                     self.send_header('Content-Type', 'application/json')
                     self.send_header('Content-Length', str(len(body)))

@@ -616,11 +616,13 @@ class BridgeReleaseUpdater:
     def _branch_head(self, source):
         for ref in source.branches:
             try:
-                payload = self._github_json(source.repo, f'commits/{quote(ref, safe="/")}')
+                # Listing one commit gives us the SHA and message without file patches.
+                commits = self._github_json(source.repo, f'commits?per_page=1&sha={quote(ref, safe="")}')
                 break
             except urllib.error.HTTPError as error:
                 if error.code not in (404, 422) or ref == source.branches[-1]:
                     raise
+        payload = commits[0] if isinstance(commits, list) and commits else None
         sha = payload.get('sha') if isinstance(payload, dict) else None
         if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
             raise ValueError('Invalid commit SHA returned by GitHub')

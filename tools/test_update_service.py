@@ -1502,10 +1502,10 @@ class GitHubSelfUpdateIntegration(unittest.TestCase):
             if req.full_url.startswith('https://api.github.com/'):
                 if self.api_error is not None:
                     raise self.api_error
-                body = json.dumps({
+                body = json.dumps([{
                     'sha': self.commit_b,
                     'commit': {'message': 'Support Pi 3B+ and self-updates'},
-                }).encode()
+                }]).encode()
             elif req.full_url.startswith('https://codeload.github.com/'):
                 body = self.tarball
             else:

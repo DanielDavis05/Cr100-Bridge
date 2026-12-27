@@ -725,15 +725,15 @@ class BridgeUpdaterTests(unittest.TestCase):
         now = [100.0]
         calls = []
         responses = [
-            _FakeResponse(json.dumps({
+            _FakeResponse(json.dumps([{
                 'sha': self.commit_b,
                 'commit': {'message': 'Add GitHub bridge self-update\n\nBody text'},
-            }).encode()),
+            }]).encode()),
             OSError('offline'),
-            _FakeResponse(json.dumps({
+            _FakeResponse(json.dumps([{
                 'sha': self.commit_a,
                 'commit': {'message': 'Already current'},
-            }).encode()),
+            }]).encode()),
         ]
 
         def opener(req, timeout=None):
@@ -756,6 +756,9 @@ class BridgeUpdaterTests(unittest.TestCase):
         self.assertEqual(first['summary'], 'Add GitHub bridge self-update')
         self.assertEqual(first['repo'], 'DanielDavis05/Cr100-Bridge')
         self.assertEqual(first['branch'], 'master')
+        self.assertEqual(calls, [
+            'https://api.github.com/repos/DanielDavis05/Cr100-Bridge/commits?per_page=1&sha=master',
+        ])
 
         # Cached within TTL
         second = updater.check_for_update()
@@ -792,11 +795,11 @@ class BridgeUpdaterTests(unittest.TestCase):
                        (dev, next_dev): 'ahead', (next_dev, dev): 'behind'}
 
         def opener(request, timeout):
-            path = request.full_url.split('/Cr100-Bridge/', 1)[1].split('?')[0]
-            operation, target = path.split('/')
-            if operation == 'commits':
-                payload = {'sha': heads[target]}
+            path = request.full_url.split('/Cr100-Bridge/', 1)[1]
+            if path.startswith('commits?per_page=1&sha='):
+                payload = [{'sha': heads[path.split('&sha=')[1]]}]
             else:
+                target = path.split('/')[1].split('?')[0]
                 payload = {'status': comparisons[tuple(target.split('...'))]}
             return _FakeResponse(json.dumps(payload).encode())
 
@@ -1002,13 +1005,13 @@ class BridgeUpdaterTests(unittest.TestCase):
 
         def opener(req, timeout=None):
             calls.append(req.full_url)
-            if req.full_url.endswith('/commits/master'):
+            if req.full_url.endswith('/commits?per_page=1&sha=master'):
                 raise urllib.error.HTTPError(req.full_url, 422, 'Unprocessable Entity', {}, None)
-            if req.full_url.endswith('/commits/HEAD'):
-                return _FakeResponse(json.dumps({
+            if req.full_url.endswith('/commits?per_page=1&sha=HEAD'):
+                return _FakeResponse(json.dumps([{
                     'sha': self.commit_b,
                     'commit': {'message': 'Commit on the default branch'},
-                }).encode())
+                }]).encode())
             raise AssertionError('Unexpected URL: ' + req.full_url)
 
         updater = bridge_updater.BridgeReleaseUpdater(
@@ -1021,7 +1024,7 @@ class BridgeUpdaterTests(unittest.TestCase):
         self.assertTrue(result['available'])
         self.assertEqual(result['branch'], 'HEAD')
         self.assertEqual(result['target_commit'], self.commit_b)
-        self.assertEqual([url.rpartition('/commits/')[2] for url in calls], ['master', 'HEAD'])
+        self.assertEqual([url.rpartition('&sha=')[2] for url in calls], ['master', 'HEAD'])
 
         # Explicit branch overrides do not fall back
         self.config.write_text(json.dumps({'updates': {'branch': 'custom-branch'}}))

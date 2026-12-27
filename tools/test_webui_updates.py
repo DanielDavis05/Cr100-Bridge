@@ -186,7 +186,7 @@ class FirmwareHttp(unittest.TestCase):
         commit = 'b' * 40
         self.root.joinpath('build-info.json').write_text(json.dumps({'version': 'master', 'commit': commit}))
         updater = BridgeReleaseUpdater(self.config, current_root=self.root, install_root=self.root / 'install')
-        updater._github_json = Mock(return_value={'sha': commit})
+        updater._github_json = Mock(return_value=[{'sha': commit}])
         self.bridge._bridge_release_updater = updater
         url = '/api/bridge/update-channel'
         self.assertEqual(self.call('PUT', url, {'channel': 'dev'}, authenticated=False)[0], 401)
@@ -196,7 +196,7 @@ class FirmwareHttp(unittest.TestCase):
         self.assertEqual(self.call('PUT', url, {'channel': 'other'})[0], 400)
         status, offer = self.call('PUT', url, {'channel': 'dev'})
         self.assertEqual((status, offer['channel'], offer['branch'], offer['available']), (200, 'dev', 'dev', False))
-        updater._github_json.assert_called_once_with('DanielDavis05/Cr100-Bridge', 'commits/dev')
+        updater._github_json.assert_called_once_with('DanielDavis05/Cr100-Bridge', 'commits?per_page=1&sha=dev')
         self.assertEqual(self.call('GET', '/api/bridge')[1]['channel'], 'dev')
 
     def test_cached_firmware_identity_is_shared_with_remote_status(self):
