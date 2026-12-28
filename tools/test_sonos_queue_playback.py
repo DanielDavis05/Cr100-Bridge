@@ -8,7 +8,9 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from backends import BackendError
+from controller_queue import ControllerQueue
 import ha_backend
+from ha_content import Content
 from provider_playback import QueueItem, default_sonos_playback, guard_writes
 from room_capabilities import RoomBinding
 import sonos_backend
@@ -264,6 +266,117 @@ class TransportOwnership(unittest.TestCase):
                     self.assertEqual(result['NewQueueLength'], '4')
 
 
+class PlayNowSelection(unittest.TestCase):
+    """R40 sends a separate positional Seek immediately after the verified Add."""
+
+    def stage(self, f, *, mirror=True):
+        f.room.require = Mock()
+        f.backend.changed = Mock()
+        if f.mode == 'ha':
+            f.backend.content = Content(f.backend.ha, binding=f.backend.binding)
+            self.addCleanup(f.backend.content.close)
+            f.states[MEMBER]['attributes']['queue_size'] = len(f.initial)
+            def get_queue(domain, service, entity, **kwargs):
+                self.assertEqual((domain, service, entity), ('sonos', 'get_queue', LEADER))
+                rows = f.speaker.rows if mirror else f.initial
+                return {entity: [{'media_content_id': uri, 'media_title': uri} for uri in rows]}
+            f.backend.ha.call_service.side_effect = get_queue
+        queue = ControllerQueue(f.room)
+        receipt = f.room.enqueue_native_smapi(SINGLE, as_next=True)
+        self.assertEqual(receipt['FirstTrackNumberEnqueued'], '3')
+        queue.remember_add('controller', receipt)
+        return queue
+
+    def seek(self, queue, address='controller', target=3):
+        return queue.dispatch(address, 'Seek', {'Unit': 'TRACK_NR', 'Target': str(target)})
+
+    def test_play_now_survives_late_count_and_stale_ha_queue(self):
+        for mirror in (True, False):
+            for refresh in (False, True):
+                with self.subTest(mirror=mirror, refresh=refresh), PlaybackTarget('ha') as f:
+                    queue = self.stage(f, mirror=mirror)
+                    # The state event and get_queue can catch up in either order.
+                    f.states[MEMBER]['attributes']['queue_size'] = len(f.speaker.rows)
+                    f.room.queue_version()
+                    if refresh:
+                        rows, total, revision = f.room.content.queue_page(MEMBER, 0, 1, fresh=True)
+                        queue.remember('controller', rows, total, revision, f.room.queue_version())
+                    self.seek(queue)
+                    self.assertEqual(f.writes, [ADD, 'Seek'])
+                    self.assertEqual(f.speaker.rows[f.speaker.position - 1], 'requested')
+                    with self.assertRaises(BackendError): self.seek(queue)
+
+    def test_only_the_adding_controller_can_use_the_new_position(self):
+        for mode in ('ha', 'sonos'):
+            with self.subTest(mode=mode), PlaybackTarget(mode) as f:
+                queue = self.stage(f)
+                with self.assertRaises(BackendError): self.seek(queue, 'other')
+                self.seek(queue)
+                self.assertEqual(f.writes, [ADD, 'Seek'])
+                self.assertEqual(f.speaker.position, 3)
+                with self.assertRaises(BackendError): self.seek(queue)
+
+    def test_play_now_refuses_changed_occurrence_or_target_even_with_a_matching_uri(self):
+        for mode in ('ha', 'sonos'):
+            for change in ('revision', 'swap', 'regroup', 'address', 'wrong-row'):
+                with self.subTest(mode=mode, change=change), PlaybackTarget(mode) as f:
+                    queue = self.stage(f)
+                    if change == 'revision': f.speaker.update += 1
+                    if change == 'swap': f.speaker.rows[2] = 'different'
+                    if change == 'regroup': f.ungroup()
+                    if change == 'address': f.move(MEMBER)
+                    with self.assertRaises(BackendError):
+                        self.seek(queue, target=2 if change == 'wrong-row' else 3)
+                    self.assertEqual(f.writes, [ADD])
+
+    def test_play_now_grant_still_expires(self):
+        with PlaybackTarget('ha') as f:
+            queue = self.stage(f)
+            with patch('controller_queue.time') as clock:
+                clock.monotonic.return_value = float('inf')
+                with self.assertRaises(BackendError): self.seek(queue)
+            self.assertEqual(f.writes, [ADD])
+
+    def test_automatic_browse_cannot_retarget_play_now_but_explicit_queue_choice_can(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit), PlaybackTarget('ha') as f:
+                queue = self.stage(f)
+                f.speaker.rows[2] = 'replacement'
+                f.speaker.update += 1
+                f.room.queue_version()
+                rows, total, revision = f.room.content.queue_page(MEMBER, 2, 1, fresh=True)
+                queue.remember('controller', rows, total, revision, f.room.queue_version())
+                if explicit:
+                    f.speaker.current_uri = 'radio'
+                    self.assertEqual(queue.check('controller', 'sonos', 3), 'v1|ok|')
+                    self.seek(queue)
+                    self.assertEqual(f.writes, [ADD, SELECT, 'Seek'])
+                    self.assertEqual(f.speaker.rows[f.speaker.position - 1], 'replacement')
+                else:
+                    with self.assertRaises(BackendError): self.seek(queue)
+                    self.assertEqual(f.writes, [ADD])
+
+    def test_failed_ha_browse_does_not_lose_verified_sonos_insertion(self):
+        with PlaybackTarget('ha') as f:
+            queue = self.stage(f, mirror=False)
+            queue.browse_result('controller', False)
+            self.seek(queue)
+            self.assertEqual(f.writes, [ADD, 'Seek'])
+            self.assertEqual(f.speaker.position, 3)
+
+    def test_reconnect_or_overlapping_ha_writer_cannot_reuse_a_receipt(self):
+        with PlaybackTarget('ha') as f:
+            queue = self.stage(f)
+            with f.room.content.queue_write(LEADER), self.assertRaises(BackendError):
+                self.seek(queue)
+            self.assertEqual(f.writes, [ADD])
+        with PlaybackTarget('ha') as f:
+            queue = self.stage(f)
+            f.backend.ha.connection_generation += 1
+            with self.assertRaises(BackendError): self.seek(queue)
+            self.assertEqual(f.writes, [ADD])
+
+
 class HAQueueOwnership(unittest.TestCase):
     def test_unselected_leader_receives_provider_commands_and_member_departure_aborts_add(self):
         with PlaybackTarget('ha') as f:
@@ -292,7 +405,6 @@ class HAQueueOwnership(unittest.TestCase):
             self.assertEqual(writes, ['replace', 'add'])
 
     def test_ha_removal_uses_conditional_speaker_write_and_rejects_intervening_edits(self):
-        from ha_content import Content
         for change in ('none', 'before_browse', 'after_browse', 'regroup', 'reconnect', 'zero'):
             with self.subTest(change=change), PlaybackTarget('ha') as f:
                 f.room.require = Mock()

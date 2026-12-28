@@ -608,6 +608,10 @@ class HARoom(NativeSettingsRoom):
             raise BackendError('Cannot verify the bridge queue revision')
         return revision[1]
 
+    def select_added(self, selection):
+        with self._queue_write(positional=True):
+            selection.select(self._sonos_transport())
+
     def select_observed(self, number, row):
         from sonos_smapi import select_queue_row
         bridge = self.bridge

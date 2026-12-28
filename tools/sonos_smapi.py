@@ -31,8 +31,8 @@ import xml.etree.ElementTree as ET
 
 from backends import BackendError
 import sonos_upnp
-from provider_playback import (PlaybackTargetChanged, QueueItem, SpotifyPlaybackAdapter, checked_items,
-                               play_queue, try_encodings)
+from provider_playback import (PlaybackTargetChanged, QueueItem, SonosEndpoint, SonosTransport,
+                               SpotifyPlaybackAdapter, checked_items, play_queue, try_encodings)
 from smapi_service import ART_BYTES, IssuedItems, SmapiFault, SmapiService, artwork_jpeg, text
 
 # A Sonos service type encodes the upstream service ID in its high byte.
@@ -249,14 +249,37 @@ def _verify_insertion(before, after, first, count, revision, items):
     return staged
 
 
+@dataclass(frozen=True)
+class NativeQueueSelection:
+    """The first occurrence of a verified insertion on its original renderer."""
+    addressed: SonosEndpoint
+    coordinator: SonosEndpoint
+    number: int
+    total: int
+    revision: int
+    uri: str
+
+    def select(self, transport):
+        if (transport.addressed, transport.coordinator) != (self.addressed, self.coordinator):
+            raise PlaybackTargetChanged('Sonos room or coordinator changed after insertion')
+        select_queue_row(transport, self.number, self.total, self.uri, self.revision)
+
+
 class QueueReceipt(dict):
     """Only the three AVTransport fields go on the wire. Policies can use the verified snapshot."""
-    def __init__(self, first, count, base, queue):
+    def __init__(self, first, count, base, queue, transport=None):
         super().__init__(FirstTrackNumberEnqueued=str(first), NumTracksAdded=str(count),
                          NewQueueLength=str(len(queue.rows)))
         self.queue_base = base
         self.queue_revision = str(queue.revision)
         self.queue_rows = tuple(row[0] for row in queue.rows)
+        # Keep only the selected URI and endpoint snapshots for the subsequent
+        # Seek. A wrapped writer without a verified target gets no such shortcut.
+        self.selection = None
+        if isinstance(transport, SonosTransport) and transport.coordinator.base == base:
+            self.selection = NativeQueueSelection(transport.addressed, transport.coordinator,
+                                                  first, len(queue.rows), queue.revision,
+                                                  self.queue_rows[first - 1])
 
 
 class _UnconfirmedAdd(BackendError):
@@ -304,7 +327,7 @@ def _finish_queue(base, call, before, first, count, revision, items, replace, qu
     after = _queue_snapshot(base)
     staged = _verify_insertion(before, after, first, count, revision, items)
     if not replace:
-        return QueueReceipt(first, count, base, after)
+        return QueueReceipt(first, count, base, after, call)
     if first != len(before.rows) + 1:
         raise BackendError('Sonos did not stage the replacement at the end of the queue')
     if before.rows:
@@ -319,7 +342,7 @@ def _finish_queue(base, call, before, first, count, revision, items, replace, qu
                     or call('GetMediaInfo', ()).get('CurrentURI') != queue_uri):
                 raise BackendError('Sonos queue or source changed before playback')
         play_queue(call, 1, queue_uri, verify=verify)
-    return QueueReceipt(1, count, base, after)
+    return QueueReceipt(1, count, base, after, call)
 
 
 def _rollback_tracks(base, call, before, first, revision, confirmed, pending):
@@ -412,7 +435,7 @@ def enqueue_native_plan(plan, base, call, *, as_next=False, desired=0, replace=F
             raise
         first = desired or len(before.rows) + 1
         _verify_insertion(before, after, first, 1, _next_revision(before.revision, {}), (error.item,))
-        return QueueReceipt(first, 1, base, after)
+        return QueueReceipt(first, 1, base, after, call)
     except BackendError as error:
         if not sonos_upnp.container_rejected(error, 'AddURIToQueue') or not callable(plan.expand_tracks):
             raise

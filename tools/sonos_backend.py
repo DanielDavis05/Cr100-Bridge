@@ -954,6 +954,9 @@ class SonosRoom(NativeSettingsRoom):
             raise BackendError('Cannot verify the Sonos queue revision')
         return transport
 
+    def select_added(self, selection):
+        selection.select(self._sonos_transport())
+
     def select_observed(self, number, row):
         from sonos_smapi import select_queue_row
         select_queue_row(self._observed_transport(row), number, row.total, row.identity[0], row.revision[1])

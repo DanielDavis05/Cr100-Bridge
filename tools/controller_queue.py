@@ -10,6 +10,7 @@ import time
 
 from backends import BackendError
 from content import ContentError
+from sonos_smapi import NativeQueueSelection
 
 STALE = 'Queue changed. Refresh the queue and select again.'
 # CR100's native PlayURI operation carries one integer position. This range
@@ -23,6 +24,13 @@ class ObservedRow:
     revision: object
     total: int
     identity: tuple
+
+
+@dataclass(frozen=True)
+class PendingSeek:
+    number: int
+    row: ObservedRow | NativeQueueSelection
+    expires: float
 
 
 def identity(node):
@@ -82,8 +90,15 @@ class ControllerQueue:
                 self.browse_failed.discard(address)
             else:
                 self.browse_failed.add(address)
-                self.added.pop(address, None)
+                self._forget_page_add(address)
                 self.views[address].clear()
+
+    def _forget_page_add(self, address):
+        # A background Browse can race Play Now. A native insertion is pinned to
+        # the speaker's revision and is independent of the controller's pages.
+        pending = self.added.get(address)
+        if pending and not isinstance(pending.row, NativeQueueSelection):
+            del self.added[address]
 
     def flags(self, address, source):
         room = self.room
@@ -110,7 +125,10 @@ class ControllerQueue:
         if source == 'spotify':
             current = room.backend.spotify_up_next.check(room, address, number)
         else:
-            with self.lock: seen = self.views.get(address, {}).get('Q:0/%d' % number)
+            with self.lock:
+                # An explicit QueuePanel choice supersedes any automatic Seek.
+                self.added.pop(address, None)
+                seen = self.views.get(address, {}).get('Q:0/%d' % number)
             try:
                 self._fresh(number, seen, '0')
                 if room.binding.native_sonos and getattr(room, 'bridge', None) is None:
@@ -303,7 +321,7 @@ class ControllerQueue:
         # windows of a large list can legitimately be at different revisions.
         with self.lock:
             rows = self._rows(address)
-            self.added.pop(address, None)
+            self._forget_page_add(address)
             for node in nodes:
                 rows[node.object_id] = ObservedRow(update, revision, total, identity(node))
                 rows.move_to_end(node.object_id)
@@ -316,6 +334,12 @@ class ControllerQueue:
         with self.lock:
             self._rows(address)
             self.added.pop(address, None)
+            selection = getattr(receipt, 'selection', None)
+            if isinstance(selection, NativeQueueSelection):
+                # HA's queue_size event can arrive between Add and Seek, even
+                # before get_queue reflects the edit. Use Sonos for both checks.
+                self.added[address] = PendingSeek(selection.number, selection, time.monotonic() + 5)
+                return
         if not receipt or not room or not room.content: return
         try:
             first = _number(receipt['FirstTrackNumberEnqueued'])
@@ -337,7 +361,8 @@ class ControllerQueue:
             # and invite a duplicate insertion if verification is unavailable.
             return
         with self.lock:
-            if address in self.views: self.added[address] = first, observed, time.monotonic() + 5
+            if address in self.views:
+                self.added[address] = PendingSeek(first, observed, time.monotonic() + 5)
 
     def _fresh(self, number, seen, update):
         room = self.room
@@ -368,8 +393,8 @@ class ControllerQueue:
                     seen = rows.get('Q:0/%d' % number)
                     if pinned is not None and (number, seen) != pinned: raise BackendError(STALE)
                     added = self.added.pop(address, None)
-                    if seek and added and number == added[0] and time.monotonic() < added[2]:
-                        seen = added[1]
+                    if seek and added and number == added.number and time.monotonic() < added.expires:
+                        seen = added.row
                     if not seek and not remove:
                         count, before = _number(args.get('NumberOfTracks')), _number(args.get('InsertBefore'))
                         if not seen or count > len(rows): raise BackendError(STALE)
@@ -380,6 +405,9 @@ class ControllerQueue:
                             row = rows.get('Q:0/%d' % pos)
                             if not row or (row.update, row.revision, row.total) != (
                                     seen.update, seen.revision, seen.total): raise BackendError(STALE)
+                if seek and isinstance(seen, NativeQueueSelection):
+                    room.select_added(seen)
+                    return {}
                 row = self._fresh(number, seen, args.get('UpdateID', '0'))
                 if seek:
                     room.select_observed(number, row)
