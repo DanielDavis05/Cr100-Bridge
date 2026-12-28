@@ -811,6 +811,7 @@ class QueueSpeaker:
         self.update = 17
         self.failure = failure
         self.adds = []
+        self.stored_uris = {}
         self.current_uri = ''
         self.played = None
         self.position = 2
@@ -836,7 +837,7 @@ class QueueSpeaker:
                     self.rows[-1] = 'external'
                     self.update += 1
                 raise sonos_upnp.UPnPFault(action, 701)
-            rows = ['new:one', 'new:two'] if uri == 'album' else [uri]
+            rows = ['new:one', 'new:two'] if uri == 'album' else [self.stored_uris.get(uri, uri)]
             first = args['DesiredFirstTrackNumberEnqueued'] or len(self.rows) + 1
             self.rows[first - 1:first - 1] = rows
             self.update += 1
@@ -890,6 +891,57 @@ class PlaybackRoutingTests(unittest.TestCase):
             room.playing_queue = lambda: True
         room.queue_edited = Mock()
         return room
+
+    def test_music_vault_flac_readback_keeps_the_speaker_uri_for_play_now(self):
+        from soco.music_services.browser.models import MusicServiceBrowseItem
+        browser = FakeBrowser(1887, 'Music Vault', {})
+        service = SonosSmapiService('127.0.0.1', 0, 7, 'Music Vault', 1887, 'Music Vault',
+                                    lambda: browser, log=quiet)
+        self.addCleanup(service.close)
+        item = MusicServiceBrowseItem('track:42', 'Example', 'mediaMetadata', item_type='track',
+                                      raw={'mimeType': 'audio/flac'})
+        token = service._token_for(item)
+        uri, plan = service.resolve_playback(f'x-sonos-http:{token}.mp3?sid=7&flags=0')
+        stored = 'x-sonos-http:track%3a42.flac?sid=1887&flags=8232&sn=7'
+        for backend in ('sonos', 'ha'):
+            with self.subTest(backend=backend):
+                speaker = QueueSpeaker()
+                speaker.stored_uris[uri] = stored
+                room = self.queue_room(backend, speaker)
+                result = room.enqueue_native_smapi(plan, as_next=True)
+                self.assertEqual(speaker.adds, [uri])
+                self.assertEqual(result['FirstTrackNumberEnqueued'], '3')
+                self.assertEqual(result.queue_rows, ('old:one', 'old:two', stored, 'old:three'))
+                self.assertIsNone(speaker.played)  # R40 sends its own Seek and Play after the receipt.
+
+    def test_flac_readback_does_not_authorize_replacing_a_different_queue(self):
+        uri = 'x-sonos-http:track%3a42.flac?sid=1887&flags=0&sn=7'
+        plan = NativeSmapiPlan((QueueItem(uri, ''),), False, 'Music Vault')
+        stored = uri.replace('flags=0', 'flags=8232')
+        for different in (stored.replace('42.', '43.'), stored.replace('1887', '1888'),
+                          stored.replace('sn=7', 'sn=8'), stored.replace('8232', '8233'),
+                          stored + '&flags=0', stored + '&extra=1'):
+            with self.subTest(different=different):
+                speaker = QueueSpeaker()
+                original = speaker.rows.copy()
+                speaker.stored_uris[uri] = different
+                room = self.queue_room('ha', speaker)
+                with self.assertRaisesRegex(BackendError, 'queue changed during insertion'):
+                    room.play_native_smapi(plan)
+                self.assertEqual(speaker.rows, original + [different])
+                self.assertIsNone(speaker.played)
+
+    def test_flac_flag_exception_is_scoped_to_the_observed_rewrite_and_one_edit(self):
+        uri = 'x-sonos-http:track%3a42.flac?sid=1887&flags=0&sn=7'
+        for other in (uri.replace('1887', '123'), uri.replace('.flac', '.mp3'),
+                      uri.replace('x-sonos-http:', 'https://'), uri + '&sn=7'):
+            with self.subTest(uri=other):
+                row = (other.replace('flags=0', 'flags=8232'),)
+                self.assertFalse(sonos_smapi._same_track(QueueItem(other, ''), row))
+        before = sonos_smapi._Queue(17, ())
+        after = sonos_smapi._Queue(19, ((uri.replace('flags=0', 'flags=8232'),),))
+        with self.assertRaisesRegex(BackendError, 'queue changed during insertion'):
+            sonos_smapi._verify_insertion(before, after, 1, 1, 18, (QueueItem(uri, ''),))
 
     def test_play_next_after_clear_ignores_a_late_track_position(self):
         plan = NativeSmapiPlan((QueueItem('new:one', ''),), False, 'Sonos')

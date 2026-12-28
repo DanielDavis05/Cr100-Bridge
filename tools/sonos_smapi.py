@@ -143,6 +143,10 @@ def _queue_snapshot(base):
 def _same_track(item, row):
     if item.uri == row[0]:
         return True
+    # Music Vault FLAC adds use flags=0, but Q:0 reports flags=8232.
+    # Accept only that rewrite, keeping the exact recording and account.
+    if re.fullmatch(r'x-sonos-http:[^?&#\s]+\.flac\?sid=1887&flags=0&sn=[0-9]+', item.uri):
+        return row[0] == item.uri.replace('&flags=0&', '&flags=8232&')
     # Stock speakers can expand a short Spotify share URI into a native
     # track URI with an account descriptor. Do not strip arbitrary URL queries.
     share = unquote(item.uri)
