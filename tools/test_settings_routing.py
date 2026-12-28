@@ -62,6 +62,14 @@ class SettingsRouting(unittest.TestCase):
         self.rejected(self.den, RC, 'RenderingControl', 'SetBass', INSTANCE + '<DesiredBass>7</DesiredBass>')
         self.native.assert_not_called()
 
+    def test_cr100_sleep_timer_normalizes_native_fields_and_preserves_off(self):
+        for native, canonical in [('0:15:0', '0:15:00'), ('0:30:0', '0:30:00'), ('0:45:0', '0:45:00'),
+                                  ('1:0:0', '1:00:00'), ('2:0:0', '2:00:00'), ('0:01:09', '0:01:09'), ('', '')]:
+            status, body = soap(self.den, AVT, 'AVTransport', 'ConfigureSleepTimer',
+                                INSTANCE + '<NewSleepTimerDuration>%s</NewSleepTimerDuration>' % native)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(self.native.call_args.args[2]['NewSleepTimerDuration'], canonical)
+
     def test_timer_and_input_settings_reach_the_settings_route(self):
         for path, service, action, args in (
                 (AVT, 'AVTransport', 'ConfigureSleepTimer', INSTANCE + '<NewSleepTimerDuration></NewSleepTimerDuration>'),

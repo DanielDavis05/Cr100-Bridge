@@ -111,6 +111,89 @@ class HABridgePlayback(unittest.TestCase):
         self.assertEqual([row.title for row in self.room.bridge.queue.snapshot()], ['Track 1', 'Track 3'])
         self.assertEqual(len(original.queue), 3)
 
+    def test_move_and_select_are_pinned_to_the_bridge_player_and_version(self):
+        from controller_queue import ControllerQueue
+        self.backend.attach_bridge_playback(self.playback)
+        self.room.enqueue_provider(ALBUM, 'album')
+        player = self.room.bridge
+        controller = ControllerQueue(self.room)
+        def display():
+            update = self.room.queue_version()
+            controller.remember('test', *self.backend.content.queue_page(BOSE, 0, 3), update)
+        display()
+        controller.dispatch('test', 'ReorderTracksInQueue',
+                            dict(StartingIndex='3', NumberOfTracks='1', InsertBefore='1'))
+        self.assertEqual([r.title for r in player.queue.snapshot()], ['Track 3', 'Track 1', 'Track 2'])
+        with self.assertRaises(BackendError): controller.dispatch('test', 'Seek', dict(Target='2'))
+        display()
+        with self.assertRaises(BackendError): controller.dispatch('other', 'Seek', dict(Target='2'))
+        display()
+        controller.dispatch('test', 'Seek', dict(Target='2'))
+        self.assertEqual(player.queue.current.title, 'Track 1')
+
+    def test_idle_room_reports_bridge_queue_size_without_claiming_a_current_track(self):
+        self.backend.attach_bridge_playback(self.playback)
+        self.room.enqueue_provider(ALBUM, 'album')
+        for selected in (False, True):
+            if selected: self.room.use_queue()
+            values = self.room.values('room')
+            self.assertEqual(self.backend.content.metadata(BOSE, 'Q:0').child_count, 3)
+            self.assertEqual((values['CurrentTrack'], values['NumberOfTracks']), ('0', '3'))
+            self.assertEqual((values['Track'], values['NrTracks']), ('0', '3'))
+            self.assertFalse(values['CurrentTrackURI'] or values['CurrentTrackMetaData'])
+        self.room.clear_queue()
+        self.assertEqual(self.room.queue_numbers(), (0, 0))
+
+    def test_external_or_paused_receiver_title_is_not_a_bridge_queue_row(self):
+        self.backend.attach_bridge_playback(self.playback)
+        self.room.play_provider(ALBUM, 'album')
+        self.fake.set(BOSE, 'playing', source='SPOTIFY', media_title='Track 1',
+                      media_artist='Artist', media_duration=180)
+        self.assertTrue(wait_for(lambda: self.room.attributes.get('media_title') == 'Track 1'))
+        self.room.clear_queue()
+        self.fake.set(BOSE, 'paused')
+        self.assertTrue(wait_for(lambda: self.room.transport == 'PAUSED_PLAYBACK'))
+        self.assertEqual(self.room.queue_numbers(), (0, 0))
+        self.assertEqual(self.backend.content.metadata(BOSE, 'Q:0').child_count, 0)
+        self.fake.set(BOSE, 'playing', source='AUX', media_title='Another source')
+        self.assertTrue(wait_for(lambda: self.room.track() and self.room.track()[0] == 'Another source'))
+        self.room.enqueue_provider(ALBUM, 'album')
+        values = self.room.values('room')
+        self.assertIn('Another source', values['TrackMetaData'])
+        self.assertEqual((values['Track'], values['NrTracks']), ('0', '3'))
+        self.assertEqual(self.backend.content.metadata(BOSE, 'Q:0').child_count, 3)
+
+    def test_receiver_duration_correction_does_not_rename_the_occurrence(self):
+        self.backend.attach_bridge_playback(self.playback)
+        self.room.play_provider(ALBUM, 'album')
+        before = self.room.values('room')
+        self.fake.set(BOSE, 'playing', source='SPOTIFY', media_title='Track 1', media_artist='Artist',
+                      media_position=0, media_duration=183)
+        self.assertTrue(wait_for(lambda: self.room.attributes.get('media_duration') == 183))
+        self.room.bridge.route.commanded_at -= 30
+        after = self.room.values('room')
+        self.assertEqual((before['TrackDuration'], after['TrackDuration']), ('0:03:00', '0:03:03'))
+        self.assertEqual(before['CurrentTrackURI'], after['TrackURI'])
+        self.assertEqual(before['CurrentTrackMetaData'].split(' id="')[1].split('"')[0],
+                         after['TrackMetaData'].split(' id="')[1].split('"')[0])
+        self.room.next()
+        self.assertNotEqual(after['TrackURI'], self.room.values('room')['TrackURI'])
+
+    def test_held_receiver_report_is_republished_without_a_second_ha_event(self):
+        self.backend.attach_bridge_playback(self.playback)
+        self.fake.set(BOSE, 'playing', source='SPOTIFY', media_title='Track 1', media_artist='Artist',
+                      media_position=18, media_duration=184)
+        self.assertTrue(wait_for(lambda: self.room.attributes.get('media_duration') == 184))
+        updates = []
+        self.backend.listeners.append(lambda _: updates.append(self.room.values('room')['TrackDuration']))
+        with mock.patch.object(bridge_player, 'COMMAND_HOLD', .6):
+            self.room.play_provider(ALBUM, 'album')
+            self.assertEqual(self.room.values('room')['TrackDuration'], '0:03:00')
+            updates.clear()
+            self.assertTrue(wait_for(lambda: '0:03:04' in updates, 1.8), updates)
+            self.assertEqual(len(self.connect.plays), 1)
+            self.assertEqual(self.connect.commands, [])
+
     def test_spotify_album_queues_and_plays_through_connect(self):
         self.backend.attach_bridge_playback(self.playback)
         operations = self.room.operation_capabilities()

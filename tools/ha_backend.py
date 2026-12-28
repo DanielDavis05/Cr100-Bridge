@@ -12,8 +12,9 @@ rooms {"entity": "media_player.kitchen"} (or {"backend": "ha", "id": ...}).
 from __future__ import annotations
 
 import datetime
+import re
 from contextlib import contextmanager
-from backends import PLAY_MODES, ArtStore, Backend, BackendError, NativeSettingsRoom, UnsupportedOperation, track_revision
+from backends import PLAY_MODES, parse_hms, ArtStore, Backend, BackendError, NativeSettingsRoom, UnsupportedOperation, track_revision
 from content import ContentError
 from ha_content import Content, HAQueueRevision
 from ha_linein import SonosLineIn, source_uuid
@@ -31,7 +32,7 @@ PAUSE, SEEK, VOLUME_SET, VOLUME_MUTE, PREVIOUS, NEXT, PLAY_MEDIA = 1, 2, 4, 8, 1
 STOP, CLEAR_PLAYLIST, PLAY, SHUFFLE_SET, REPEAT_SET, GROUPING = 4096, 8192, 16384, 32768, 262144, 524288
 BROWSE_MEDIA, MEDIA_ENQUEUE, TURN_ON = 131072, 2097152, 128
 # Queue and music-service routes a bridge-owned queue provides for non-Sonos players.
-BRIDGE_QUEUE_OPERATIONS = ('queue_browse', 'queue_remove', 'queue_clear', 'queue_play', 'queue_use',
+BRIDGE_QUEUE_OPERATIONS = ('queue_browse', 'queue_remove', 'queue_move', 'queue_clear', 'queue_play', 'queue_use',
                            'provider_play', 'provider_enqueue')
 BRIDGE_TRANSPORT = ('play', 'pause', 'stop', 'seek', 'next', 'previous', 'shuffle', 'repeat')
 
@@ -212,6 +213,8 @@ class HARoom(NativeSettingsRoom):
     def __init__(self, backend, entity_id, log=print):
         super().__init__(backend, entity_id, log)
         self.ha, self.entity_id = backend.ha, entity_id
+        self._paused_sample = None
+        self._seek_generation = 0
 
     @property
     def bridge(self):
@@ -310,10 +313,27 @@ class HARoom(NativeSettingsRoom):
         # The source label alone cannot identify which player's input is used.
         return None
 
+    def _paused_target(self):
+        """Identify this paused occurrence without requesting a new HA state."""
+        state = self.state
+        attrs = state.get('attributes') or {}
+        if (state.get('state') != 'paused' or not attrs.get('media_content_id')
+                or not attrs.get('queue_position') or not self.binding.native_sonos):
+            return None
+        try: endpoints = self._native_endpoints()
+        except BackendError: return None
+        return (endpoints, attrs['media_content_id'], str(attrs['queue_position']),
+                attrs.get('source'), attrs.get('queue_size'), state.get('last_changed'),
+                attrs.get('media_position'), attrs.get('media_position_updated_at'))
+
     def position(self):
         bridge = self.playing_bridge()
-        if bridge is not None: return bridge.position()
-        return self.ha_position()
+        sample = self._paused_sample
+        if sample is not None:
+            if bridge is None and self._paused_target() == sample[0]: return sample[1]
+            with self.lock:
+                if self._paused_sample is sample: self._paused_sample = None
+        return bridge.position() if bridge is not None else self.ha_position()
 
     def ha_position(self):
         if self.line_in_source() is not None: return 0
@@ -358,16 +378,34 @@ class HARoom(NativeSettingsRoom):
             return 'bridge:%s:%s:%s' % (self.entity_id, bridge.queue.numbers()[0], entry.ref if entry else '')
         return '%s:%s' % (self.entity_id, self.attributes.get('media_content_id') or '')
 
+    def local_queue_uri(self):
+        attrs = self.attributes
+        uri = attrs.get('media_content_id')
+        if (isinstance(uri, str) and uri.startswith('x-file-cifs://') and
+                attrs.get('queue_position') and attrs.get('queue_size') and
+                self.binding.is_sonos and self.playing_bridge() is None):
+            return uri
+        return ''
+
     def queue_numbers(self):
         up_next = self.backend.spotify_up_next
         if up_next and (count := up_next.count(self)) is not None:
             return 1, count
-        bridge = self.playing_bridge()
-        if bridge is not None: return bridge.queue.numbers()
+        bridge = self.bridge
+        if bridge is not None:
+            # The receiver may retain a paused title after Clear or switch to
+            # an unrelated source. Neither is a row in the bridge's Q:0.
+            return bridge.queue.numbers() if bridge.active else (0, len(bridge.queue))
         if self.line_in_source() is not None: return 0, 0
         attributes = self.attributes
-        if self.track() is None: return 0, 0
+        # The CR100 uses NumberOfTracks for the Now Playing queue badge
+        # even before Play and after Stop. Only the cursor is absent.
         position, size = attributes.get('queue_position'), attributes.get('queue_size')
+        if self.track() is None:
+            if (self.available and self.state.get('state') == 'idle' and self.binding.is_sonos
+                    and type(size) is int and 0 < size <= 0xffffffff):
+                return 0, size
+            return 0, 0
         if position and size: return int(position), int(size)
         return 1, 1
 
@@ -401,6 +439,7 @@ class HARoom(NativeSettingsRoom):
         if features & GROUPING and binding.group_key: operations.add('group')
         if binding.is_sonos:
             operations.update(('queue_browse', 'queue_remove'))
+            if binding.native_sonos: operations.add('queue_move')
             if features & PLAY: operations.update(('queue_play', 'queue_use'))
             if features & PLAY_MEDIA:
                 operations.add('line_in')
@@ -520,9 +559,29 @@ class HARoom(NativeSettingsRoom):
         self.ha_call('media_previous_track', feature=PREVIOUS)
 
     def seek(self, seconds):
+        with self.lock:
+            self._seek_generation += 1
+            generation = self._seek_generation
+            self._paused_sample = None
         bridge = self.playing_bridge()
         if bridge is not None: bridge.seek(seconds); return
+        target = self._paused_target()
         self.ha_call('media_seek', {'seek_position': seconds}, feature=SEEK)
+        # A paused Sonos seek may never produce an HA position event. Read
+        # once from the pinned coordinator. Never infer success from the
+        # requested time, start playback, or turn a read timeout into a retry.
+        if target is None or self._paused_target() != target: return
+        try:
+            reply = sonos_upnp.soap(target[0][1].base, 'AVTransport', 'GetPositionInfo',
+                                    [('InstanceID', 0)], timeout=1)
+        except (OSError, sonos_upnp.UPnPFault): return
+        elapsed = reply.get('RelTime', '')
+        if (reply.get('TrackURI') != target[1] or reply.get('Track') != target[2]
+                or not re.fullmatch(r'[0-9]{1,5}:[0-5][0-9]:[0-5][0-9]', elapsed)
+                or self._paused_target() != target): return
+        with self.lock:
+            if self._seek_generation == generation:
+                self._paused_sample = (target, parse_hms(elapsed))
 
     def play_track(self, number):
         self.require('queue_play')
@@ -542,15 +601,55 @@ class HARoom(NativeSettingsRoom):
         if self.line_in_source() is not None:
             self.play_track(int(self.attributes.get('queue_position') or 1))
 
+    @staticmethod
+    def _bridge_revision(bridge, revision):
+        if not isinstance(revision, tuple) or len(revision) != 2 or revision[0] is not bridge \
+                or type(revision[1]) is not int:
+            raise BackendError('Cannot verify the bridge queue revision')
+        return revision[1]
+
+    def select_observed(self, number, row):
+        from sonos_smapi import select_queue_row
+        bridge = self.bridge
+        if bridge is not None:
+            bridge.select(number, revision=self._bridge_revision(bridge, row.revision))
+            return
+        if not isinstance(row.revision, HAQueueRevision):
+            raise BackendError('Cannot verify the Home Assistant queue')
+        with self._queue_write(positional=True):
+            total, selected = self.content.checked_queue_row(self.key, number, row.revision, refresh=True)
+            leader, addressed, coordinator = row.revision.source[:3]
+            if addressed.native_sonos and coordinator.native_sonos:
+                transport = self._sonos_transport()
+                if transport.coordinator.key != leader:
+                    raise BackendError('The Sonos queue coordinator changed')
+                select_queue_row(transport, number, total, selected[0])
+            else:
+                self.sonos_call('play_queue', {'queue_position': number - 1})
+
+    def move_observed(self, number, count, before, row):
+        from sonos_smapi import reorder_queue
+        bridge = self.bridge
+        if bridge is not None:
+            bridge.move(number, count, before, self._bridge_revision(bridge, row.revision))
+            return
+        if not isinstance(row.revision, HAQueueRevision):
+            raise BackendError('Cannot verify the Home Assistant queue')
+        with self._queue_write(positional=True):
+            transport = self._sonos_transport()
+            if transport.coordinator.key != row.revision.source[0]:
+                raise BackendError('The Sonos queue coordinator changed')
+            with self.content.lock:
+                self.content.checked_queue_row(self.key, number, row.revision)
+                uris = tuple(entry[0] for entry in self.content.signatures[self.key])
+            reorder_queue(transport, number, count, before, total=row.total, uris=uris)
+
     def remove_track(self, number, revision=None):
         self.require('queue_remove')
         if number < 1: raise BackendError('Queue track number must be positive')
         bridge = self.bridge
         if bridge is not None:
-            if not isinstance(revision, tuple) or len(revision) != 2 or revision[0] is not bridge \
-                    or type(revision[1]) is not int:
-                raise BackendError('Cannot verify the bridge queue revision')
-            try: bridge.remove(number, revision=revision[1])
+            try: bridge.remove(number, revision=self._bridge_revision(bridge, revision))
             except ValueError as error: raise BackendError(str(error)) from error
             return
         if not isinstance(revision, HAQueueRevision):
@@ -573,6 +672,27 @@ class HARoom(NativeSettingsRoom):
                 raise BackendError('The Sonos queue changed. Refresh and try again.')
             self.content.checked_queue_row(self.key, number, revision)
             remove_queue_range(transport, number, 1, update)
+
+    def clear_observed(self, row):
+        from sonos_smapi import clear_verified
+        bridge = self.bridge
+        if bridge is not None:
+            return bridge.clear(revision=self._bridge_revision(bridge, row.revision))
+        if not isinstance(row.revision, HAQueueRevision):
+            raise BackendError('Cannot verify the Home Assistant queue')
+        with self._queue_write(positional=True):
+            leader, addressed, coordinator = row.revision.source[:3]
+            if not (addressed.native_sonos and coordinator.native_sonos):
+                self.content.checked_queue_row(self.key, 1, row.revision, refresh=True)
+                self.ha_call('clear_playlist', feature=CLEAR_PLAYLIST)
+                return
+            transport = self._sonos_transport()
+            if transport.coordinator.key != leader:
+                raise BackendError('The Sonos queue coordinator changed')
+            with self.content.lock:
+                self.content.checked_queue_row(self.key, 1, row.revision)
+                uris = tuple(entry[0] for entry in self.content.signatures[self.key])
+            clear_verified(transport, row.total, uris=uris)
 
     def clear_queue(self):
         bridge = self.bridge
@@ -637,6 +757,12 @@ class HARoom(NativeSettingsRoom):
         if node.kind == 'favorite_item_id':   # Home Assistant always plays these at once
             self.play_item(node); first = 1
         else:
+            # R40 sends Play Next immediately after clearing for "replace".
+            # A delayed HA position event must not make us report e.g. track
+            # 4 of a one-item queue and direct the following Seek past it.
+            if as_next and not before: current = 0
+            if as_next and not 0 <= current <= before:
+                raise BackendError('The Sonos queue changed. Refresh and try again.')
             self.play_uri(node.ref, node.kind, 'next' if as_next else 'add')
             first = current + 1 if as_next and current else before + 1
         self.queue_edited()
@@ -743,6 +869,19 @@ class HARoom(NativeSettingsRoom):
             raise BackendError('Sonos speaker rejected %s (UPnP %s)' % (action, fault.code)) from fault
         except OSError as error:
             raise BackendError('Could not reach Sonos speaker: %s' % error) from error
+
+    def replace_native_queue(self, plan, transport, observed):
+        # Serialize the staged prefix change with HA position-only edits.
+        # R40 owns the Seek and Play following AddURIToQueue.
+        with self._queue_write(positional=True):
+            transport.check()
+            try:
+                result = enqueue_native_plan(plan, transport.coordinator.base, transport,
+                                             replace=True, expected_queue=observed)
+                transport.check()
+                return result
+            finally:
+                self._provider_edited(transport.coordinator.key)
 
     def _ha_enqueue_native_plan(self, base, plan, as_next=False, *, replace=False, transport=None):
         transport = transport or self._sonos_transport()

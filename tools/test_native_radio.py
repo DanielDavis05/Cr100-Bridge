@@ -51,6 +51,46 @@ class NativeRadioTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.catalog.store.snapshot()['revision'], 0)
 
+    def test_native_radio_folder_survives_cr100_124_byte_return_limit(self):
+        long_url = 'Browse.ashx?id=r123&filter=' + 'a' * 150
+        first = self.catalog._folder(long_url + '1', 'City')
+        second = self.catalog._folder(long_url + '2', 'Suburb')
+        self.assertEqual(first.id[:124], second.id[:124])
+        def wire(item):
+            return ET.fromstring(self.service.entry(item)).findtext('id')
+        left, right = wire(first), wire(second)
+        self.assertLessEqual(len(quote(left, safe='')), 124)
+        self.assertNotEqual(left, right)
+        self.assertEqual(wire(first), left)
+        self.assertEqual(self.service.node('F00080000' + quote(left, safe='')).id, first.id)
+        self.assertIn('Station One', self.service.get_metadata({'id': left[:124]}))
+        self.assertEqual(self.calls[-1][1]['filter'], ['a' * 150 + '1'])
+        didl = ET.fromstring(self.service.didl([second]))[0]
+        self.assertEqual(didl.get('id'), right)
+        result = self.service.native_action('ContentDirectory', 'Browse', {'ObjectID': right})
+        self.assertEqual(result['TotalMatches'], '1')
+        self.assertEqual(self.calls[-1][1]['filter'], ['a' * 150 + '2'])
+        self.assertEqual(self.service.node(first.id).id, first.id)
+        self.assertEqual(self.catalog.store.snapshot()['revision'], 0)
+
+    def test_radio_browse_refs_are_bounded_and_expired_refs_never_retarget(self):
+        with patch('native_radio.FOLDER_LIMIT', 1):
+            def add(number):
+                item = self.catalog._folder('Browse.ashx?id=r' + '1' * 102 + str(number), 'City')
+                return ET.fromstring(self.service.entry(item)).findtext('id')
+            first = add(1)
+            version = self.service.dispatch('getLastUpdate', {})
+            second = add(2)
+            self.assertNotEqual(first, second)
+            self.assertNotEqual(self.service.dispatch('getLastUpdate', {}), version)
+            with self.assertRaises(LookupError):
+                self.service.get_metadata({'id': first})
+            with self.assertRaises(ContentError) as error:
+                self.service.native_action('ContentDirectory', 'Browse', {'ObjectID': first})
+            self.assertEqual(error.exception.code, 701)
+            self.assertEqual(self.calls, [])
+            self.assertEqual(first, add(1))
+
     def test_native_favorite_add_duplicate_browse_delete_survives_restart(self):
         elements = '<DIDL-Lite><item><title>untrusted label</title><res>%s</res></item></DIDL-Lite>' % radio_uri('station:s1')
         added = self.service.native_action('ContentDirectory', 'CreateObject', {'ContainerID': 'R:0/0', 'Elements': elements})

@@ -54,6 +54,22 @@ class SpotifyUpNextTest(unittest.TestCase):
         self.assertIn('Track 1', didl)
         self.assertNotIn('CR100QueueSource', didl)
 
+    def test_first_verified_count_is_published_once_for_each_group_member(self):
+        self.room.group_members.return_value = ['room', 'member']
+        self.assertIsNone(self.up_next.count(self.room))
+        self.browse()
+        self.assertEqual(self.up_next.count(self.room), 3)
+        self.assertEqual([c.args[0] for c in self.room.backend.changed.call_args_list], ['room', 'member'])
+        self.room.backend.changed.reset_mock()
+        self.browse()
+        self.room.backend.changed.assert_not_called()
+        self.up_next.snapshots.clear()
+        self.state.next_tracks.append(track(3))
+        self.state.queue_revision = 'r2'
+        self.browse()
+        self.assertEqual(self.up_next.count(self.room), 4)
+        self.assertEqual([c.args[0] for c in self.room.backend.changed.call_args_list], ['room', 'member'])
+
     def test_queue_container_metadata_identifies_spotify(self):
         didl, returned, total = self.up_next.browse(
             self.room, 'controller', 'udn', 'Q:0', 'BrowseMetadata', 0, 0)
@@ -228,6 +244,49 @@ class SpotifyUpNextTest(unittest.TestCase):
         remaining = write.call_args.args[-1]
         self.assertIs(remaining[0], self.state.next_tracks[1])
         self.assertIs(remaining[1], self.state.next_tracks[2])
+
+    def test_confirm_clear_binds_original_list_and_never_falls_through_to_another_source(self):
+        self.browse()
+        def confirm(source, observed):
+            self.up_next.confirm_edit(self.room, 'controller', source, observed, 'RemoveAllTracksFromQueue', {})
+        before = self.up_next.edit_view(self.room, 'controller')
+        self.state.next_tracks.append(track(3, 'queue'))
+        self.state.queue_revision = 'r2'
+        self.up_next.snapshots.clear()
+        self.browse()
+        with patch.object(self.up_next, '_set_queue') as write:
+            with self.assertRaises(BackendError):
+                confirm('spotify', before)
+            with self.assertRaises(BackendError):
+                confirm('sonos', None)
+            after = self.up_next.edit_view(self.room, 'controller')
+            confirm('spotify', after)
+            self.assertEqual(write.call_args.args[-1], [self.state.next_tracks[1]])
+            self.room.avt = {'AVTransportURI': 'x-rincon-queue:room'}
+            with self.assertRaises(BackendError):
+                confirm('spotify', after)
+            self.assertEqual(write.call_count, 1)
+
+    def test_edit_menu_does_not_follow_a_new_occurrence_in_the_same_slot(self):
+        self.browse()
+        with self.assertRaises(BackendError):
+            self.up_next.edit_view(self.room, 'controller', 1)
+        with self.assertRaises(BackendError):
+            self.up_next.edit_view(self.room, 'controller', 3)
+        first = self.up_next.edit_view(self.room, 'controller', 2)
+        self.state.next_tracks[0].uid = 'new-occurrence'
+        self.state.queue_revision = 'r2'
+        self.up_next.snapshots.clear()
+        self.browse()
+        def remove(view):
+            return self.up_next.confirm_edit(self.room, 'controller', 'spotify', view, 'RemoveTrackFromQueue',
+                                             {'ObjectID': 'Q:0/2', 'UpdateID': '0'})
+        with patch.object(self.up_next, '_set_queue') as write:
+            with self.assertRaises(BackendError):
+                remove(first)
+            write.assert_not_called()
+            remove(self.up_next.edit_view(self.room, 'controller', 2))
+            self.assertEqual(write.call_args.args[-1], self.state.next_tracks[1:])
 
     def test_clearing_removes_only_explicit_upcoming_tracks(self):
         self.browse()

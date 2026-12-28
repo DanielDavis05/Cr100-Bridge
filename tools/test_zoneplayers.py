@@ -5,6 +5,7 @@ import http.server
 import queue
 import sys
 import threading
+import types
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -45,6 +46,34 @@ class Household(unittest.TestCase):
 
     def tearDown(self):
         self.house.close()
+
+    def test_restart_drains_a_clock_read_and_rejects_new_requests_before_closing_storage(self):
+        started, release, closed = (threading.Event() for _ in range(3))
+        def action(*args):
+            started.set()
+            release.wait(3)
+            if closed.is_set(): raise AssertionError('Clock storage closed during a request')
+            return {}
+        self.house.alarms = types.SimpleNamespace(action=action, close=closed.set)
+        result = []
+        def read():
+            result.append(soap(self.kitchen, '/AlarmClock/Control', 'AlarmClock', 'GetTimeNow')[0])
+        reader = threading.Thread(target=read)
+        reader.start()
+        self.assertTrue(started.wait(2))
+        closer = threading.Thread(target=self.house.close)
+        closer.start()
+        try:
+            self.assertTrue(self.house.stop.wait(1))
+            self.assertFalse(closed.wait(.08))
+            self.assertEqual(soap(self.kitchen, '/AlarmClock/Control', 'AlarmClock', 'GetTimeNow')[0], 503)
+        finally:
+            release.set()
+            reader.join(5)
+            closer.join(6)
+        self.assertEqual(result, [200])
+        self.assertTrue(closed.is_set())
+        self.assertFalse(closer.is_alive())
 
     def test_identities_and_descriptions(self):
         self.assertEqual(len({p.config.udn for p in self.house.players}), 2)

@@ -67,6 +67,17 @@ class NativeSettingsHTTP(unittest.TestCase):
             self.provider.capabilities('b'); self.provider.values('b')
         self.assertEqual(self.b.calls, before)
 
+    def test_crossfade_follows_coordinator_and_publishes_confirmed_value(self):
+        self.read()
+        for mode in ('1', '0'):
+            self.action('b', 'AVTransport', 'SetCrossfadeMode', CrossfadeMode=mode)
+            self.assertEqual(self.a.crossfade, mode == '1')
+            self.assertFalse(self.b.crossfade)
+            for key in ('a', 'b'):
+                self.assertEqual(self.action(key, 'AVTransport', 'GetCrossfadeMode'), {'CrossfadeMode': mode})
+                self.assertEqual(self.provider.values(key)['CrossfadeMode'], mode)
+        self.assertEqual(self.writes(self.b), [])
+
     def test_native_sleep_uses_coordinator_and_distinguishes_zero_from_cancel(self):
         self.read()
         self.action('b', 'AVTransport', 'ConfigureSleepTimer', NewSleepTimerDuration='0:15:00')

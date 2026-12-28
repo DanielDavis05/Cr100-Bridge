@@ -118,6 +118,8 @@ class ConnectRoute:
         self.uncertain = None  # staged list may have reached this receiver before an error
         self.before_command = None  # last speaker observation before a skip, start or seek
         self.commanded_at = 0.0
+        self.report_timer = None
+        self.report_due = 0.0
         self.skipped = set()        # intermediate tracks during a burst of skips
         self.started_at = 0.0
         # Home Assistant integrations poll some speakers every 10-30 s (SoundTouch), and a
@@ -138,6 +140,28 @@ class ConnectRoute:
     def _expect(self, state):
         self.expected, self.expected_at = state, time.monotonic()
 
+    def _held_report(self):
+        # The HA event that arrived while a command held the old reading
+        # may be the last one. Refresh once on expiry, even if no key is
+        # pressed. There is no playback command or write to the receiver.
+        if not self.player.on_change or not self.receiver: return
+        deadline = max(self.commanded_at, self.expected_at) + COMMAND_HOLD
+        if self.report_timer is not None:
+            if self.report_due == deadline: return
+            self.report_timer.cancel()
+
+        def refresh():
+            with self.player.lock:
+                if self.report_timer is not timer: return
+                self.report_timer = None
+                if self.player.route is not self: return
+            self.player.changed()
+
+        self.report_due = deadline
+        timer = self.report_timer = threading.Timer(max(0, deadline - time.monotonic()) + .05, refresh)
+        timer.daemon = True
+        timer.start()
+
     def _reported_state(self, snapshot):
         """The speaker's state, unless it has not yet caught up with a recent command."""
         state = snapshot.get('state')
@@ -145,6 +169,7 @@ class ConnectRoute:
             if state == self.expected or time.monotonic() - self.expected_at >= COMMAND_HOLD:
                 self.expected = None
             else:
+                self._held_report()
                 return self.expected
         return state
 
@@ -176,7 +201,7 @@ class ConnectRoute:
         elapsed = max(0, time.monotonic() - self.commanded_at)
         holding = elapsed < COMMAND_HOLD
         if not (title or ref):
-            if holding: return
+            if holding: return self._held_report()
         elif not _reported_entry(entry, snapshot):
             # A third, distinct track can supersede our command. Earlier tracks
             # in a burst of skips can still be arriving one poll at a time. A
@@ -184,14 +209,14 @@ class ConnectRoute:
             unchanged = (ref == _spotify_ref(before) if ref else
                          (title, artist) == (before.get('title'), before.get('artist')))
             if holding and (unchanged or any(_reported_entry(row, snapshot) for row in self.skipped)):
-                return
+                return self._held_report()
         elif holding:
             # HA extrapolates media_position while playing. Small increments
             # along the pre-command timeline are still the old observation.
             position, prior = snapshot.get('position') or 0, before.get('position') or 0
             if (abs(position - self._elapsed()) > CONNECT_LATENCY
                     and (not position or prior - 1 <= position <= prior + elapsed + 1)):
-                return
+                return self._held_report()
         self.before_command = None
         self.skipped.clear()
 
@@ -315,7 +340,11 @@ class ConnectRoute:
         self._expect('playing')
 
     def stop(self): self.pause()
-    def release(self): self.receiver = None
+    def release(self):
+        if self.report_timer is not None:
+            self.report_timer.cancel()
+            self.report_timer = None
+        self.receiver = None
 
     def next(self):
         if self.pending_position is not None:
@@ -964,6 +993,7 @@ class BridgePlayer:
         self.observation = None
         self.idle_route = None         # keep watching for takeover after a dropped stream
         self.queue_selected = False     # the CR100 chose the queue as what Play plays
+        self.selection = secrets.token_hex(16)
         self.transition_until = 0.0
         self.transition_timer = None
         self.on_change = on_change
@@ -978,7 +1008,8 @@ class BridgePlayer:
     def export(self):
         with self.lock:
             route = self.route.export() if isinstance(self.route, (ConnectRoute, PausedRoute)) else None
-            return dict(self.queue.export(), queue_selected=self.queue_selected, route=route)
+            return dict(self.queue.export(), queue_selected=self.queue_selected, route=route,
+                        selection=self.selection if route else None)
 
     def restore(self, data):
         if not isinstance(data, dict) or not self.queue.restore(data): return
@@ -1000,6 +1031,10 @@ class BridgePlayer:
         except (BackendError, KeyError, OSError, TypeError, ValueError, OverflowError):
             return
         self.route, self.queue_selected = restored, True
+        selection = data.get('selection')
+        if (isinstance(selection, str) and len(selection) == 32
+                and all(c in '0123456789abcdef' for c in selection)):
+            self.selection = selection
         self.log({'event': 'bridge-session-restored', 'room': self.key, 'tracks': len(self.queue)})
 
     def _restore_connect(self, data):
@@ -1038,12 +1073,21 @@ class BridgePlayer:
             paused = PausedRoute(self, position)
             self.queue.select(number)
             self.route, self.queue_selected, self.idle_route = paused, True, None
+            self.selection = secrets.token_hex(16)
         self.changed()
 
     # --- state ------------------------------------------------------------------------
     @property
     def active(self):
         return self._read(lambda route, snapshot: True, False)
+
+    def sleep_source(self):
+        """Keep automatic track advances in one selection, never a takeover."""
+        def selected(route, snapshot):
+            if route.foreign(snapshot): return ''
+            if isinstance(route, ConnectRoute) and not route.controls(snapshot): return ''
+            return 'bridge-queue:' + self.selection
+        return self._read(selected, '')
 
     def _read(self, read, default=None):
         """Read one observation of the same route on both sides of synchronization."""
@@ -1130,12 +1174,30 @@ class BridgePlayer:
 
     def _check_revision(self, revision):
         if revision is not None and revision != self.queue.version:
-            raise BackendError('Queue changed. Refresh the queue before removing a track.')
+            raise BackendError('Queue changed. Refresh the queue and select again.')
 
     def replace(self, uri, kind):
         entries = self.service.sources.expand(uri, kind)
         check_writes()
         self.replace_entries(entries)
+
+    def stage_queue(self, entries, revision):
+        """Commit a prepared list. The controller's following Seek and Play start it."""
+        with self.lock:
+            self._check_revision(revision)
+            candidate = BridgeQueue()
+            candidate.set_mode(self.queue.shuffle, self.queue.repeat)
+            candidate.version = self.queue.version
+            try: result = candidate.replace(entries)
+            except ValueError as error: raise BackendError(str(error)) from error
+            self.choose_route(candidate.snapshot())
+            self._check_revision(revision)
+            check_writes()
+            self._stop_owned()
+            self.release()
+            self.queue, self.queue_selected = candidate, True
+        self.changed()
+        return result
 
     def replace_entries(self, entries):
         with self.lock:
@@ -1165,6 +1227,7 @@ class BridgePlayer:
                     raise
             if self.route is not None and self.route is not route: self.route.release()
             self.route, self.queue_selected, self.idle_route = route, True, None
+            self.selection = secrets.token_hex(16)
             self._transition()
         self.changed()
 
@@ -1226,18 +1289,40 @@ class BridgePlayer:
             if not len(self.queue): self.release()
         self.changed()
 
-    def clear(self):
+    def clear(self, revision=None):
         with self.lock:
+            self._check_revision(revision)
             self._stop_owned()
+            self._check_revision(revision)
             self.queue.clear()
             self.release()
         self.changed()
 
-    def select(self, number):
+    def move(self, first, count, before, revision):
+        with self.lock:
+            self._check_revision(revision)
+            state, position = self._edit_state()
+            self._check_revision(revision)
+            candidate = self.queue.copy()
+            positions = candidate.move(first, count, before)
+            if candidate.version == self.queue.version: return
+            route = self.route
+            if isinstance(route, ConnectRoute):
+                if not state:
+                    raise BackendError('Cannot move tracks while Spotify is playing recommendations.')
+                self._restart_in_place(state, position, candidate)
+            elif isinstance(route, RelayRoute) and route.station.pending is not None:
+                route.station.pending = sorted(positions[i - 1] + 1 for i in route.station.pending)
+            self.queue = candidate
+        self.changed()
+
+    def select(self, number, revision=None):
         """Seek TRACK_NR: make it current, playing at once if the queue is playing."""
         with self.lock:
+            self._check_revision(revision)
             if isinstance(self.route, ConnectRoute): self.route.resolve_edit()
             state = self.transport()
+            self._check_revision(revision)
             if self.route is not None and self.route.foreign(self.observation): self.release()
             if isinstance(self.route, ConnectRoute):
                 candidate = self.queue.copy()
@@ -1307,6 +1392,7 @@ class BridgePlayer:
                 route.start(self.queue.cursor, position)
                 if self.route is not None and self.route is not route: self.route.release()
                 self.route = route
+                self.selection = secrets.token_hex(16)
                 self._transition()
             self.queue_selected, self.idle_route = True, None
         self.changed()

@@ -214,6 +214,30 @@ class SpotifyUIHTTP(unittest.TestCase):
         self.assertEqual(self.send('prefetch-locked', parent, 4, ids[4])['code'], 'feature_locked')
         self.assertEqual(self.writes(), [])
 
+    def test_expired_selection_refreshes_only_its_controllers_cached_catalogue(self):
+        def version(mac):
+            self.identities['127.0.0.1'] = mac
+            status, doc = smapi(self.service, 'getLastUpdate', {})
+            self.assertEqual(status, 200)
+            return doc.find('.//s:catalog', NS).text
+        ticks = [100.0]
+        self.service.ui_actions.clock = lambda: ticks[0]
+        parent, ids = self.browse(index=100)
+        other, original = version(MAC_B), version(MAC_A)
+        ticks[0] += OCCURRENCE_TTL + 1
+        self.assertEqual(version(MAC_A), original)
+        result = self.send('expired-cache', parent, 118, ids[18], action='queue_from')
+        self.assertEqual(result['code'], 'expired_context')
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(version(MAC_B), other)
+        changed = version(MAC_A)
+        self.assertNotEqual(changed, original)
+        self.assertEqual(version(MAC_A), changed)
+        parent, ids = self.browse(index=100)
+        retry = self.send('fresh-cache', parent, 118, ids[18], action='queue_from')
+        self.assertEqual(retry['status'], 'ok', retry)
+        self.assertEqual(version(MAC_A), changed)
+
     def test_unshown_occurrence_wrong_controller_and_expiry_do_not_write(self):
         parent, ids = self.browse()
         result = self.send('unshown', parent, 60, ids[0])

@@ -52,6 +52,8 @@ SETTING_OPERATIONS = {
     ('DeviceProperties', 'GetUseAutoplayVolume'): 'line_in_autoplay_read',
     ('DeviceProperties', 'GetAutoplayLinkedZones'): 'line_in_autoplay_read',
     ('DeviceProperties', 'GetAutoplayRoomUUID'): 'line_in_autoplay_read',
+    ('AVTransport', 'GetCrossfadeMode'): 'crossfade',
+    ('AVTransport', 'SetCrossfadeMode'): 'crossfade',
     ('AVTransport', 'ConfigureSleepTimer'): 'sleep_timer',
     ('AVTransport', 'GetRemainingSleepTimerDuration'): 'sleep_timer',
     ('AudioIn', 'GetAudioInputAttributes'): 'line_in_settings',
@@ -104,6 +106,12 @@ def track_revision(reference, title='', artist='', album='', duration=None):
     new track. Metadata is needed because x-sonos-vli can keep one URI while the
     songs, their artwork, and the controller's cached metadata change.
     """
+    # Bridge-owned queue references already name the room, position and
+    # exact media resource. A receiver can correct the catalog duration
+    # after playback starts. R40 cancels skips if that changes TrackURI
+    # between its cached event and GetPositionInfo.
+    if isinstance(reference, str) and reference.startswith('bridge:'):
+        duration = None
     parts = (reference or '', title or '', artist or '', album or '', hms(duration))
     return hashlib.sha256(repr(parts).encode('utf-8')).hexdigest()[:24]
 
@@ -115,8 +123,9 @@ def didl(title, artist='', album='', art='', duration=None, *, uri=TRACK_URI, it
     if artist: fields.append('<dc:creator>%s</dc:creator>' % html.escape(artist, quote=False))
     if album: fields.append('<upnp:album>%s</upnp:album>' % html.escape(album, quote=False))
     if art: fields.append('<upnp:albumArtURI>%s</upnp:albumArtURI>' % html.escape(art, quote=False))
-    res = '<res protocolInfo="http-get:*:audio/mpeg:*"%s>%s</res>' % (
-        ' duration="%s"' % hms(duration) if duration else '', html.escape(uri, quote=False))
+    protocol = 'x-file-cifs' if uri.startswith('x-file-cifs://') else 'http-get'
+    res = '<res protocolInfo="%s:*:audio/mpeg:*"%s>%s</res>' % (
+        protocol, ' duration="%s"' % hms(duration) if duration else '', html.escape(uri, quote=False))
     return ('<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" '
             'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
             'xmlns:r="urn:schemas-rinconnetworks-com:metadata-1-0/" '
@@ -306,6 +315,13 @@ class Room:
         """Backend source/track reference; song metadata completes its identity."""
         return repr(self.ref)
 
+    def local_queue_uri(self):
+        """Physical identity for scoped transport readback. Never returned to a client."""
+        return ''
+
+    def is_local_queue_file(self):
+        return bool(self.local_queue_uri())
+
     def position(self):
         """Seconds into the current item."""
         return 0
@@ -406,12 +422,20 @@ class Room:
         """Play the queue from this track (1-based)."""
         self.unsupported('play_track')
 
+    def select_observed(self, number, row):
+        self.unsupported('verified queue selection')
+
+    def move_observed(self, number, count, before, row):
+        self.unsupported('queue move')
+
     def remove_track(self, number, revision=None):
         """Take this track (1-based) out of the queue at its displayed revision."""
         self.unsupported('remove_track')
 
     def use_queue(self):
         """Make the queue what the player plays (the CR100 chose it); no-op where it always is."""
+
+    def clear_observed(self, row): self.unsupported('clear_observed')
 
     def clear_queue(self): self.unsupported('clear_queue')
     def set_play_mode(self, shuffle, repeat): self.unsupported('set_play_mode')
@@ -592,11 +616,15 @@ class Room:
         # new song's position (or disagree with the NOTIFY that read triggers).
         position = self.position()
         track = self.track()
+        current, total = self.queue_numbers()
         revision = track_revision(self.track_reference(), *track[:3], track[4]) if track else ''
         track_uri = TRACK_URI.replace('/track.mp3', '/track/%s.mp3' % revision) if track else ''
+        # R40 checks this scheme before re-reading state on a rapid second
+        # Play/Pause. Keep its local-file signal without disclosing the path.
+        if track and 0 < current <= total and self.is_local_queue_file():
+            track_uri = track_uri.replace('http://', 'x-file-cifs://', 1)
         metadata = didl(*track, uri=track_uri, item_id='bridge:' + revision) if track else ''
         duration = hms(track[4]) if track else '0:00:00'
-        current, total = self.queue_numbers()
         uri = 'x-rincon-queue:%s#0' % udn if track else ''
         return {
             'TransportState': self.transport, 'CurrentPlayMode': self.play_mode,

@@ -20,7 +20,7 @@ import html
 import re
 import threading
 import time
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 PAGE_LIMIT = 100          # entries per Browse answer, whatever the CR100 asks for (it asks 500)
 CACHE_TTL = 30.0          # s a backend's list is reused while the CR100 pages through it
@@ -38,6 +38,46 @@ BROADCAST_CLASS = 'object.item.audioItem.audioBroadcast'
 # anything else (favourites, stations), which the CR100 plays directly rather than queueing.
 RADIO_PREFIX = 'x-rincon-mp3radio://bridge/'
 PLAIN_SCHEMES = ('x-file-cifs:', 'http:', 'https:')
+# R40 requires a concrete media type before enabling the individual track's
+# play menu. Container and radio resource strings have different semantics.
+AUDIO_TYPES = {
+    'mp3': 'audio/mpeg', 'flac': 'audio/flac', 'm4a': 'audio/mp4', 'mp4': 'audio/mp4',
+    'aac': 'audio/aac', 'ogg': 'audio/ogg', 'oga': 'audio/ogg', 'wav': 'audio/wav',
+    'aif': 'audio/aiff', 'aiff': 'audio/aiff', 'wma': 'audio/x-ms-wma',
+}
+
+
+SERVICE_TRACK_PREFIX = 'x-sonos-http:cr100-bridge/'
+
+
+def _audio_extension(uri):
+    path = unquote(uri.partition('?')[0].partition('#')[0])
+    _, dot, extension = path.rpartition('/')[2].rpartition('.')
+    return extension.lower() if dot else ''
+
+
+def item_resource(node, original):
+    """R40 treats a radio resource as an immediate source change, even on a musicTrack."""
+    if node.upnp_class == TRACK_CLASS:
+        if original.startswith(PLAIN_SCHEMES): return original
+        if original.startswith('x-sonos-http:') and node.playable:
+            extension = _audio_extension(original)
+            if extension in AUDIO_TYPES:
+                # Forward only an opaque selection. The speaker still needs
+                # the original URI (including its service/account parameters).
+                key = hashlib.sha256((node.object_id + '\0' + original).encode()).hexdigest()[:24]
+                return SERVICE_TRACK_PREFIX + key + '.' + extension
+    return RADIO_PREFIX + quote(node.object_id, safe='')
+
+
+def resource_protocol(node):
+    scheme = node.uri.partition(':')[0]
+    mime = '*'
+    if node.upnp_class == TRACK_CLASS and node.uri.startswith(PLAIN_SCHEMES + (SERVICE_TRACK_PREFIX,)):
+        mime = AUDIO_TYPES.get(_audio_extension(node.uri), '*')
+        if scheme in ('http', 'https') and mime != '*': scheme = 'http-get'
+        if scheme == 'x-sonos-http': scheme = 'sonos.com-http'
+    return '%s:*:%s:*' % (scheme, mime)
 
 
 class ContentError(Exception):
@@ -124,6 +164,13 @@ class ContentSource:
 
     def registered_item(self, uri, metadata, scope=None):
         """Return the registered selection and ordered IDs for backend-specific recovery."""
+        if uri.startswith(SERVICE_TRACK_PREFIX):
+            # Old item IDs are positional and can be reused after an edit.
+            # Never substitute a different song or replay an expired alias.
+            with self.lock:
+                object_id = self.by_uri.get((scope, uri))
+                node = self.nodes.get((scope, object_id))
+                return (node if node and node.uri == uri else None), []
         candidates = []
         match = re.search(r'<(?:item|container)\b[^>]*?\bid="([^"]*)"', metadata or '')
         if match: candidates.append(html.unescape(match.group(1)))
@@ -155,6 +202,17 @@ class ContentSource:
     def page(self, key, object_id, start, count):
         nodes = self.children(key, object_id)
         return nodes[start:start + min(count or PAGE_LIMIT, PAGE_LIMIT)], len(nodes)
+
+    def find_prefix(self, key, object_id, prefix):
+        """Zero-based index into the same list as Browse, without the UI's All Tracks row."""
+        nodes = self.children(key, object_id)
+        needle = prefix.casefold()
+        next_index = len(nodes)
+        for index, node in enumerate(nodes):
+            title = node.title.lstrip().casefold()
+            if title.startswith(needle): return index
+            if next_index == len(nodes) and title > needle: next_index = index
+        return next_index
 
     def queue_page(self, key, start, count, *, fresh=False):
         if fresh: self.queue_changed(key)
@@ -189,7 +247,7 @@ class ContentSource:
             uri = 'x-rincon-playlist:%s#%s' % (udn, node.object_id)
             fields.append('<res protocolInfo="x-rincon-playlist:*:*:*">%s</res>' % text(uri))
         elif node.uri:
-            fields.append('<res protocolInfo="%s:*:*:*">%s</res>' % (node.uri.split(':', 1)[0], text(node.uri)))
+            fields.append('<res protocolInfo="%s">%s</res>' % (html.escape(resource_protocol(node)), text(node.uri)))
         if queue_source is not None and node.container and node.object_id == 'Q:0':
             fields.append('<desc id="CR100QueueSource" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">'
                           '<r:CR100QueueSource val="%s"/></desc>' % html.escape(queue_source, quote=True))

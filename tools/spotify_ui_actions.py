@@ -56,6 +56,7 @@ class SpotifyUIActions:
     def __init__(self, service, *, clock=time.monotonic):
         self.service, self.clock = service, clock
         self.contexts = OrderedDict()
+        self.cache_revisions = OrderedDict()
         self.lock = threading.RLock()
         self.queue_locks = {}
         self.epoch = 0
@@ -72,6 +73,23 @@ class SpotifyUIActions:
         address = getattr(service.request, 'address', None)
         identity = service.controller_resolver(address) if service.controller_resolver and address else None
         return str(identity) if identity else 'ip:' + str(address)
+
+    def cache_revision(self):
+        """Revision of the requesting controller's cached track lists."""
+        caller = self.identity()
+        with self.lock:
+            return self.cache_revisions.get(caller, 0)
+
+    def _expired(self, key):
+        # Called under self.lock. Back and re-enter reuses the CR100's old
+        # rows until getLastUpdate changes. Never renew the selection here.
+        caller = key[0]
+        self.epoch += 1
+        self.cache_revisions[caller] = self.epoch
+        self.cache_revisions.move_to_end(caller)
+        while len(self.cache_revisions) > MAX_CONTEXTS:
+            self.cache_revisions.popitem(last=False)
+        return UIEventError('expired_context', 'Reopen Spotify from Music, then open this list again.')
 
     def browse_snapshot(self, parent):
         """Optional read-only provenance; unavailable metadata never breaks browse."""
@@ -176,7 +194,7 @@ class SpotifyUIActions:
             with self.lock:
                 hit = self.contexts.get(key)
                 if hit is None or hit['expires'] <= self.clock():
-                    raise UIEventError('expired_context', 'Reopen this track list before using its actions')
+                    raise self._expired(key)
                 hit = {**hit, 'observed': dict(hit['observed'])}
             if hit['version'] != self.service.catalog_version:
                 raise UIEventError('expired_context', 'Reopen this track list after its catalogue changed')
@@ -216,7 +234,7 @@ class SpotifyUIActions:
             current = self.contexts.get(plan.key)
             if current is None or current['epoch'] != plan.epoch or current['expires'] <= self.clock() \
                     or current['version'] != self.service.catalog_version:
-                raise UIEventError('expired_context', 'This browse context changed. Reopen the track list.')
+                raise self._expired(plan.key)
             if any(pos >= len(plan.tracks) or plan.tracks[pos] != uri for pos, uri in current['observed'].items()):
                 raise UIEventError('collection_changed', 'The displayed track order changed. Reopen the track list.')
 

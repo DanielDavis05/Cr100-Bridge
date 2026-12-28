@@ -90,6 +90,330 @@ class SonosHousehold(unittest.TestCase):
         finally:
             house.close()
 
+    def ui_status(self, variable, player=None):
+        status, body = soap(player or self.vkitchen, '/SystemProperties/Control', 'SystemProperties', 'GetString',
+                            '<VariableName>' + variable + '</VariableName>')
+        self.assertEqual(status, 200, body)
+        return field(body, 'StringValue')
+
+    def test_paused_seek_changes_event_body_without_playing_clock_churn(self):
+        state = self.vkitchen.state
+        values = state.backend_values()
+        values.update(TransportState='PAUSED_PLAYBACK', CurrentTrack='1',
+                      CurrentTrackDuration='0:03:05', RelTime='0:00:09')
+        with patch.object(state, 'backend_values', return_value=values):
+            before = state.last_change()
+            values['RelTime'] = '0:00:29'
+            changed = state.last_change()
+            self.assertNotEqual(before, changed)
+            self.assertEqual(ET.fromstring(changed).find('.//{*}RelativeTimePosition').get('val'), '0:00:29')
+            for mode, time_value in [('PAUSED_PLAYBACK', 'NOT_IMPLEMENTED'), ('PLAYING', '0:00:09'),
+                                      ('STOPPED', '0:00:01')]:
+                values.update(TransportState=mode, RelTime=time_value)
+                self.assertIsNone(ET.fromstring(state.last_change()).find('.//{*}RelativeTimePosition'))
+            values.update(TransportState='PLAYING', RelTime='0:00:09')
+            playing = state.last_change()
+            values['RelTime'] = '0:00:11'
+            self.assertEqual(state.last_change(), playing)
+
+    def test_native_timer_indicator_uses_duration_even_if_generation_stays_positive(self):
+        for seconds, generation, wire in (('', '3', '0'), ('0:00:00', '4', '0'),
+                                          ('00:00:00', '4', '0'), ('0:15:00', '3', '3'),
+                                          ('0:01:00', '0', '1')):
+            with self.subTest(seconds=seconds, generation=generation):
+                values = dict(RemainingSleepTimerDuration=seconds, CurrentSleepTimerGeneration=generation)
+                with patch.object(self.vkitchen.state.backend, 'settings_values', return_value=values):
+                    notification = ET.fromstring(self.vkitchen.state.last_change())
+                self.assertEqual(notification.find('.//{*}SleepTimerGeneration').get('val'), wire)
+                self.assertEqual(values['CurrentSleepTimerGeneration'], generation)
+
+    def test_group_choices_exclude_incompatible_and_hidden_members(self):
+        self.assertEqual(self.ui_status('CR100_UIGroupTargets'), 'v1|%s|' % self.vpatio.config.udn)
+        with patch.object(self.vkitchen.state.backend, 'can_group_with', return_value=False):
+            self.assertEqual(self.ui_status('CR100_UIGroupTargets'), 'v1|')
+        with patch.object(self.vpatio.state.backend, 'group_members', return_value=[PATIO, 'HIDDEN']):
+            self.assertEqual(self.ui_status('CR100_UIGroupTargets'), 'v1|')
+
+    def test_clear_confirmation_protects_changes_even_after_a_background_refresh(self):
+        import ui_events
+        player = self.kitchen
+        player.queue = [('x-file-cifs://music/%s.mp3' % i, '') for i in range(3)]
+        player.queue_update = 74
+
+        def confirm(ticket, request='clear.1', target=None, address='127.0.0.1'):
+            wire = ui_events.encode_request(request, 'queue.clear', (target or self.vkitchen).config.udn,
+                                            {'ticket': ticket})
+            return self.house.ui_events.dispatch(wire, target or self.vkitchen, address).split('|')[2]
+
+        def prompt():
+            self.assertEqual(browse(self.vkitchen, 'Q:0')[0], 200)
+            token = self.ui_status('CR100_UIClearQueue')
+            self.assertRegex(token, r'^v1\|sonos\|[0-9a-f]{24}$')
+            return token.split('|')[-1]
+
+        stale = prompt()
+        player.queue.append(('x-file-cifs://music/later.mp3', ''))
+        player.queue_update += 1
+        self.vkitchen.state.backend.queue_edited()
+        self.assertEqual(browse(self.vkitchen, 'Q:0')[0], 200)
+        self.assertEqual(confirm(stale), 'error')
+        self.assertEqual(len(player.queue), 4)
+        self.assertFalse(calls(player, 'RemoveTrackRangeFromQueue'))
+        ticket = prompt()
+        self.assertEqual(confirm(ticket, 'clear.2', self.vpatio), 'error')
+        self.assertEqual(confirm(ticket, 'clear.3', address='127.0.0.2'), 'error')
+        self.assertEqual(confirm(ticket, 'clear.4'), 'ok')
+        self.assertFalse(player.queue)
+        self.assertEqual(confirm(ticket, 'clear.4'), 'ok')  # same receipt
+        self.assertEqual(confirm(ticket, 'clear.5'), 'error')
+        self.assertFalse(calls(player, 'RemoveAllTracksFromQueue'))
+        removals = calls(player, 'RemoveTrackRangeFromQueue')
+        self.assertEqual(len(removals), 1)
+        self.assertEqual((removals[0]['UpdateID'], removals[0]['NumberOfTracks']), ('75', '4'))
+
+    def test_edit_menu_pins_the_original_song_across_background_refreshes(self):
+        import ui_events
+        player = self.kitchen
+        items = [('x-file-cifs://music/%s.mp3' % i, '') for i in range(5)]
+        player.queue = list(items)
+        player.queue_update = 30
+
+        def prompt():
+            self.assertEqual(browse(self.vkitchen, 'Q:0')[0], 200)
+            token = self.ui_status('CR100_UIEditQueue:2')
+            self.assertRegex(token, r'^v1\|sonos\|[0-9a-f]{24}$')
+            return token.split('|')[-1]
+
+        def confirm(ticket, name, rid, row=2, **kw):
+            params = dict(ticket=ticket, **kw)
+            if row is not None: params['row'] = row
+            wire = ui_events.encode_request('edit.' + str(rid), 'queue.' + name, self.vkitchen.config.udn, params)
+            return self.house.ui_events.dispatch(wire, self.vkitchen, '127.0.0.1').split('|')[2]
+
+        self.assertEqual(self.ui_status('CR100_UIEditQueue:2'), 'v1|unavailable|')
+        for request, op, args in [(1, 'remove', {}), (2, 'move', {'before': 4})]:
+            frozen = prompt()
+            player.queue[1], player.queue[2] = player.queue[2], player.queue[1]
+            player.queue_update += 1
+            self.vkitchen.state.backend.queue_edited()
+            self.assertEqual(browse(self.vkitchen, 'Q:0')[0], 200)
+            self.assertEqual(confirm(frozen, op, request, **args), 'error')
+            self.assertFalse(calls(player, 'RemoveTrackRangeFromQueue'))
+            self.assertFalse(calls(player, 'ReorderTracksInQueue'))
+        expired = prompt()
+        with patch('controller_queue.time', monotonic=lambda: float('inf')):
+            self.assertEqual(confirm(expired, 'remove', 10), 'error')
+        self.assertEqual(confirm(prompt(), 'remove', 3, row=3), 'error')
+        self.assertEqual(confirm(prompt(), 'clear', 4, row=None), 'error')
+        self.assertEqual(confirm(prompt(), 'move', 5), 'error')
+        self.assertEqual(confirm(prompt(), 'remove', 6, before=4), 'error')
+        self.assertEqual(player.queue, items)
+        ticket = prompt()
+        self.assertEqual(confirm(ticket, 'move', 7, before=4), 'ok')
+        self.assertEqual(confirm(ticket, 'move', 7, before=4), 'ok')
+        self.assertEqual(confirm(ticket, 'remove', 8), 'error')
+        self.assertEqual(player.queue, [items[i] for i in [0, 2, 1, 3, 4]])
+        self.assertEqual(confirm(prompt(), 'remove', 9), 'ok')
+        self.assertEqual(player.queue, [items[i] for i in [0, 1, 3, 4]])
+        self.assertEqual(len(calls(player, 'RemoveTrackRangeFromQueue')), 1)
+        self.assertEqual(len(calls(player, 'ReorderTracksInQueue')), 1)
+
+    def test_negotiated_replace_never_preclears_or_reuses_permission(self):
+        player = self.kitchen
+        original = [('x-file-cifs://music/%s.mp3' % i, '') for i in range(3)]
+        player.queue, player.queue_update = list(original), 155
+        self.assertIn('|move|', self.ui_status('CR100_UIQueueInfo'))
+        self.assertEqual(browse(self.vkitchen, 'A:ALBUM')[0], 200)
+        def grant():
+            token = self.ui_status('CR100_UIReplaceQueue')
+            self.assertRegex(token, r'^v1\|1[0-5][0-9]{6}$')
+            return token.split('|')[1]
+        def replace(token, target=None):
+            uri = 'x-rincon-playlist:%s#A:ALBUM/Album2' % self.vkitchen.config.udn
+            return soap(target or self.vkitchen, AVT, 'AVTransport', 'AddURIToQueue',
+                        f'<InstanceID>0</InstanceID><EnqueuedURI>{uri}</EnqueuedURI>'
+                        '<EnqueuedURIMetaData></EnqueuedURIMetaData>'
+                        f'<DesiredFirstTrackNumberEnqueued>{token}</DesiredFirstTrackNumberEnqueued>'
+                        '<EnqueueAsNext>1</EnqueueAsNext>')
+        self.assertEqual(replace('10000000')[0], 500)
+        stale = grant()
+        self.assertEqual(replace(stale, self.vpatio)[0], 500)
+        player.queue_update += 1
+        self.assertEqual(replace(stale)[0], 500)
+        self.assertFalse(calls(player, 'AddURIToQueue'))
+        refused = grant()
+        player.reject['AddURIToQueue'] = 701
+        self.assertEqual(replace(refused)[0], 500)
+        del player.reject['AddURIToQueue']
+        self.assertEqual(replace(refused)[0], 500)
+        self.assertEqual(player.queue, original)
+        self.assertFalse(calls(player, 'RemoveTrackRangeFromQueue'))
+        success = grant()
+        status, body = replace(success)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(field(body, 'FirstTrackNumberEnqueued'), '1')
+        self.assertEqual(field(body, 'NewQueueLength'), '1')
+        self.assertEqual(len(calls(player, 'RemoveTrackRangeFromQueue')), 1)
+        self.assertFalse(calls(player, 'RemoveAllTracksFromQueue') or calls(player, 'Play'))
+        self.assertEqual(replace(success)[0], 500)
+        self.assertEqual(len(player.queue), 1)
+        self.assertIn('#A:ALBUM/Album2', player.queue[0][0])
+
+    def test_verified_playlist_lifecycle_overwrite_and_events(self):
+        player, v = self.kitchen, self.vkitchen
+        player.queue = [('x-file-cifs://music/track.mp3', '')]
+        queue = list(player.queue)
+        def save(title, object_id=''):
+            return soap(v, AVT, 'AVTransport', 'SaveQueue',
+                        f'<InstanceID>0</InstanceID><Title>{html.escape(title)}</Title><ObjectID>{object_id}</ObjectID>')
+        def title(value):
+            return html.escape('<dc:title>' + html.escape(value) + '</dc:title>')
+        def rename(old, new):
+            return soap(v, CD, 'ContentDirectory', 'UpdateObject',
+                        f'<ObjectID>SQ:1</ObjectID><CurrentTagValue>{title(old)}</CurrentTagValue>'
+                        f'<NewTagValue>{title(new)}</NewTagValue>')[0]
+        def delete():
+            return soap(v, CD, 'ContentDirectory', 'DestroyObject', '<ObjectID>SQ:1</ObjectID>')[0]
+        def read():
+            status, body = browse(v, 'SQ:')
+            self.assertEqual(status, 200)
+            return field(body, 'UpdateID'), [row['title'] for row in sonos_upnp.parse_didl(field(body, 'Result'))]
+        update, _ = read()
+        status, body = save('Road Trip')
+        self.assertEqual(status, 200, body)
+        self.assertEqual(field(body, 'AssignedObjectID'), 'SQ:1')
+        self.assertEqual(delete(), 500)  # never displayed
+        new, titles = read()
+        self.assertNotEqual(new, update)
+        self.assertEqual(titles, ['Road Trip'])
+        self.assertEqual(save('Road Trip')[0], 500)  # create must not silently overwrite
+        self.assertEqual(save('Changed elsewhere', 'SQ:1')[0], 500)
+        self.assertEqual(save('Road Trip', 'SQ:1')[0], 200)
+        read()
+        self.assertEqual(rename('Old', 'Mix'), 500)
+        self.assertEqual(rename('Road Trip', 'Road & Rail'), 200)
+        self.assertEqual(read()[1], ['Road & Rail'])
+        self.assertIn('SQ:,', v.state.event_values('ContentDirectory')['ContainerUpdateIDs'])
+        self.assertEqual(delete(), 200)
+        self.assertEqual(read()[1], [])
+        self.assertEqual(player.queue, queue)
+        self.assertEqual(len(calls(player, 'DestroyObject')), 1)
+
+    def test_delete_requires_unchanged_title_and_confirmed_absence(self):
+        def row(title):
+            return entry('SQ:7', title, 'SQ:', 'object.container.playlistContainer', container=True)
+        self.fake.library['SQ:'] = [row('Before')]
+        self.fake.library['SQ:7'] = []
+        def delete():
+            return soap(self.vkitchen, CD, 'ContentDirectory', 'DestroyObject', '<ObjectID>SQ:7</ObjectID>')[0]
+        browse(self.vkitchen, 'SQ:')
+        self.fake.library['SQ:'] = [row('After')]
+        self.assertEqual(delete(), 500)
+        self.assertFalse(calls(self.kitchen, 'DestroyObject'))
+        self.backend.content.invalidate(KITCHEN, False)
+        browse(self.vkitchen, 'SQ:')
+        self.kitchen.do_DestroyObject = lambda _: {}  # acknowledged without a change
+        self.assertEqual(delete(), 500)
+        self.assertEqual(len(calls(self.kitchen, 'DestroyObject')), 1)
+        browse(self.vkitchen, 'SQ:')
+        self.kitchen.reject['DestroyObject'] = 701
+        self.assertEqual(delete(), 500)
+        self.assertIn('SQ:7', self.fake.library)
+
+    def test_select_rejects_hidden_swap_and_never_plays_a_refused_track(self):
+        player = self.kitchen
+        player.queue = [('x-file-cifs://music/%s.mp3' % i, '') for i in range(6)]
+        player.queue_update = 71
+        player.uri = 'x-rincon-queue:%s#0' % KITCHEN
+        player.transport, player.track_number = 'PAUSED_PLAYBACK', 2
+        args = '<InstanceID>0</InstanceID><Unit>TRACK_NR</Unit><Target>5</Target>'
+        def choose():
+            return soap(self.vkitchen, AVT, 'AVTransport', 'Seek', args)[0]
+        self.assertEqual(choose(), 500)
+        self.assertEqual(browse(self.vkitchen, 'Q:0')[0], 200)
+        self.assertEqual(self.ui_status('CR100_UIQueueCheck:2'), 'v1|ok|current|')
+        self.assertEqual(self.ui_status('CR100_UIQueueCheck:5'), 'v1|ok|')
+        player.queue[4], player.queue[5] = player.queue[5], player.queue[4]
+        self.assertEqual(self.ui_status('CR100_UIQueueCheck:5'), 'v1|unavailable|')
+        self.assertEqual(choose(), 500)  # even without a revision bump
+        self.assertFalse(calls(player, 'Seek'))
+        self.assertEqual(browse(self.vkitchen, 'Q:0')[0], 200)
+        player.reject['Seek'] = 711
+        self.assertEqual(choose(), 500)
+        self.assertEqual(soap(self.vkitchen, AVT, 'AVTransport', 'Play',
+                              '<InstanceID>0</InstanceID><Speed>1</Speed>')[0], 500)
+        self.assertFalse(calls(player, 'Play'))
+        del player.reject['Seek']
+        self.assertEqual(browse(self.vkitchen, 'Q:0')[0], 200)
+        self.assertEqual(choose(), 200)
+        self.assertEqual(player.track_number, 5)
+        self.assertEqual(player.transport, 'PAUSED_PLAYBACK')
+
+    def test_move_uses_native_revision_and_checks_result_without_delete_add(self):
+        player = self.kitchen
+        original = [('x-file-cifs://music/%s.mp3' % i, '') for i in range(9)]
+        player.queue, player.queue_update = list(original), 135
+        args = ('<InstanceID>0</InstanceID><StartingIndex>9</StartingIndex>'
+                '<NumberOfTracks>1</NumberOfTracks><InsertBefore>5</InsertBefore><UpdateID>0</UpdateID>')
+        def move():
+            return soap(self.vkitchen, AVT, 'AVTransport', 'ReorderTracksInQueue', args)[0]
+        self.assertEqual(move(), 500)
+        self.assertEqual(browse(self.vkitchen, 'Q:0')[0], 200)
+        player.queue_update += 1
+        self.assertEqual(move(), 500)
+        self.assertFalse(calls(player, 'ReorderTracksInQueue'))
+        self.assertEqual(browse(self.vkitchen, 'Q:0')[0], 200)
+        self.assertEqual(move(), 200)
+        self.assertEqual(player.queue, original[:4] + original[-1:] + original[4:8])
+        self.assertEqual(calls(player, 'ReorderTracksInQueue')[-1]['UpdateID'], '136')
+        self.assertEqual(browse(self.vkitchen, 'Q:0')[0], 200)
+        player.do_ReorderTracksInQueue = lambda _: {}
+        self.assertEqual(move(), 500)
+        self.assertFalse(calls(player, 'RemoveTrackFromQueue') or calls(player, 'AddURIToQueue'))
+
+    def test_local_track_identity_requires_the_speakers_own_queue(self):
+        player = self.kitchen
+        local = 'x-file-cifs://private-share/path/secret.mp3'
+        player.transport, player.uri = 'PAUSED_PLAYBACK', 'x-rincon-queue:%s#0' % KITCHEN
+        player.queue, player.track_number = [(local, '')], 1
+        player.play_track_metadata('Test item', duration='0:01:20')
+        avt, position = player.avt_values, player.do_GetPositionInfo
+        player.avt_values = lambda: dict(avt(), CurrentTrackURI=local)
+        player.do_GetPositionInfo = lambda args: dict(position(args), TrackURI=local)
+        room = self.vkitchen.state.backend
+        for source, expected in ((player.uri, 'x-file-cifs'), ('x-sonosapi-stream:s123?sid=254', 'http')):
+            player.uri = source
+            player.notify('AVTransport')
+            self.assertTrue(wait_for(lambda: room.avt.get('CurrentTrackURI') == local and
+                                     room.avt.get('AVTransportURI') == source))
+            status, body = soap(self.vkitchen, AVT, 'AVTransport', 'GetPositionInfo', '<InstanceID>0</InstanceID>')
+            self.assertEqual(status, 200)
+            uri, metadata = field(body, 'TrackURI'), field(body, 'TrackMetaData')
+            self.assertTrue(uri.startswith(expected + '://bridge.invalid/track/'), uri)
+            self.assertIn(uri, metadata)
+            self.assertNotIn('private-share', metadata)
+
+    def test_rapid_toggle_uses_speaker_before_avt_event_and_never_replays(self):
+        p = self.kitchen
+        p.uri, p.transport = 'x-rincon-queue:%s#0' % KITCHEN, 'PAUSED_PLAYBACK'
+        p.queue, p.track_number = [('x-file-cifs://music/local.mp3', '')], 1
+        p.play_track_metadata('Local')
+        p.notify('AVTransport')
+        room = self.vkitchen.state.backend
+        self.assertTrue(wait_for(lambda: room.local_queue_uri() == p.queue[0][0]))
+        def action(name):
+            return soap(self.vkitchen, AVT, 'AVTransport', name,
+                        '<InstanceID>0</InstanceID>' + ('<Speed>1</Speed>' if name == 'Play' else ''))
+        with patch.object(p, 'notify'):
+            self.assertEqual(action('Play')[0], 200)
+            status, body = action('GetTransportInfo')
+            self.assertEqual(status, 200, body)
+            self.assertEqual(field(body, 'CurrentTransportState'), 'PLAYING')
+            p.queue[0] = ('x-file-cifs://music/other.mp3', '')
+            self.assertEqual(action('GetTransportInfo')[0], 500)
+            self.assertEqual(len(calls(p, 'Play')), 1)
+            self.assertEqual(len(calls(p, 'Pause')), 0)
+
     def test_now_playing_from_the_player_with_its_art(self):
         self.kitchen.transport, self.kitchen.uri = 'PLAYING', 'x-rincon-queue:%s#0' % KITCHEN
         self.kitchen.queue = [('x-file-cifs://nas/%d.mp3' % n, '') for n in range(3)]
@@ -129,6 +453,15 @@ class SonosHousehold(unittest.TestCase):
              '<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>30</DesiredVolume>')
         self.assertTrue(wait_for(lambda: self.patio.volume == 30))
         self.assertEqual(calls(self.kitchen, 'SetVolume'), [])
+
+    def test_queue_metadata_supplies_count_when_renderer_omits_it(self):
+        source = self.backend.content
+        for count in (3, 0):
+            self.kitchen.queue = [('x-file-cifs://share/%d.flac' % i, '') for i in range(count)]
+            source.invalidate(KITCHEN, queue=True)
+            row = source.metadata(KITCHEN, 'Q:0')
+            self.assertEqual(row.child_count, count)
+            self.assertIn('childCount="%d"' % count, source.didl([row], self.vkitchen.config.udn))
 
     def test_late_queue_page_does_not_poison_cache(self):
         import sonos_content
@@ -202,6 +535,72 @@ class SonosHousehold(unittest.TestCase):
         self.fake.regroup(PATIO, KITCHEN)
         self.assertNotEqual(field(events.get(), 'LastChange'), before)
 
+    def test_drop_leader_delegates_without_clearing_either_queue(self):
+        self.kitchen.queue = [('x-file-cifs://library/one', '')]
+        self.kitchen.track_number, self.kitchen.transport = 1, 'PLAYING'
+        self.kitchen.uri = 'x-rincon-queue:' + KITCHEN + '#0'
+        self.fake.regroup(PATIO, KITCHEN)
+        self.assertTrue(wait_for(lambda: len(self.vkitchen.state.backend.group_members()) == 2))
+        self.assertEqual(soap(self.vkitchen, AVT, 'AVTransport', 'BecomeCoordinatorOfStandaloneGroup',
+                              '<InstanceID>0</InstanceID>')[0], 200)
+        self.assertEqual(calls(self.kitchen, 'DelegateGroupCoordinationTo'),
+                         [dict(InstanceID='0', NewCoordinator=PATIO, RejoinGroup='0')])
+        self.assertEqual(self.fake.coordinator, {KITCHEN: KITCHEN, PATIO: PATIO})
+        self.assertEqual(self.patio.queue, [('x-file-cifs://library/one', '')])
+        self.assertEqual(self.patio.transport, 'PLAYING')
+        self.assertFalse(calls(self.kitchen, 'BecomeCoordinatorOfStandaloneGroup'))
+        for player in (self.kitchen, self.patio):
+            self.assertFalse(calls(player, 'RemoveAllTracksFromQueue') or calls(player, 'SetAVTransportURI'))
+
+    def test_drop_member_blocks_the_stock_followup_set_uri_and_clear(self):
+        self.patio.queue = [('x-file-cifs://library/keep', '')]
+        self.fake.regroup(PATIO, KITCHEN)
+        self.assertTrue(wait_for(lambda: len(self.vpatio.state.backend.group_members()) == 2))
+        avt = lambda action, args='': soap(self.vpatio, AVT, 'AVTransport', action,
+                                             '<InstanceID>0</InstanceID>' + args)[0]
+        self.assertEqual(avt('BecomeCoordinatorOfStandaloneGroup'), 200)
+        self.assertEqual(avt('SetAVTransportURI', '<CurrentURI>x-rincon-queue:' + self.vpatio.config.udn
+                             + '#0</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>'), 500)
+        self.assertEqual(avt('RemoveAllTracksFromQueue'), 500)
+        self.assertEqual(self.patio.queue, [('x-file-cifs://library/keep', '')])
+        self.assertFalse(calls(self.patio, 'RemoveAllTracksFromQueue') or calls(self.patio, 'SetAVTransportURI'))
+
+    def test_drop_omitted_member_or_unconfirmed_reply_is_not_success(self):
+        self.fake.regroup(PATIO, KITCHEN)
+        self.assertTrue(wait_for(lambda: len(self.vkitchen.state.backend.group_members()) == 2))
+        avt = lambda: soap(self.vkitchen, AVT, 'AVTransport', 'BecomeCoordinatorOfStandaloneGroup',
+                           '<InstanceID>0</InstanceID>')[0]
+        visible = self.house.udn_allowed
+        with patch.object(self.house, 'udn_allowed', side_effect=lambda udn, address:
+                          udn != self.vpatio.config.udn and visible(udn, address)):
+            self.assertEqual(avt(), 500)
+        self.assertFalse(calls(self.kitchen, 'DelegateGroupCoordinationTo'))
+        self.kitchen.do_DelegateGroupCoordinationTo = lambda args: {}
+        self.assertEqual(avt(), 500)
+        self.assertEqual(len(calls(self.kitchen, 'DelegateGroupCoordinationTo')), 1)
+        self.assertFalse(calls(self.kitchen, 'BecomeCoordinatorOfStandaloneGroup'))
+        self.assertEqual(self.fake.coordinator[PATIO], KITCHEN)
+
+    def test_saved_service_track_keeps_provider_uri_for_enqueue_only(self):
+        original = 'x-sonos-http:fixture%3Atrack%3A42.flac?sid=123&flags=32&sn=1'
+        self.fake.library['SQ:5'] = [entry('SQ:5/1', 'Item', 'SQ:5', res=original)]
+        status, body = browse(self.vkitchen, 'SQ:5')
+        self.assertEqual(status, 200)
+        resource = ET.fromstring(field(body, 'Result')).find('.//{*}res')
+        self.assertEqual(resource.get('protocolInfo'), 'sonos.com-http:*:audio/flac:*')
+        self.assertTrue(resource.text.startswith('x-sonos-http:'))
+        self.assertNotIn('sid=', resource.text)
+        self.assertEqual(soap(self.vkitchen, AVT, 'AVTransport', 'AddURIToQueue',
+                              '<InstanceID>0</InstanceID><EnqueuedURI>' + resource.text + '</EnqueuedURI>'
+                              '<EnqueuedURIMetaData/><DesiredFirstTrackNumberEnqueued>0</DesiredFirstTrackNumberEnqueued>'
+                              '<EnqueueAsNext>0</EnqueueAsNext>')[0], 200)
+        self.assertEqual(calls(self.kitchen, 'AddURIToQueue')[-1]['EnqueuedURI'], original)
+        self.assertFalse(calls(self.kitchen, 'SetAVTransportURI') or calls(self.kitchen, 'Play'))
+        self.fake.library['SQ:5'] = [entry('SQ:5/1', 'Different', 'SQ:5', res=original.replace('42.', '43.'))]
+        self.backend.content.playlists_changed(KITCHEN)
+        self.assertEqual(browse(self.vkitchen, 'SQ:5')[0], 200)
+        self.assertIsNone(self.backend.content.resolve(resource.text, '<item id="SQ:5/1"/>'))
+
     def test_grouping_goes_through_the_players(self):
         uri = 'x-rincon:' + self.vkitchen.config.udn
         status, _ = soap(self.vpatio, AVT, 'AVTransport', 'SetAVTransportURI',
@@ -213,6 +612,21 @@ class SonosHousehold(unittest.TestCase):
         status, _ = soap(self.vpatio, AVT, 'AVTransport', 'BecomeCoordinatorOfStandaloneGroup', '<InstanceID>0</InstanceID>')
         self.assertEqual(status, 200)
         self.assertTrue(wait_for(lambda: groups(self.house.topology()) == [['Kitchen'], ['Patio'], ['Spare']]))
+
+    def test_find_prefix_forwards_to_the_library_and_returns_the_browse_revision(self):
+        called = []
+        def find(args):
+            called.append(args)
+            return {'StartingIndex': '117', 'UpdateID': '42'}
+        self.kitchen.do_FindPrefix = find
+        status, listing = browse(self.vkitchen, 'A:ALBUM', count=1)
+        self.assertEqual(status, 200)
+        status, body = soap(self.vkitchen, CD, 'ContentDirectory', 'FindPrefix',
+                            '<ObjectID>A:ALBUM</ObjectID><Prefix>T</Prefix>')
+        self.assertEqual(status, 200, body)
+        self.assertEqual(called, [{'ObjectID': 'A:ALBUM', 'Prefix': 'T'}])
+        self.assertEqual(field(body, 'StartingIndex'), '117')
+        self.assertEqual(field(body, 'UpdateID'), field(listing, 'UpdateID'))
 
     def test_music_menu_pages_from_the_player_and_plays_as_sonos_does(self):
         status, body = browse(self.vkitchen, 'A:ALBUM')
@@ -728,6 +1142,44 @@ class ConnectState(unittest.TestCase):
         self.backend.groups = [(PATIO, [PATIO, KITCHEN])]
         self.assertEqual(self.room.queue_version(), version + 1)
         self.assertEqual(self.room.queue_version(), version + 1)
+        self.assertEqual(changes, [KITCHEN])
+
+    def test_consecutive_paused_seeks_refresh_from_renderer_instead_of_using_old_sample(self):
+        self.speaker.avt['TransportState'] = 'PAUSED_PLAYBACK'
+        self.speaker.position, self.speaker.position_retry_at = 9, time.monotonic() + 60
+        positions = iter([28, 20])
+        calls = []
+        def request(base, service, action, args, *extra):
+            calls.append((action, dict(args).get('Target')))
+            if action == 'Seek': return {}
+            self.assertEqual(action, 'GetPositionInfo')
+            return {'RelTime': '0:00:%02d' % next(positions)}
+        with patch.object(sonos_backend, 'soap', side_effect=request):
+            self.room.seek(29)
+            self.assertEqual(self.room.position(), 28)
+            self.room.action('AVTransport', 'Seek', {'Unit': 'TIME_DELTA', 'Target': '-0:00:08'})
+            self.assertEqual(self.room.position(), 20)
+            self.assertEqual(self.room.position(), 20)
+        self.assertEqual(calls, [('Seek', '0:00:29'), ('GetPositionInfo', None),
+                                 ('Seek', '0:00:20'), ('GetPositionInfo', None)])
+
+    def test_paused_position_only_poll_notifies_once(self):
+        self.speaker.avt['TransportState'] = 'PAUSED_PLAYBACK'
+        self.speaker.position = 9
+        changes = []
+        self.backend.listeners.append(changes.append)
+        def request(base, service, action, args, *extra):
+            return {'GetTransportInfo': {'CurrentTransportState': 'PAUSED_PLAYBACK'},
+                    'GetPositionInfo': {'RelTime': '0:00:17', **{
+                        source: self.speaker.avt[target] for source, target in sonos_backend.POSITION_FIELDS}},
+                    'GetMediaInfo': {'NrTracks': '1', 'CurrentURI': self.uri,
+                                     'CurrentURIMetaData': self.speaker.avt['AVTransportURIMetaData']},
+                    'GetTransportSettings': {'PlayMode': 'NORMAL'},
+                    'GetCurrentTransportActions': {'Actions': self.speaker.avt['CurrentTransportActions']},
+                    'GetVolume': {'CurrentVolume': '20'}, 'GetMute': {'CurrentMute': '0'}}[action]
+        with patch.object(self.backend, 'read_audio_in'), patch.object(sonos_backend, 'soap', side_effect=request):
+            self.backend.read(self.speaker)
+            self.backend.read(self.speaker)
         self.assertEqual(changes, [KITCHEN])
 
     def test_signed_delta_seek_uses_current_position_and_clamps_to_track(self):

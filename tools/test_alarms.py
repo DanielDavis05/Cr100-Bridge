@@ -775,6 +775,16 @@ class Alarms(unittest.TestCase):
         self.service.action('AlarmClock','SetTimeZone',{'Index':'13','AutoAdjustDst':'0'})
         self.assertEqual(self.service.timezone,'UTC-05:00')
         self.assertEqual(self.service.action('AlarmClock','GetTimeZone',{})['AutoAdjustDst'],'0')
+        # The picker needs to know the selected zone supports DST, even
+        # when GetTimeNow and scheduled alarms use a fixed offset.
+        picker = self.service.action('AlarmClock', 'GetTimeZoneAndRule', {})
+        self.assertEqual(picker['AutoAdjustDst'], '0')
+        self.assertEqual(picker['CurrentTimeZone'], '012c0b000102000003000202ffc4')
+        clock = self.service.action('AlarmClock', 'GetTimeNow', {})
+        self.assertEqual(clock['CurrentTimeZone'], '012c000000000000000000000000')
+        self.assertEqual(self.service.store.get(alarm['id'])['timezone'], 'UTC-05:00')
+        self.service.action('AlarmClock', 'SetTimeZone', {'Index': '13', 'AutoAdjustDst': '1'})
+        self.assertEqual(self.service.timezone, 'America/New_York')
         self.service.action('AlarmClock','SetTimeZone',{'Index':'49','AutoAdjustDst':'0'})
         self.assertEqual(self.service.timezone,'UTC+05:45')
 
@@ -795,6 +805,19 @@ class Alarms(unittest.TestCase):
         self.assertEqual(self.service.event_values('AlarmClock')['TimeZone'],rule)
         self.assertEqual(native_rule_zone(rule,datetime(2026,7,1)).utcoffset(None).total_seconds(),-4*3600)
         self.assertEqual(native_rule_zone(rule,datetime(2026,11,5)).utcoffset(None).total_seconds(),-5*3600)
+
+    def test_cr100_manual_clock_sends_utc_when_time_zone_field_is_empty(self):
+        self.service.set_timezone('America/New_York')
+        original = self.clock()
+        for sent, local in [('2026-12-28 01:28:34', '2026-12-27 20:28:34'),
+                            ('2026-07-01 02:30:00', '2026-06-30 22:30:00')]:
+            with self.subTest(sent=sent):
+                self.service.action('AlarmClock', 'SetTimeNow',
+                                    {'DesiredTime': sent, 'TimeZoneForDesiredTime': ''})
+                current = self.service.action('AlarmClock', 'GetTimeNow', {})
+                self.assertEqual(current['CurrentUTCTime'], sent)
+                self.assertEqual(current['CurrentLocalTime'], local)
+                self.assertEqual(self.clock(), original)
 
     def test_manual_native_clock_persists_ticks_and_restores_internet_time(self):
         from alarms import NATIVE_TIME_SERVER
@@ -1046,6 +1069,32 @@ class Alarms(unittest.TestCase):
         with self.assertRaises(AlarmError) as error:
             web.command('test', alarm_id=alarm['id'], request_id='request-0')
         self.assertEqual(error.exception.code, 409)
+
+    def test_sleep_event_clears_controller_icon_without_resetting_timer_revision(self):
+        self.service.handle_sleep = True
+        self.player.current['kitchen'] = 'radio-a'
+
+        def marker():
+            return self.service.event_values('AVTransport', 'kitchen')['SleepTimerGeneration']
+
+        self.assertEqual(marker(), '0')
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                armed = self.service.set_sleep_timer('kitchen', 30)
+                revision = int(armed['CurrentSleepTimerGeneration'])
+                self.assertGreater(revision, 0)
+                self.assertEqual(marker(), str(revision))
+                if cancel:
+                    self.service.set_sleep_timer('kitchen', None)
+                else:
+                    self.clock.advance(30)
+                    self.service.tick()
+                idle = self.service.action('AVTransport', 'GetRemainingSleepTimerDuration', {}, 'kitchen')
+                self.assertEqual(idle['RemainingSleepTimerDuration'], '')
+                self.assertEqual(int(idle['CurrentSleepTimerGeneration']), revision + 1)
+                self.assertEqual(marker(), '0')
+        self.service.bridge_sleep = lambda room: False
+        self.assertNotIn('SleepTimerGeneration', self.service.event_values('AVTransport', 'kitchen'))
 
     def test_sleep_timer_and_cancellation_share_all_sources(self):
         self.player.current['kitchen'] = 'spotify-playback-generation'

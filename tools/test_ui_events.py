@@ -441,6 +441,54 @@ class UIEventsHTTP(unittest.TestCase):
             self.player.state.backend = None
             del self.house.backends['sonos']
 
+    def test_stop_alarm_is_scoped_to_the_snoozed_run_and_does_not_retry_or_retarget(self):
+        udn = self.player.config.udn
+        current = dict(id='a' * 32, status='snoozed')
+        stops = []
+        def active(room, controls=False):
+            return [current] if room == udn and controls else []
+        def stop(room, run_id=None):
+            stops.append((room, run_id))
+            return True
+        previous = self.house.alarms
+        self.house.alarms = types.SimpleNamespace(active=active, stop=stop)
+        try:
+            arg = {'VariableName': 'CR100_UIActiveAlarm'}
+            for player, expected in ((self.player, 'v1|' + current['id'] + '|snoozed|'), (self.other, 'v1|idle|')):
+                status, doc = self.request('GetString', arg, player)
+                self.assertEqual(status, 200)
+                self.assertEqual(ET.fromstring(doc).findtext('.//StringValue'), expected)
+            self.assertEqual(self.request('SetString', {**arg, 'StringValue': ''})[0], 500)
+            for i, (params, player) in enumerate([({}, self.player), ({'run': current['id']}, self.other),
+                                                    ({'run': 'b' * 32}, self.player)]):
+                request = 'wrong-%d' % i
+                self.send(request, 'alarm.stop', params, player=player)
+                self.assertEqual(self.result(request, player)['status'], 'error')
+            self.assertFalse(stops)
+            for _ in range(2):
+                self.assertEqual(self.send('stop', 'alarm.stop', {'run': current['id']})[0], 200)
+                self.assertEqual(self.result('stop')['status'], 'ok')
+            self.assertEqual(stops, [(udn, current['id'])])
+        finally:
+            self.house.alarms = previous
+
+    def test_line_in_preset_checks_both_verified_levels_and_the_selected_name(self):
+        arg = {'VariableName': 'CR100_UILineInPreset'}
+        def value():
+            status, doc = self.request('GetString', arg)
+            self.assertEqual(status, 200, doc)
+            return ET.fromstring(doc).find('.//StringValue').text
+        self.assertEqual(value(), 'v1|unavailable|')
+        data = dict(AudioInputName='AirPlay Device', Icon='AirPlayDevice',
+                    LeftLineInLevel='3', RightLineInLevel='3')
+        self.player.state.backend = types.SimpleNamespace(settings_values=lambda: data)
+        try:
+            self.assertEqual(value(), 'v1|3|3|AirPlayDevice|AirPlay Device')
+            del data['RightLineInLevel']
+            self.assertEqual(value(), 'v1|unavailable|')
+            self.assertEqual(self.request('SetString', {**arg, 'StringValue': '3'})[0], 500)
+        finally: self.player.state.backend = None
+
     def test_v3_room_capabilities_use_current_verified_room_not_virtual_model(self):
         def read():
             status, document = self.request('GetString', {'VariableName': 'CR100_RoomCapabilities'})

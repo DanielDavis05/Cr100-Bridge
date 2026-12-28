@@ -248,6 +248,20 @@ class Runtime(unittest.TestCase):
                 self.assertEqual(service.store.runs()[0]['status'], 'superseded')
                 self.assertNotIn(('stop',), room.calls)
 
+    def test_radio_alarm_round_trips_the_favorite_uri_used_by_the_native_editor(self):
+        from xml.etree import ElementTree as ET
+        service, _ = self.setup_service()
+        self.alarm(service)
+        listing = service.action('AlarmClock', 'ListAlarms', {})
+        alarm = ET.fromstring(listing['CurrentAlarmList'])[0].attrib
+        self.assertEqual(alarm['ProgramURI'], 'x-rincon-mp3radio://bridge-radio/station%3As1')
+        self.assertIn('Station one', alarm['ProgramMetaData'])
+        alarm['StartLocalTime'] = alarm.pop('StartTime')
+        service.action('AlarmClock', 'UpdateAlarm', dict(alarm, Volume='13'))
+        saved, = service.list()
+        self.assertEqual(saved['volume'], 13)
+        self.assertEqual(saved['media_ref'], dict(provider='radio', content_id='station:s1', account_ref=None))
+
     def test_live_alarm_uses_actual_radio_path_and_group_volume_without_queue_clear(self):
         service,runtime = self.setup_service(); self.alarm(service)
         self.clock.advance(10); service.tick()
@@ -858,6 +872,98 @@ class SonosHTTP(unittest.TestCase):
         self.house.radio_playback = self.playback
         profile = patch.object(self.playback,'refresh_profile'); profile.start(); self.addCleanup(profile.stop)
         self.service = attach_alarms(self.house,config,self.catalog,self.radio)
+
+    def test_saved_playlist_alarm_round_trip_resolution_and_native_ownership(self):
+        from fake_sonos import entry
+        from test_ha_backend import wait_for
+        from test_sonos_backend import calls
+        import xml.etree.ElementTree as ET
+        self.kitchen.settings = True
+        self.backend.settings.request_refresh(self.kitchen.uuid)
+        self.assertTrue(wait_for(lambda: self.vkitchen.state.backend.supports('playlist_alarm'), timeout=8))
+        library = self.fake.library
+        library['SQ:'] = [entry('SQ:7', 'Morning', 'SQ:', 'object.container.playlistContainer', True)]
+        library['SQ:7'] = [entry('SQ:7/1', 'First', 'SQ:7', res='x-file-cifs://music/First.mp3')]
+        self.kitchen.queue = [('x-file-cifs://music/Existing.mp3', '')]
+        udn = self.vkitchen.config.udn
+        uri = 'x-rincon-playlist:' + udn + '#SQ:7'
+        args = dict(RoomUUID=udn, ProgramURI=uri, StartLocalTime='08:17:00', Duration='00:45:00',
+                    Recurrence='DAILY', Enabled='0', IncludeLinkedZones='0', Volume='4', PlayMode='SHUFFLE')
+        for bad in (dict(ProgramURI=uri + '/1'), dict(ProgramURI=uri[:-1] + '8'),
+                    dict(RoomUUID=self.spare.config.udn)):
+            with self.assertRaises(AlarmError):
+                self.service.action('AlarmClock', 'CreateAlarm', {**args, **bad}, udn)
+        result = self.service.action('AlarmClock', 'CreateAlarm', args, udn)
+        saved = self.service.native_list()
+        row = ET.fromstring(saved['CurrentAlarmList'])[0]
+        self.assertEqual(row.get('ProgramURI'), uri)
+        item = ET.fromstring(row.get('ProgramMetaData'))[0]
+        self.assertEqual((item.get('id'), item.get('parentID')), ('SQ:7', 'SQ:'))
+        self.assertEqual(item.findtext('{*}title'), 'Morning')
+        self.assertEqual(item.findtext('{*}class'), 'object.container.playlistContainer')
+        self.assertEqual(item.findtext('{*}desc'), 'RINCON_AssociatedZPUDN')
+        alarm_id = int(result['AssignedID'])
+        run = self.service.run_now(alarm_id)
+        self.assertEqual(run['status'], 'playing', run)
+        self.assertFalse(run['fallback'])
+        self.assertEqual(self.kitchen.volume, 4)
+        self.assertEqual(self.kitchen.play_mode, 'SHUFFLE')
+        self.assertEqual(calls(self.kitchen, 'RunAlarm')[0]['ProgramURI'],
+                         'x-rincon-playlist:' + self.kitchen.uuid + '#SQ:7')
+        self.assertEqual(self.kitchen.queue, [('x-file-cifs://music/Existing.mp3', '')])
+        run = self.service.store.run(run['id'])
+        self.assertTrue(self.service.runtime.owns(run['context'], run['handle']))
+        self.kitchen.running_alarm['AlarmID'] = '102'
+        self.assertFalse(self.service.runtime.owns(run['context'], run['handle']))
+        self.assertFalse(self.service.runtime.stop(run['context'], run['handle']))
+        library['SQ:'] = []
+        ref = AlarmMediaRef.parse(run['context']['media_ref'])
+        with self.assertRaises(AlarmError): self.service.providers.resolve(ref, run['context'])
+        self.assertEqual(len(calls(self.kitchen, 'RunAlarm')), 1)
+
+    def _ring_native_playlist(self):
+        from fake_sonos import entry
+        from test_ha_backend import wait_for
+        from test_sonos_backend import calls
+        self.kitchen.settings = True
+        self.backend.settings.request_refresh(self.kitchen.uuid)
+        self.assertTrue(wait_for(lambda: self.vkitchen.state.backend.supports('playlist_alarm'), timeout=8))
+        self.fake.library['SQ:'] = [entry('SQ:9', 'Wake', 'SQ:', 'object.container.playlistContainer', True)]
+        self.fake.library['SQ:9'] = [entry('SQ:9/1', 'First', 'SQ:9', res='x-file-cifs://music/First.mp3')]
+        udn = self.vkitchen.config.udn
+        args = dict(RoomUUID=udn, ProgramURI='x-rincon-playlist:' + udn + '#SQ:9',
+                    StartLocalTime='07:00:00', Duration='00:30:00', Recurrence='DAILY',
+                    Enabled='1', Volume='5', IncludeLinkedZones='0', PlayMode='NORMAL')
+        result = self.service.action('AlarmClock', 'CreateAlarm', args, udn)
+        run = self.service.run_now(int(result['AssignedID']))
+        self.assertEqual(run['status'], 'playing')
+        return run, udn
+
+    def test_playlist_alarm_will_not_confirm_an_ignored_stop(self):
+        from test_sonos_backend import calls
+        run, udn = self._ring_native_playlist()
+        self.kitchen.do_Stop = lambda args: None
+        with self.assertRaises(AlarmError):
+            self.service.stop(udn, run_id=run['id'])
+        self.assertNotEqual(self.service.store.run(run['id'])['status'], 'stopped')
+        self.assertEqual(len(calls(self.kitchen, 'Stop')), 1)
+        self.assertTrue(self.kitchen.running_alarm)
+
+    def test_playlist_alarm_snooze_can_be_cancelled_after_native_release(self):
+        from test_sonos_backend import calls
+        run, udn = self._ring_native_playlist()
+        # A generic HA media_stop acknowledgement is not proof that the
+        # native alarm was released. Check the renderer that ran the alarm.
+        with patch.object(self.vkitchen.state.backend, 'stop') as generic_stop:
+            self.assertEqual(self.service.snooze(udn)['status'], 'snoozed')
+            generic_stop.assert_not_called()
+        self.assertFalse(self.kitchen.running_alarm)
+        stopped = len(calls(self.kitchen, 'Stop'))
+        self.assertEqual(stopped, 1)
+        self.assertTrue(self.service.stop(udn, run_id=run['id']))
+        self.assertEqual(self.service.store.run(run['id'])['status'], 'stopped')
+        self.assertEqual(self.service.event_values('AVTransport', udn)['AlarmRunning'], '0')
+        self.assertEqual(len(calls(self.kitchen, 'Stop')), stopped)
 
     def test_stop_pause_or_web_delete_while_chime_set_uri_reply_is_held_prevents_play(self):
         from test_ha_backend import AVT, wait_for

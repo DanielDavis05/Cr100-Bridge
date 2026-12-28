@@ -192,6 +192,91 @@ class Content(unittest.TestCase):
         _, _, (track,) = browse(self.kitchen, 'A:ALBUM/Kind%20of%20Blue')
         self.assertEqual((title(track), cls(track), res(track)), ('So What', 'object.item.audioItem.musicTrack', TRACK))
         self.assertTrue(track.get('id').startswith('A:ALBUM/Kind%20of%20Blue/'))
+        self.assertEqual(track.find('d:res', DIDL).get('protocolInfo'), 'x-file-cifs:*:audio/mpeg:*')
+
+    def test_saved_service_track_is_a_queue_selection_not_a_radio_station(self):
+        uri = 'x-sonos-http:example%3Atrack%3Asong.FLAC?sid=123&flags=32&sn=1'
+        self.fake.add_media(media('Saved', 'SQ:7', 'playlist', 'playlist', children=[
+            media('Song', uri, 'track', 'track')]))
+        _, _, (song,) = browse(self.kitchen, 'SQ:7')
+        self.assertEqual(song.find('d:res', DIDL).get('protocolInfo'), 'sonos.com-http:*:audio/flac:*')
+        self.assertTrue(res(song).startswith('x-sonos-http:'))
+        self.assertNotIn('sid=', res(song))
+        self.assertNotEqual(res(song), uri)
+        self.assertEqual(soap(self.kitchen, AVT, 'AVTransport', 'AddURIToQueue',
+                              '<InstanceID>0</InstanceID><EnqueuedURI>' + res(song) + '</EnqueuedURI>'
+                              '<EnqueuedURIMetaData/><DesiredFirstTrackNumberEnqueued>0</DesiredFirstTrackNumberEnqueued>'
+                              '<EnqueueAsNext>0</EnqueueAsNext>')[0], 200)
+        self.assertEqual(self.play_calls()[-1], {'media_content_id': uri, 'media_content_type': 'track', 'enqueue': 'add'})
+        source = self.house.backends['ha'].content
+        self.assertEqual(source.resolve(res(song)).ref, uri)
+        source.nodes.clear()
+        self.assertIsNone(source.resolve(res(song), '<item id="SQ:7/1"/>'))
+
+    def test_cr100_search_filters_before_paging_and_preserves_playable_ids(self):
+        tracks = [media('Track %03d' % i, 'x-file-cifs://fixture/%d.FLAC' % i, 'track', 'track')
+                  for i in range(201)]
+        tracks.insert(17, media('Excluded', 'x-file-cifs://fixture/other.mp3', 'track', 'track'))
+        self.fake.add_media(media('Tracks', 'A:TRACKS', 'track', 'track', False, children=tracks))
+        count, total, rows = browse(self.kitchen, 'A:TRACKS:rACK%20', start=100, count=200)
+        self.assertEqual((count, total), (100, 201))
+        self.assertEqual(title(rows[0]), 'Track 100')
+        self.assertEqual(rows[0].get('parentID'), 'A:TRACKS')
+        self.assertEqual(rows[0].find('d:res', DIDL).get('protocolInfo'), 'x-file-cifs:*:audio/flac:*')
+        _, _, (hover,) = browse(self.kitchen, rows[0].get('id'), 'BrowseMetadata')
+        self.assertEqual((title(hover), res(hover)), ('Track 100', 'x-file-cifs://fixture/100.FLAC'))
+        self.assertEqual(browse(self.kitchen, 'A:TRACKS:nothing'), (0, 0, []))
+        self.assertEqual(browse(self.kitchen, 'A:TRACKS', count=1)[:2], (1, 202))
+        _, _, (album,) = browse(self.kitchen, 'A:ALBUM:of%20BLUE')
+        _, _, (track,) = browse(self.kitchen, album.get('id'))
+        self.assertEqual(res(track), TRACK)
+        self.assertEqual(browse(self.kitchen, 'A:UNKNOWN:foo')[:2], (500, '701'))
+
+    def test_cr100_tracks_metadata_respects_library_playability(self):
+        tracks = media('Tracks', 'A:TRACKS', 'track', 'track', children=[media('One', TRACK, 'track', 'track')])
+        self.fake.add_media(media('Music Library', 'library', 'library', 'directory', False, children=[tracks]))
+        _, _, (entry,) = browse(self.kitchen, 'A:TRACKS', 'BrowseMetadata')
+        uri = 'x-rincon-playlist:%s#A:TRACKS' % self.kitchen.config.udn
+        self.assertEqual((entry.get('childCount'), res(entry)), ('1', uri))
+        status, body = soap(self.kitchen, AVT, 'AVTransport', 'AddURIToQueue',
+                            f'<InstanceID>0</InstanceID><EnqueuedURI>{uri}</EnqueuedURI><EnqueuedURIMetaData/>'
+                            '<DesiredFirstTrackNumberEnqueued>0</DesiredFirstTrackNumberEnqueued><EnqueueAsNext>0</EnqueueAsNext>')
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.play_calls()[-1], {'media_content_id': 'A:TRACKS',
+                                                 'media_content_type': 'track', 'enqueue': 'add'})
+        self.assertIsNone(res(browse(self.kitchen, 'A:ALBUM', 'BrowseMetadata')[2][0]))
+
+    def test_genre_all_is_a_browsable_collection_even_when_ha_marks_it_as_a_leaf(self):
+        parent = 'A:GENRE/Jazz'
+        row = media('All', parent + '/', 'genre', 'genre', False)
+        self.fake.add_media(media('Jazz', parent, 'genre', 'genre', children=[row]))
+        self.fake.add_media(media('All', parent + '/', 'genre', 'genre', False,
+                                  children=[media('All', parent + '//', 'genre', 'genre', children=[])]))
+        _, _, (entry,) = browse(self.kitchen, parent)
+        self.assertEqual(entry.tag, '{%s}container' % DIDL['d'])
+        self.assertIsNone(res(entry))  # non-playable must not become a station
+        _, total, (child,) = browse(self.kitchen, entry.get('id'))
+        self.assertEqual((total, child.get('id')), (1, parent + '//'))
+
+    def test_cr100_play_next_after_clear_reports_first_track_even_if_position_is_old(self):
+        status, body = soap(self.kitchen, AVT, 'AVTransport', 'RemoveAllTracksFromQueue',
+                            '<InstanceID>0</InstanceID>')
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.fake.queues['media_player.kitchen'], [])
+        status, body = soap(self.kitchen, AVT, 'AVTransport', 'AddURIToQueue',
+                            f'<InstanceID>0</InstanceID><EnqueuedURI>{TRACK}</EnqueuedURI><EnqueuedURIMetaData/>'
+                            '<DesiredFirstTrackNumberEnqueued>0</DesiredFirstTrackNumberEnqueued><EnqueueAsNext>1</EnqueueAsNext>')
+        self.assertEqual(status, 200, body)
+        self.assertEqual((field(body, 'FirstTrackNumberEnqueued'), field(body, 'NumTracksAdded'),
+                          field(body, 'NewQueueLength')), ('1', '1', '1'))
+
+    def test_cr100_power_scroll_uses_the_browsed_order_and_insertion_point(self):
+        for prefix, expected in [('A', '0'), ('k', '0'), ('Z', '1')]:
+            status, body = soap(self.kitchen, CD, 'ContentDirectory', 'FindPrefix',
+                                '<ObjectID>A:ALBUM</ObjectID><Prefix>%s</Prefix>' % prefix)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(field(body, 'StartingIndex'), expected)
+            self.assertEqual(field(body, 'UpdateID'), '1')
 
     def test_long_lists_are_paged_from_one_home_assistant_answer(self):
         returned, total, entries = browse(self.kitchen, 'R:0/0')
@@ -245,6 +330,45 @@ class Content(unittest.TestCase):
              f'<InstanceID>0</InstanceID><EnqueuedURI>{TRACK}</EnqueuedURI><EnqueuedURIMetaData></EnqueuedURIMetaData>'
              '<DesiredFirstTrackNumberEnqueued>0</DesiredFirstTrackNumberEnqueued><EnqueueAsNext>0</EnqueueAsNext>')
         self.assertEqual(self.play_calls()[-1], {'media_content_id': TRACK, 'media_content_type': 'music', 'enqueue': 'add'})
+
+    def test_immediate_play_after_add_with_a_warm_queue_keeps_the_inserted_row(self):
+        for _ in range(2):
+            browse(self.kitchen, 'Q:0')
+            status, body = soap(self.kitchen, AVT, 'AVTransport', 'AddURIToQueue',
+                                f'<InstanceID>0</InstanceID><EnqueuedURI>{TRACK}</EnqueuedURI><EnqueuedURIMetaData/>'
+                                '<DesiredFirstTrackNumberEnqueued>0</DesiredFirstTrackNumberEnqueued>'
+                                '<EnqueueAsNext>1</EnqueueAsNext>')
+            self.assertEqual(status, 200, body)
+            self.assertEqual(field(body, 'FirstTrackNumberEnqueued'), '4')
+            status, body = soap(self.kitchen, AVT, 'AVTransport', 'Seek',
+                                '<InstanceID>0</InstanceID><Unit>TRACK_NR</Unit><Target>4</Target>')
+            self.assertEqual(status, 200, body)
+            self.assertEqual(self.fake.calls[-1], ('play_queue', 'media_player.kitchen', {'queue_position': 3}))
+            self.fake.set('media_player.kitchen', queue_position=3)
+            self.assertTrue(wait_for(lambda: self.kitchen.state.backend.queue_numbers()[0] == 3))
+
+    def test_queue_selection_pins_display_and_rechecks_at_dispatch(self):
+        room = self.kitchen.state.backend
+        tracks = self.fake.queues[room.key]
+        def choose():
+            return soap(self.kitchen, AVT, 'AVTransport', 'Seek',
+                        '<InstanceID>0</InstanceID><Unit>TRACK_NR</Unit><Target>2</Target>')[0]
+        self.assertEqual(choose(), 500)
+        browse(self.kitchen, 'Q:0')
+        tracks[1], tracks[2] = tracks[2], tracks[1]
+        self.assertEqual(choose(), 500)
+        browse(self.kitchen, 'Q:0')
+        select = room.select_observed
+        def swap(number, row):
+            tracks[1], tracks[2] = tracks[2], tracks[1]
+            select(number, row)
+        with patch.object(room, 'select_observed', side_effect=swap) as attempted:
+            self.assertEqual(choose(), 500)
+        attempted.assert_called_once()
+        self.assertFalse(any(op == 'play_queue' for op, _, _ in self.fake.calls))
+        browse(self.kitchen, 'Q:0')
+        self.assertEqual(choose(), 200)
+        self.assertEqual(self.fake.calls[-1], ('play_queue', room.key, {'queue_position': 1}))
 
     def test_queue_remove_checks_the_displayed_row_and_revision(self):
         tracks = self.fake.queues['media_player.kitchen']

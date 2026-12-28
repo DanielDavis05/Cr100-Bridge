@@ -152,6 +152,19 @@ class BridgeQueue:
             return {'FirstTrackNumberEnqueued': '1', 'NumTracksAdded': str(len(entries)),
                     'NewQueueLength': str(len(entries))}
 
+    def move(self, first, count, before):
+        """Move occurrences, keeping the playing occurrence and shuffle sequence."""
+        from controller_queue import move_order
+        with self.lock:
+            order = move_order(len(self.entries), first, count, before)
+            positions = {old: new for new, old in enumerate(order)}
+            if first <= before <= first + count: return positions
+            self.entries = [self.entries[i] for i in order]
+            if self.cursor is not None: self.cursor = positions[self.cursor]
+            if self.shuffle: self.order = [positions[i] for i in self.order]
+            self.version += 1
+            return positions
+
     def remove(self, number):
         with self.lock:
             index = self._index(number)

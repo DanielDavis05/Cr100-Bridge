@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET
 
 from content import ContentSource, Node, PAGE_LIMIT
 from ha_client import HARequestUncertain
-from smart_devices import (CLIMATE_TARGETS, ONE_SHOT, UNAVAILABLE,
+from smart_devices import (CLIMATE_TARGETS, ONE_SHOT, UNAVAILABLE, VIEW_TOKEN_BYTES,
                            ClimateTargetSpec, SmartCatalogue, area_container, room_container)
 from ui_events import UIEventError, UIResult
 
@@ -48,8 +48,6 @@ class View:
     rooms: tuple
     rows: tuple
     signature: tuple
-    nonce: str = field(default_factory=lambda: secrets.token_hex(6))
-    epoch: int = 1
     token: str = ''
     painted: tuple = ()
 
@@ -94,7 +92,6 @@ class SmartDeviceService:
         self.household, self.hub, self.client = household, hub, hub.client
         self.config, self.clock = config or {}, clock
         self.enabled = self.config.get('smart_devices', True) is True
-        self.session = secrets.token_hex(8)
         self.condition = threading.Condition(threading.RLock())
         self.views, self.tokens = OrderedDict(), {}
         self.updates, self.last_publish, self.trailing = {}, {}, {}
@@ -165,7 +162,14 @@ class SmartDeviceService:
         return tuple((r['backend'], r['key'], r['name'], r.get('area_id')) for r in rooms)
 
     def _token(self, view):
-        return self.session + '-' + view.nonce + '-' + format(view.epoch, 'x')
+        # The native CR100 caches only 100 bytes of upnp:class. An HVAC
+        # selector with all seven modes uses 84, including its final dot.
+        # The map already binds each opaque ID to room, client and structure.
+        # Allocate a fresh ID on every structural change and never accept a
+        # truncated ID as a prefix of one that was actually issued.
+        while True:
+            token = secrets.token_hex(VIEW_TOKEN_BYTES)
+            if token != view.token and token not in self.tokens: return token
 
     def _visible(self, rows):
         if not self.enabled or not self.client.connected.is_set(): return ('disconnected',)
@@ -199,7 +203,6 @@ class SmartDeviceService:
         structural = signature != view.signature
         if structural:
             self.tokens.pop(view.token, None)
-            view.epoch += 1
             view.token = self._token(view)
             self.tokens[view.token] = view
         visible = self._visible(rows)
@@ -566,7 +569,12 @@ class SmartDeviceService:
             if row.domain == 'climate' or not row.level_kind or not value.isascii() or not value.isdigit() or len(value) > 3 or not 0 <= int(value) <= 100:
                 raise UIEventError('unsupported_action', 'Device has no level control')
         elif action == 'activate':
-            if row.domain not in ONE_SHOT:
+            if row.domain == 'climate' and row.level_kind == 'activate':
+                entity = self.catalogue.entities.get(row.targets[0])
+                if (not entity or view.container != 'SD:t:%s:fan' % row.targets[0] or
+                        len(row.structure) != 1 or row.structure[0] not in entity.get('fan_modes', ())):
+                    raise UIEventError('list_changed', 'Fan choices changed. Select again.')
+            elif row.domain not in ONE_SHOT:
                 raise UIEventError('unsupported_action', 'Device cannot be started')
         elif action == 'climate.mode':
             if row.domain != 'climate' or row.level_kind not in ('hvacMode', 'climate'):
@@ -711,7 +719,10 @@ class SmartDeviceService:
                     elif not target['jobs']: target['until'] = min(target['until'], self.clock() + CONFIRM_TIMEOUT + 1)
                 self.changed_entities.update(job.power)
                 self.condition.notify()
-        self.household.ui_events.complete(job.context, UIResult('Started' if job.context.action == 'devices.activate' else '',
+        # Scenes and scripts start a task. A fan option is a setting and
+        # reflects its result in the refreshed list like other thermostat rows.
+        started = job.context.action == 'devices.activate' and not job.params.get('id', '').startswith('SD:t:')
+        self.household.ui_events.complete(job.context, UIResult('Started' if started else '',
                                                                {'pending': False}), error)
         self.household.log({'event': 'smart-device-action', 'action': job.context.action,
                             'room': job.context.room_udn, 'row_id': job.params.get('id', ''),
@@ -751,6 +762,9 @@ class SmartDeviceService:
             action = job.context.action[len('devices.'):]
             data = {}
             if action == 'power': service = 'turn_' + job.params['desired']
+            elif action == 'activate' and row.domain == 'climate':
+                # The view and exact option were checked again at dispatch.
+                service, data = 'set_fan_mode', {'fan_mode': row.structure[0]}
             elif action == 'activate': service = 'turn_on'
             elif action == 'climate.mode':
                 service, data = 'set_hvac_mode', {'hvac_mode': job.params['mode']}

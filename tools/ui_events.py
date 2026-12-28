@@ -170,6 +170,9 @@ class UIEventGateway:
         self.register('bridge.status', self._status, scope='bridge', mutates=False)
         self.register('radio.setting.apply', self._radio_setting_apply)
         self.register('queue.repeat.set', self._set_repeat)
+        self.register('alarm.stop', self._stop_alarm)
+        for name in ('queue.clear', 'queue.remove', 'queue.move'):
+            self.register(name, self._edit_queue)
 
     def register(self, name, handler, *, scope='room', mutates=True):
         if not isinstance(name, str) or not NAME.fullmatch(name) or not callable(handler):
@@ -385,6 +388,49 @@ class UIEventGateway:
         if room is None: return 'unavailable'
         return policy.finite_repeat(room) if policy else room.shuffle_repeat()[1]
 
+    def _active_alarm(self, udn):
+        from alarms import AlarmError
+        service = getattr(self.household, 'alarms', None)
+        if service is None: return None
+        try:
+            runs = [run for run in service.active(udn, controls=True)
+                    if run['status'] in ('playing', 'snoozed', 'uncertain')]
+        except AlarmError:
+            return None
+        return runs[-1] if runs else None
+
+    def _edit_queue(self, context, params):
+        from backends import BackendError
+        keys = {'queue.clear': set(), 'queue.remove': {'row'}, 'queue.move': {'row', 'before'}}[context.action]
+        if (set(params) != keys | {'ticket'} or not re.fullmatch('[0-9a-f]{24}', params['ticket'])
+                or any(not re.fullmatch('[1-9][0-9]{0,9}', params[k]) or int(params[k]) > 0xffffffff
+                       for k in keys)):
+            raise UIEventError('invalid_parameters', 'Review the queue before editing it.')
+        try:
+            source = context.state.confirm_queue_edit(context.controller_ip, context.controller_id, **params)
+        except BackendError as error:
+            raise UIEventError('queue_changed', 'Could not confirm the edit. Check the queue.') from error
+        if context.action == 'queue.remove': return UIResult('Song removed.')
+        if context.action == 'queue.move': return UIResult('Song moved.')
+        return UIResult('Added songs cleared.' if source == 'spotify' else 'Queue cleared.')
+
+    def _stop_alarm(self, context, params):
+        # Stop Alarm is distinct from a transport Pause. After snoozing,
+        # the renderer may already have released the native alarm or the
+        # user may have started something else. Never pause that new source.
+        from alarms import AlarmError
+        if set(params) != {'run'} or not re.fullmatch(r'[0-9a-f]{32}', params['run']):
+            raise UIEventError('invalid_parameters', 'Choose a running alarm.')
+        current = self._active_alarm(context.room_udn)
+        if not current or current['id'] != params['run']:
+            raise UIEventError('alarm_changed', 'Alarm changed. Check the clock.')
+        try:
+            if self.household.alarms.stop(context.room_udn, run_id=current['id']):
+                return UIResult('Alarm stopped.')
+        except AlarmError:
+            pass
+        raise UIEventError('alarm_changed', 'Could not confirm that the alarm stopped.')
+
     def _set_repeat(self, context, params):
         from backends import BackendError
         if set(params) != {'repeat'} or params['repeat'] not in ('one', 'off', 'all'):
@@ -450,6 +496,50 @@ class UIEventGateway:
     def native_action(self, player, service, action, args, address):
         if service != 'SystemProperties': return None
         variable = args.get('VariableName', '')
+        if variable == 'CR100_UIActiveAlarm':
+            if action != 'GetString':
+                raise UIEventError('invalid_request', 'Alarm status is read-only')
+            self._identity(address)
+            run = self._active_alarm(player.config.udn)
+            value = 'v1|%s|%s|' % (run['id'], run['status']) if run else 'v1|idle|'
+            return {'StringValue': value}
+        if variable == 'CR100_UILineInPreset':
+            if action != 'GetString':
+                raise UIEventError('invalid_request', 'Line-In status is read-only')
+            self._identity(address)
+            room = player.state.backend
+            settings = room.settings_values() if room else {}
+            keys = ('LeftLineInLevel', 'RightLineInLevel', 'Icon', 'AudioInputName')
+            # setIntSetting echoes the argument even after a failed SOAP
+            # operation. Use the provider's confirmed, healthy readback.
+            if not all(k in settings for k in keys): return {'StringValue': 'v1|unavailable|'}
+            return {'StringValue': 'v1|' + '|'.join(str(settings[k]) for k in keys)}
+        if variable in ('CR100_UIQueueInfo', 'CR100_UIReplaceQueue', 'CR100_UIGroupTargets', 'CR100_UIClearQueue') or \
+                variable.startswith(('CR100_UIQueueCheck:', 'CR100_UIEditQueue:')):
+            from backends import BackendError
+            if action != 'GetString':
+                raise UIEventError('invalid_request', 'Controller status is read-only')
+            identity = self._identity(address)
+            state = player.state
+            try:
+                if variable == 'CR100_UIGroupTargets':
+                    targets = self.household.group_targets(player.config.udn, address)
+                    value = 'v1|' + ''.join(udn + '|' for udn in targets)
+                elif variable == 'CR100_UIClearQueue':
+                    value = state.controller_queue.prepare_edit(address, identity, state.queue_source())
+                elif variable.startswith('CR100_UIEditQueue:'):
+                    value = state.controller_queue.prepare_edit(address, identity, state.queue_source(),
+                                                                variable.split(':', 1)[1])
+                elif variable == 'CR100_UIQueueInfo':
+                    value = state.controller_queue.flags(address, state.queue_source())
+                elif variable.startswith('CR100_UIQueueCheck:'):
+                    value = state.controller_queue.check(address, state.queue_source(), variable.split(':', 1)[1])
+                else:
+                    value = '' if state.queue_source() == 'spotify' else state.controller_queue.reserve(
+                        address, self.household.controller_resolver(address))
+            except BackendError:
+                value = 'v1|unavailable|'
+            return {'StringValue': value}
         if variable.startswith('CR100_DevicesFeedback:'):
             if action != 'GetString':
                 raise UIEventError('invalid_request', 'Device feedback status is read-only')
@@ -493,7 +583,7 @@ class UIEventGateway:
             provider = provider_for() if callable(provider_for) else None
             caps = set(provider.capabilities(room.key)) if provider is not None else set()
             allowed = {'bass', 'treble', 'loudness', 'led', 'output_fixed',
-                       'line_in_settings', 'line_in_level'}
+                       'line_in_settings', 'line_in_level', 'crossfade', 'playlist_alarm'}
             values = sorted(caps & allowed)
             if 'channel_volume' in caps:
                 values.append('balance')

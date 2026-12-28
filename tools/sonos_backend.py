@@ -26,7 +26,7 @@ from urllib.parse import urljoin, urlsplit
 import sonos_upnp
 import sonos_settings
 from backends import MODE_SETTINGS, PLAY_MODES, ArtStore, Backend, BackendError, NativeSettingsRoom, hms, parse_hms, track_revision
-from content import PLAIN_SCHEMES
+from content import PLAIN_SCHEMES, SERVICE_TRACK_PREFIX
 from provider_playback import QueueItem, SonosEndpoint, SonosTransport, default_sonos_playback, play_queue
 from room_capabilities import RoomBinding
 from sonos_content import SonosContent
@@ -345,8 +345,11 @@ class SonosBackend(Backend):
             if token == speaker.transport_token():
                 if position_revision == speaker.position_revision:
                     avt.update({target: position.get(source, '') for source, target in POSITION_FIELDS})
+                    previous_position = speaker.position
                     speaker.record_position(position, sampled_at)
-                changed = any(speaker.avt.get(k) != v for k, v in avt.items())
+                    changed = (avt['TransportState'] == 'PAUSED_PLAYBACK'
+                               and previous_position != speaker.position)
+                changed = changed or any(speaker.avt.get(k) != v for k, v in avt.items())
                 speaker.avt.update(avt)
             rendering = speaker.volume, speaker.mute
             if volume_revision == speaker.volume_revision:
@@ -459,6 +462,9 @@ class SonosBackend(Backend):
         timer_generation = update.get('SleepTimerGeneration', update.get('CurrentSleepTimerGeneration'))
         if timer_generation is not None:
             self.settings.request_refresh(uuid, timer_generation=timer_generation)
+        elif 'CurrentCrossfadeMode' in update and (
+                update['CurrentCrossfadeMode'] != self.settings.values(uuid).get('CrossfadeMode')):
+            self.settings.request_refresh(uuid)
         self.transport_changed(uuid)
 
     def on_rendering(self, uuid, values):
@@ -649,7 +655,7 @@ class SonosRoom(NativeSettingsRoom):
         """Implemented routes and current-source controls, from cached state only."""
         if not self.available: return frozenset()
         operations = {'volume', 'mute', 'browse', 'play_item', 'radio_play', 'queue_browse', 'queue_play',
-                      'queue_add', 'queue_use', 'queue_remove', 'queue_clear',
+                      'queue_add', 'queue_use', 'queue_remove', 'queue_clear', 'queue_move',
                       'provider_play', 'provider_enqueue'}
         if self.backend.binding(self.key).group_key: operations.add('group')
         if self.backend.line_in_sources(): operations.add('line_in')
@@ -734,6 +740,13 @@ class SonosRoom(NativeSettingsRoom):
         coordinator, avt = self.coordinator, self.avt
         return '%s:%s' % (coordinator.uuid if coordinator else self.key,
                           avt.get('CurrentTrackURI') or avt.get('AVTransportURI', ''))
+
+    def local_queue_uri(self):
+        avt = self.avt
+        if (self.playing_queue(avt) and 0 < number(avt.get('CurrentTrack')) <= number(avt.get('NumberOfTracks'))
+                and (avt.get('CurrentTrackURI') or '').startswith('x-file-cifs://')):
+            return avt['CurrentTrackURI']
+        return ''
 
     def track(self):
         avt, coordinator = self.avt, self.coordinator
@@ -905,7 +918,16 @@ class SonosRoom(NativeSettingsRoom):
     def previous(self): self.transport_call('Previous')
 
     def seek(self, seconds):
-        self.transport_call('Seek', [('Unit', 'REL_TIME'), ('Target', hms(seconds))])
+        transport = self._sonos_transport()
+        transport('Seek', [('Unit', 'REL_TIME'), ('Target', hms(seconds))])
+        with self.backend.lock:
+            speaker = self.coordinator
+            if (speaker and speaker.uuid == transport.coordinator.uuid and speaker.base == transport.coordinator.base
+                    and speaker.avt.get('TransportState') == 'PAUSED_PLAYBACK'):
+                # A renderer may not emit an AVTransport event for a paused
+                # seek. Invalidate even a read started before this command.
+                speaker.position_revision += 1
+                speaker.position_stale, speaker.position_retry_at = True, 0.0
 
     def use_queue(self):
         transport = self._sonos_transport()
@@ -926,12 +948,31 @@ class SonosRoom(NativeSettingsRoom):
 
         play_queue(transport, number, None if self.playing_queue() else transport.queue_uri, verify=verify)
 
+    def _observed_transport(self, row):
+        transport = self._sonos_transport()
+        if not row.revision or row.revision[0] != transport.coordinator.uuid or row.revision[1] is None:
+            raise BackendError('Cannot verify the Sonos queue revision')
+        return transport
+
+    def select_observed(self, number, row):
+        from sonos_smapi import select_queue_row
+        select_queue_row(self._observed_transport(row), number, row.total, row.identity[0], row.revision[1])
+
+    def move_observed(self, number, count, before, row):
+        from sonos_smapi import reorder_queue
+        reorder_queue(self._observed_transport(row), number, count, before,
+                      total=row.total, revision=row.revision[1])
+
     def remove_track(self, number, revision=None):
         transport = self._sonos_transport()
         if not revision or transport.coordinator.uuid != revision[0] or revision[1] is None:
             raise BackendError('Cannot verify the Sonos queue revision')
         # Range removal checks the speaker's own Browse revision atomically.
         remove_queue_range(transport, number, 1, revision[1])
+
+    def clear_observed(self, row):
+        from sonos_smapi import clear_verified
+        clear_verified(self._observed_transport(row), row.total, revision=row.revision[1])
 
     def clear_queue(self):
         self.transport_call('RemoveAllTracksFromQueue', ignore=(804,))   # 804: already empty
@@ -958,7 +999,8 @@ class SonosRoom(NativeSettingsRoom):
     def direct(self, node, uri):
         """Whether the player plays it as its transport (a station, a favourite stream)
         rather than from the queue."""
-        return not node.container and not uri.startswith(PLAIN_SCHEMES) and not uri.startswith('x-rincon-cpcontainer:')
+        return (not node.container and not uri.startswith(PLAIN_SCHEMES + ('x-rincon-cpcontainer:',))
+                and not (getattr(node, 'uri', '') or '').startswith(SERVICE_TRACK_PREFIX))
 
     def play_item(self, node):
         transport = self._sonos_transport()

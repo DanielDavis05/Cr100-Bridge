@@ -891,6 +891,31 @@ class PlaybackRoutingTests(unittest.TestCase):
         room.queue_edited = Mock()
         return room
 
+    def test_play_next_after_clear_ignores_a_late_track_position(self):
+        plan = NativeSmapiPlan((QueueItem('new:one', ''),), False, 'Sonos')
+        for backend in ('sonos', 'ha'):
+            with self.subTest(backend=backend):
+                speaker = QueueSpeaker()
+                speaker.rows.clear()
+                room = self.queue_room(backend, speaker)  # still reporting track 2
+                receipt = room.enqueue_native_smapi(plan, as_next=True)
+                self.assertEqual(speaker.rows, ['new:one'])
+                self.assertEqual(receipt['FirstTrackNumberEnqueued'], '1')
+                self.assertEqual(receipt['NewQueueLength'], '1')
+                self.assertEqual(speaker.adds, ['new:one'])
+
+    def test_play_next_does_not_write_past_a_changed_nonempty_queue(self):
+        plan = NativeSmapiPlan((QueueItem('new:one', ''),), False, 'Sonos')
+        for backend in ('sonos', 'ha'):
+            with self.subTest(backend=backend):
+                speaker = QueueSpeaker()
+                speaker.rows = ['other:one']
+                room = self.queue_room(backend, speaker)
+                with self.assertRaisesRegex(BackendError, 'queue changed'):
+                    room.enqueue_native_smapi(plan, as_next=True)
+                self.assertEqual(speaker.adds, [])
+                self.assertEqual(speaker.rows, ['other:one'])
+
     def test_replacement_preserves_or_commits_queue(self):
         for backend in ('sonos', 'ha'):
             for failure in ('reject', 'late', 'expansion', 'no-fallback', 'changed', 'commit-timeout',

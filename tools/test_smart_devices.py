@@ -3,7 +3,7 @@ import copy
 import unittest
 import unicodedata
 
-from smart_devices import SmartCatalogue, area_container, room_container, unavailable_row
+from smart_devices import SmartCatalogue, TITLE_WIDTH, _width, area_container, room_container, unavailable_row
 
 
 NATIVE = 'RINCON_00000000000101400'
@@ -51,6 +51,24 @@ class Catalogue(unittest.TestCase):
 
     def model(self, previous=None):
         return SmartCatalogue(self.snapshot, self.states, previous=previous)
+
+    def test_long_and_duplicate_names_are_distinguishable_across_pages(self):
+        for i in range(120):
+            entity = 'switch.key_%03d' % i
+            self.snapshot['entities'].append(dict(entity_id=entity, area_id='galley', platform='fixture'))
+            label = 'Button %d LED' % i if i < 118 else 'Duplicate'
+            self.states[entity] = dict(entity_id=entity, state='unavailable' if i < 8 else 'off',
+                attributes={'friendly_name': 'Galley ' + '入口 ' * 12 + label})
+        model = self.model()
+        rows = model.rows('SD:', [self.room])
+        self.assertEqual(len(rows), len({row.title.casefold() for row in rows}))
+        raw = model._rows('SD:', [self.room])
+        self.assertEqual(model.structural_signature(raw), model.structural_signature(rows))
+        self.assertTrue(all(_width(row.title) <= TITLE_WIDTH for row in rows))
+        titles = {r.row_id: r.title for r in rows}
+        self.assertTrue(titles['switch.key_003'].endswith('Button 3 LED · Unavailable'))
+        self.assertTrue(titles['switch.key_100'].endswith('Button 100 LED'))
+        self.assertEqual(titles['switch.plug'], 'Coffee Plug')
 
     def entry(self, entity):
         return next(entry for entry in self.snapshot['entities'] if entry['entity_id'] == entity)

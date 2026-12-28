@@ -8,6 +8,7 @@ installed here: another provider can resolve queue requests through this executo
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -25,16 +26,23 @@ import wave
 
 from alarms import (AlarmError, AlarmMediaRef, AlarmProviderRegistry, AlarmService,
                     AlarmStore, CallbackAlarmExecutor, ExecutionUncertain,
-                    PlaybackRequest)
+                    PlaybackRequest, hms)
 from backends import BackendError
 from provider_playback import guard_writes
 from radio_playback import RadioSelectionError
-from radio_catalog import radio_id
+from radio_catalog import radio_id, radio_uri
 from sonos_upnp import normalize_stream_uri
 
 
 class RadioAlarmProvider:
     def __init__(self, catalog, store): self.catalog, self.store = catalog, store
+
+    def native_uri(self, reference):
+        # The CR100 alarm editor shows a blank Music row for an unknown
+        # scheme, even with a title. Reuse the stable favorite identifier.
+        if reference.account_ref is None and reference.content_id.startswith(('station:', 'custom:')):
+            return radio_uri(reference.content_id)
+        return reference.uri()
 
     def describe(self, reference):
         identity = reference.content_id
@@ -81,6 +89,102 @@ class RadioAlarmProvider:
 
 
 def make_radio_alarm_provider(catalog, store): return RadioAlarmProvider(catalog, store)
+
+
+class PlaylistAlarmProvider:
+    """Persist only a virtual library endpoint and an SQ id. Resolve at every use."""
+    def __init__(self, house):
+        self.house = house
+
+    def from_native(self, uri, metadata=''):
+        match = re.fullmatch(r'x-rincon-playlist:(RINCON_[A-Za-z0-9]+)#(SQ:[0-9]{1,10})', uri)
+        if match: return AlarmMediaRef('sonos_playlist', match[2], match[1])
+
+    def native_uri(self, reference):
+        return 'x-rincon-playlist:%s#%s' % (reference.account_ref, reference.content_id)
+
+    @staticmethod
+    def native_metadata(reference, title):
+        # R40's alarm reader ignores a generic title for a playlist URI.
+        # Match the item the controller generates when the source is chosen.
+        from sonos_upnp import didl_entry
+        return didl_entry(reference.content_id, 'SQ:', title, 'object.container.playlistContainer')
+
+    def _library(self, reference):
+        from saved_playlists import PLAYLIST
+        source = self.house.by_udn.get(reference.account_ref)
+        if source is None or not PLAYLIST.fullmatch(reference.content_id):
+            raise AlarmError('Choose a saved Sonos playlist.', 402)
+        try: return self.house.saved_playlists.library(source.state)
+        except BackendError as error: raise AlarmError(str(error), 701) from error
+
+    def validate_room(self, reference, room):
+        from saved_playlists import scope
+        target = self.house.by_udn.get(room)
+        try:
+            if target and scope(self._library(reference)) == scope(target.state.backend) and (
+                    target.state.backend.supports('playlist_alarm')):
+                return
+        except BackendError: pass
+        raise AlarmError('Choose a Sonos room that supports playlist alarms.', 402)
+
+    def describe(self, reference):
+        from saved_playlists import catalog, scope
+        room = self._library(reference)
+        try:
+            scope(room)
+            item = catalog(room._sonos_transport()).get(reference.content_id)
+        except BackendError as error: raise AlarmError('Cannot read Sonos Playlists.', 701) from error
+        if item is None or item['child_count'] == 0:
+            raise AlarmError('Choose an existing, nonempty Sonos playlist.', 701)
+        return {'title': item['title']}
+
+    def resolve(self, reference, context):
+        self.validate_room(reference, context['room'])
+        title = self.describe(reference)['title']
+        return PlaybackRequest('queue', reference.content_id, title=title)
+
+    @staticmethod
+    def run(room, request, context):
+        # RunAlarm is a one-shot transport command. Do not create a second
+        # recurring alarm on the speaker, clear its music queue or change
+        # the saved playlist. Bind stop/snooze to this specific invocation.
+        from sonos_upnp import didl_entry
+        room.require('playlist_alarm')
+        transport = room._sonos_transport()
+        instance = str(0x40000000 | int(context['run_id'][:7], 16))
+        stamp = datetime.fromtimestamp(context['occurrence'], timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+        uri = 'x-rincon-playlist:%s#%s' % (transport.coordinator.uuid, request.uri)
+        metadata = didl_entry(request.uri, 'SQ:', request.title, 'object.container.playlistContainer',
+                              container=True)
+        transport('RunAlarm', [('AlarmID', instance), ('LoggedStartTime', stamp),
+                  ('Duration', hms(context['duration']) if context['duration'] is not None else ''),
+                  ('ProgramURI', uri), ('ProgramMetaData', metadata), ('PlayMode', context['play_mode']),
+                  ('Volume', context['volume']), ('IncludeLinkedZones', int(context['include_linked']))])
+        if not PlaylistAlarmProvider.running(room, (instance, stamp)):
+            raise ExecutionUncertain('The speaker did not confirm the playlist alarm.')
+        return instance, stamp
+
+    @staticmethod
+    def running(room, expected):
+        current = room._sonos_transport()('GetRunningAlarmProperties')
+        return (current.get('AlarmID'), current.get('LoggedStartTime')) == tuple(expected)
+
+    @staticmethod
+    def stop(room):
+        # RunAlarm went directly to this speaker. HA's media_stop can
+        # acknowledge without releasing the native alarm. The write guard
+        # rechecks the exact alarm instance immediately before the only Stop.
+        transport = room._sonos_transport()
+        transport('Stop')
+        for delay in (0, .12, .3):
+            if delay: time.sleep(delay)
+            state = transport('GetTransportInfo').get('CurrentTransportState')
+            if state not in ('STOPPED', 'NO_MEDIA_PRESENT'): continue
+            # An idle Sonos may report 800 instead of an empty AlarmID.
+            current = transport('GetRunningAlarmProperties', ignore=(800,))
+            if not current or current.get('AlarmID') in ('0', '-1', '4294967295'): return
+        raise AlarmError('Speaker did not confirm that the alarm stopped.')
 
 
 def chime_wav(seconds=60, sample_rate=8000):
@@ -201,6 +305,12 @@ class HouseholdAlarmExecutor:
 
     @staticmethod
     def source(room):
+        # Connect receivers can report a title without any HA media ID.
+        # A track ID can also change naturally before a sleep timer ends.
+        # Prefer the active bridge selection, which checks renderer ownership.
+        managed = getattr(room, 'playing_bridge', None)
+        bridge = managed() if callable(managed) else None
+        if bridge is not None: return bridge.sleep_source()
         avt = getattr(room, 'avt', None)
         if isinstance(avt, dict): return str(avt.get('AVTransportURI') or avt.get('CurrentTrackURI') or '')
         attributes = getattr(room, 'attributes', None)
@@ -273,7 +383,8 @@ class HouseholdAlarmExecutor:
                 self._check_dispatch(context, target, counter)
                 room.send_mute(False)
 
-    def _remember(self, handle, target, context, *, before, expected, counter, session=None, capture=False):
+    def _remember(self, handle, target, context, *, before, expected, counter, session=None, capture=False,
+                  native_run=None):
         source, previous = _fingerprint(expected), _fingerprint(before)
         # A renderer may publish the old URI briefly after acknowledging Play.
         # Once we see the new source, returning to that old URI is a takeover.
@@ -286,6 +397,7 @@ class HouseholdAlarmExecutor:
                   'source': source, 'previous': previous,
                   'radio_generation': _radio_selection(session) if session else None,
                   'radio_stream_generation': session.generation if session else None}
+        if native_run: record['native_run'] = native_run
         with self.lock:
             if capture and target.leader in self._dispatching:
                 raise AlarmError('Playback changed while setting the sleep timer')
@@ -307,11 +419,13 @@ class HouseholdAlarmExecutor:
                 nonlocal prepared
                 self._begin_dispatch(target, context, counter)
                 if not prepared:
-                    self._volume(target, context, counter)
+                    if reference.provider != 'sonos_playlist':
+                        self._volume(target, context, counter)
                     if getattr(self.house, 'cast_playback', None) is not None:
                         self.house.cast_playback.cancel(player.config.udn, stop_speaker=False, drop_airplay=True)
                     prepared = True
                 self._check_dispatch(context, target, counter)
+            native_run = None
             if reference.provider == 'radio':
                 try:
                     generation = self.house.radio_playback.play(player.config.udn, reference.content_id,
@@ -329,7 +443,9 @@ class HouseholdAlarmExecutor:
                 self._check_dispatch(context, target, counter)
                 session = None
                 with guard_writes(lambda: self._check_dispatch(context, target, counter)):
-                    if request.kind == 'queue':
+                    if reference.provider == 'sonos_playlist':
+                        native_run = PlaylistAlarmProvider.run(room, request, context)
+                    elif request.kind == 'queue':
                         room.require('provider_play'); room.play_provider(request.uri, 'playlist')
                     elif request.kind == 'live': room.require('radio_play'); room.play_radio(request.uri, request.metadata)
                     else:
@@ -339,7 +455,7 @@ class HouseholdAlarmExecutor:
                 expected = self.source(room)
                 if not expected or expected == before: expected = request.uri
             return self._remember(context['run_id'], target, context, before=before, expected=expected,
-                                  counter=counter, session=session)
+                                  counter=counter, session=session, native_run=native_run)
         except AlarmError: raise
         except ExecutionUncertain: raise
         except BackendError as error:
@@ -361,6 +477,8 @@ class HouseholdAlarmExecutor:
             with self.lock:
                 if record['room'] in self._dispatching: return None
             if self._counter(record['room']) != record['counter']: return False
+            if record.get('native_run'):
+                return PlaylistAlarmProvider.running(player.state.backend, record['native_run'])
             session = self.house.radio_playback.session(player.config.udn)
             changed = False
             if record.get('radio_generation') and session is not None:
@@ -426,7 +544,10 @@ class HouseholdAlarmExecutor:
                 # Recheck at the actual Sonos/HA write, after the backend has
                 # pinned its route. An owned buzzer may not advertise Stop.
                 with guard_writes(verify):
-                    player.state.backend.stop()
+                    if record.get('native_run'):
+                        PlaylistAlarmProvider.stop(player.state.backend)
+                    else:
+                        player.state.backend.stop()
             except _OwnershipLost:
                 return False
             except BackendError as error:
@@ -515,6 +636,8 @@ def attach_alarms(house, config_path, catalog, store):
     config = json.loads(config_path.read_text()) if config_path.exists() else {}
     settings = config.get('alarms') or {}
     registry = AlarmProviderRegistry(); registry.register('radio', RadioAlarmProvider(catalog, store))
+    if hasattr(house, 'saved_playlists'):
+        registry.register('sonos_playlist', PlaylistAlarmProvider(house))
     alarm_store = AlarmStore(state_paths(config_path)[1])
     runtime = HouseholdAlarmExecutor(house, alarm_store, config)
     log = getattr(house, 'log', lambda value: None)

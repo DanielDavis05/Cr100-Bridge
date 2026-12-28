@@ -42,7 +42,8 @@ SETTINGS_ACTIONS = {
         'SetOutputFixed', 'GetVolume', 'SetVolume', 'GetMute', 'SetMute')),
     'DeviceProperties': frozenset(('GetLEDState', 'SetLEDState', 'GetAutoplayVolume',
         'GetUseAutoplayVolume', 'GetAutoplayLinkedZones', 'GetAutoplayRoomUUID')),
-    'AVTransport': frozenset(('ConfigureSleepTimer', 'GetRemainingSleepTimerDuration')),
+    'AVTransport': frozenset(('ConfigureSleepTimer', 'GetRemainingSleepTimerDuration',
+                               'GetCrossfadeMode', 'SetCrossfadeMode')),
     'AudioIn': frozenset(('GetAudioInputAttributes', 'SetAudioInputAttributes',
                          'GetLineInLevel', 'SetLineInLevel')),
 }
@@ -226,7 +227,8 @@ class SettingsProvider:
     def capabilities(self, key):
         physical, timer = self.entry(key), self.entry(key, timer=True)
         with self.lock:
-            operations = set(physical.operations - {'sleep_timer'}) if physical else set()
+            operations = set(physical.operations - {'sleep_timer', 'crossfade', 'playlist_alarm'}) if physical else set()
+            if timer: operations.update(timer.operations & {'crossfade', 'playlist_alarm'})
             if physical and (physical.confirmed_fixed == '1' or physical.fixed_uncertain):
                 operations.difference_update(('bass', 'treble', 'loudness', 'channel_volume', 'channel_mute'))
             if timer and timer.pending_timer_generation is None and 'sleep_timer' in timer.operations:
@@ -257,6 +259,10 @@ class SettingsProvider:
                     # outage. Getters still fault; no stale EQ or channel values
                     # become controllable. Rebinding invalidates this generation.
                     values['OutputFixed'] = '1'
+            # AVTransport settings belong to the current coordinator.
+            values.pop('CrossfadeMode', None)
+            if timer and 'CrossfadeMode' in timer.data:
+                values['CrossfadeMode'] = timer.data['CrossfadeMode']
             for name in ('RemainingSleepTimerDuration', 'CurrentSleepTimerGeneration'):
                 values.pop(name, None)
             if timer and timer.pending_timer_generation is None and 'RemainingSleepTimerDuration' in timer.data:
@@ -332,7 +338,11 @@ class SettingsProvider:
         if current or entry.pending_timer_generation == data.get('CurrentSleepTimerGeneration'):
             entry.pending_timer_generation = None
         entry.healthy, entry.updated = True, self.clock()
-        entry.next_at = entry.updated + REFRESH_INTERVAL if current else entry.updated
+        # Some players do not notify again at zero. Read at expiry even
+        # when the normal settings refresh would be much later.
+        remaining = duration(data.get('RemainingSleepTimerDuration', ''))[1]
+        delay = min(REFRESH_INTERVAL, remaining or REFRESH_INTERVAL)
+        entry.next_at = entry.updated + delay if current else entry.updated
 
     def refresh_entry(self, entry):
         with entry.io_lock:
@@ -475,6 +485,16 @@ class SettingsProvider:
                 data[side + 'LineInLevel'] = integer(result['Current' + side + 'LineInLevel'], -2147483648, 2147483647)
             if 'SetLineInLevel' in entry.actions[ai] and all(self.level_range(entry, side) for side in ('Left', 'Right')):
                 operations.add('line_in_level')
+        if {'RunAlarm', 'GetRunningAlarmProperties'} <= entry.actions.get(avt, set()):
+            operations.add('playlist_alarm')
+        result = self.probe(entry, avt, 'GetCrossfadeMode', instance)
+        if result and 'CrossfadeMode' in result:
+            try:
+                data['CrossfadeMode'] = boolean(result['CrossfadeMode'])
+            except BackendError:
+                pass  # A malformed optional setting must not disable the other controls.
+            else:
+                if 'SetCrossfadeMode' in entry.actions[avt]: operations.add('crossfade')
         result = self.probe(entry, avt, 'GetRemainingSleepTimerDuration', instance)
         if result and {'RemainingSleepTimerDuration', 'CurrentSleepTimerGeneration'} <= result.keys():
             data['RemainingSleepTimerDuration'] = duration(result['RemainingSleepTimerDuration'])[0]
@@ -568,7 +588,8 @@ class SettingsProvider:
 
     @staticmethod
     def readback_matches(action, args, data):
-        mapping = {'SetBass': ('Bass', 'DesiredBass'), 'SetTreble': ('Treble', 'DesiredTreble'),
+        mapping = {'SetCrossfadeMode': ('CrossfadeMode', 'CrossfadeMode'),
+                   'SetBass': ('Bass', 'DesiredBass'), 'SetTreble': ('Treble', 'DesiredTreble'),
                    'SetLoudness': ('Loudness', 'DesiredLoudness'), 'SetLEDState': ('LEDState', 'DesiredLEDState'),
                    'SetOutputFixed': ('OutputFixed', 'DesiredFixed')}
         if action in mapping:
@@ -599,6 +620,7 @@ class SettingsProvider:
         if action not in entry.actions.get(service, ()): raise BackendError('Native getter unavailable')
         values = self.values(key)
         mapping = {
+            'GetCrossfadeMode': {'CrossfadeMode': 'CrossfadeMode'},
             'GetBass': {'CurrentBass': 'Bass'}, 'GetTreble': {'CurrentTreble': 'Treble'},
             'GetOutputFixed': {'CurrentFixed': 'OutputFixed'},
             'GetSupportsOutputFixed': {'CurrentSupportsFixed': 'SupportsOutputFixed'},
@@ -645,6 +667,8 @@ class SettingsProvider:
             value = args.get('DesiredLEDState')
             if value not in ('On', 'Off'): raise BackendError('LED state must be On or Off')
             return 'led', [('DesiredLEDState', value)]
+        elif service == 'AVTransport' and action == 'SetCrossfadeMode':
+            return 'crossfade', instance + [('CrossfadeMode', boolean(args.get('CrossfadeMode')))]
         elif service == 'AVTransport' and action == 'ConfigureSleepTimer':
             value, _ = duration(args.get('NewSleepTimerDuration', ''))
             return 'sleep_timer', instance + [('NewSleepTimerDuration', value)]

@@ -178,6 +178,12 @@ class AboutSystem(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_pause_all_handles_already_silent_informational_components(self):
+        for player in (self.bridge, self.house.about_players[SUB]):
+            self.assertEqual(soap(player, AVT, 'AVTransport', 'Pause',
+                                  '<InstanceID>0</InstanceID>')[0], 200)
+        self.assertFalse(self.backend.calls)
+
     def test_informational_components_have_no_playback_or_group_controls(self):
         for player in (self.bridge, self.house.about_players[SUB]):
             for path, service, action, args in (

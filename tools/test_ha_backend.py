@@ -15,6 +15,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backends
@@ -83,6 +84,47 @@ class Events:
         self.server.shutdown()
         self.server.server_close()
         if threading.current_thread() is not self.thread: self.thread.join(3)
+
+
+class PausedSeek(unittest.TestCase):
+    def setUp(self):
+        self.attrs = dict(media_content_id='x-file-cifs://music/song', media_position=9, queue_position=2)
+        self.state = {'state': 'paused', 'attributes': self.attrs}
+        self.room = ha_backend.HARoom(SimpleNamespace(
+            ha=SimpleNamespace(state=lambda _: self.state),
+            binding=lambda _: SimpleNamespace(native_sonos=True, is_sonos=True)), 'room')
+        self.endpoint = SimpleNamespace(base='http://speaker:1400')
+        self.room._native_endpoints = lambda: (self.endpoint, self.endpoint)
+        self.room.ha_call = lambda *a, **kw: None
+        self.reply = dict(Track='2', TrackURI=self.attrs['media_content_id'], RelTime='0:00:04')
+
+    def test_confirmed_position_wins_only_for_unchanged_paused_occurrence(self):
+        with patch.object(ha_backend.sonos_upnp, 'soap', return_value=self.reply) as soap:
+            self.room.seek(5)
+            self.assertEqual(self.room.position(), 4)
+            self.assertEqual(self.room.position(), 4)
+            soap.assert_called_once_with(self.endpoint.base, 'AVTransport', 'GetPositionInfo',
+                                         [('InstanceID', 0)], timeout=1)
+            self.state['state'] = 'playing'
+            self.assertEqual(self.room.position(), 9)
+            self.state['state'] = 'paused'
+            self.assertEqual(self.room.position(), 9)
+            self.room.seek(5)
+            self.attrs['queue_position'] = 3
+            self.assertEqual(self.room.position(), 9)
+            self.attrs['queue_position'] = 2
+            self.room.seek(5)
+            self.endpoint = SimpleNamespace(base='http://new:1400')
+            self.assertEqual(self.room.position(), 9)
+
+    def test_timeout_new_track_or_invalid_clock_does_not_invent_a_position(self):
+        for replacement in (dict(Track='3'), dict(TrackURI='other'), dict(RelTime='NOT_IMPLEMENTED')):
+            with patch.object(ha_backend.sonos_upnp, 'soap', return_value={**self.reply, **replacement}):
+                self.room.seek(5)
+                self.assertEqual(self.room.position(), 9)
+        with patch.object(ha_backend.sonos_upnp, 'soap', side_effect=TimeoutError):
+            self.room.seek(5)
+            self.assertEqual(self.room.position(), 9)
 
 
 class GroupQueue(unittest.TestCase):
@@ -218,6 +260,47 @@ class HABackend(unittest.TestCase):
         self.assertEqual(self.fake.picture_requests, requests)
         c = http.client.HTTPConnection('127.0.0.1', self.kitchen.config.port, timeout=5)
         c.request('GET', '/art/0000000000000000.jpg'); self.assertEqual(c.getresponse().status, 404); c.close()
+
+    def test_idle_sonos_keeps_explicit_queue_size_without_a_current_track(self):
+        entity = 'media_player.kitchen'
+        room = self.kitchen.state.backend
+        for size, expected in [(9, 9), (0, 0), (-1, 0), (None, 0)]:
+            self.fake.set(entity, 'idle', queue_position=2, queue_size=size)
+            self.assertTrue(wait_for(lambda: room.state['state'] == 'idle' and
+                                     room.attributes.get('queue_size') == size))
+            values = room.values(self.kitchen.config.udn)
+            self.assertEqual((values['CurrentTrack'], values['CurrentTrackURI']), ('0', ''))
+            self.assertEqual((values['NumberOfTracks'], values['NrTracks']), (str(expected),) * 2)
+
+    def test_only_identified_local_queue_files_get_an_opaque_cifs_identity(self):
+        entity = 'media_player.kitchen'
+        local = 'x-file-cifs://private-share/path/secret.mp3'
+        def read(reference, position, size):
+            self.fake.set(entity, media_content_id=reference, queue_position=position, queue_size=size)
+            def ready():
+                attrs = self.ha.state(entity)['attributes']
+                return (attrs.get('media_content_id'), attrs.get('queue_position'), attrs.get('queue_size')) == (
+                    reference, position, size)
+            self.assertTrue(wait_for(ready))
+            status, body = soap(self.kitchen, AVT, 'AVTransport', 'GetPositionInfo', '<InstanceID>0</InstanceID>')
+            self.assertEqual(status, 200)
+            uri, metadata = field(body, 'TrackURI'), field(body, 'TrackMetaData')
+            self.assertIn(uri, metadata)
+            self.assertNotIn('private-share', metadata)
+            self.assertNotIn('secret.mp3', metadata)
+            values = self.kitchen.state.backend.values(self.kitchen.config.udn)
+            self.assertEqual((values['CurrentTrackURI'], values['CurrentTrackMetaData']), (uri, metadata))
+            return uri, metadata
+        uri, metadata = read(local, 3, 9)
+        self.assertRegex(uri, r'^x-file-cifs://bridge\.invalid/track/[0-9a-f]{24}\.mp3$')
+        self.assertIn('protocolInfo="x-file-cifs:*:audio/mpeg:*"', metadata)
+        self.assertEqual(read(local, 3, 9)[0], uri)
+        self.assertNotEqual(read(local + '?changed', 3, 9)[0], uri)
+        for source, position, size in ((local, 0, 0), (local, 4, 1), ('x-sonos-vli:session', 3, 9),
+                                       ('https://private-share/secret.mp3', 3, 9)):
+            uri, metadata = read(source, position, size)
+            self.assertTrue(uri.startswith('http://bridge.invalid/track/'))
+            self.assertIn('protocolInfo="http-get:*:audio/mpeg:*"', metadata)
 
     def test_external_track_changes_refresh_identity_and_stable_proxy_art(self):
         from PIL import Image

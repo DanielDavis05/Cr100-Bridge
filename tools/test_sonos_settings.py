@@ -59,6 +59,7 @@ class Native:
                 if args['DesiredIcon']: state['Icon'] = args['DesiredIcon']
             elif action == 'SetLineInLevel':
                 state.update(LeftLineInLevel=args['DesiredLeftLineInLevel'], RightLineInLevel=args['DesiredRightLineInLevel'])
+            elif action == 'SetCrossfadeMode': state['CrossfadeMode'] = args['CrossfadeMode']
             elif action == 'ConfigureSleepTimer':
                 state['RemainingSleepTimerDuration'] = args['NewSleepTimerDuration']
                 state['CurrentSleepTimerGeneration'] = str(int(state['CurrentSleepTimerGeneration']) + 1)
@@ -68,6 +69,7 @@ class Native:
         if action in ('GetVolume', 'GetMute'):
             name = action[3:]; return {'Current' + name: state[name + 'Channels'][args['Channel']]}
         return {
+            'GetCrossfadeMode': {'CrossfadeMode': state.get('CrossfadeMode', '0')},
             'GetSupportsOutputFixed': {'CurrentSupportsFixed': state['SupportsOutputFixed']},
             'GetOutputFixed': {'CurrentFixed': state['OutputFixed']},
             'GetLEDState': {'CurrentLEDState': state['LEDState']},
@@ -107,6 +109,35 @@ class Settings(unittest.TestCase):
 
     def action(self, service, action, args=None):
         return self.provider.action('member', service, action, args or {})
+
+    def test_short_sleep_timer_refreshes_at_expiry_without_a_native_event(self):
+        timer = self.native.states[BASE_A]
+        timer.update(CurrentSleepTimerGeneration='4', RemainingSleepTimerDuration='0:00:05')
+        self.warm()
+        self.notices.clear()
+        self.now += 5
+        timer.update(RemainingSleepTimerDuration='0:00:00')
+        self.provider.refresh()
+        self.assertIn('member', self.notices)
+        self.assertEqual(self.provider.values('member')['CurrentSleepTimerGeneration'], '4')
+        self.assertEqual(self.provider.values('member')['RemainingSleepTimerDuration'], '0:00:00')
+        self.notices.clear()
+        self.provider.refresh()
+        self.assertFalse(self.notices)
+
+    def test_crossfade_requires_setter_and_matching_readback(self):
+        self.native.remove_action(BASE_A, 'AVTransport', 'SetCrossfadeMode')
+        self.warm()
+        self.assertNotIn('crossfade', self.provider.capabilities('member'))
+        self.assertEqual(self.action('AVTransport', 'GetCrossfadeMode'), {'CrossfadeMode': '0'})
+        with self.assertRaises(BackendError):
+            self.action('AVTransport', 'SetCrossfadeMode', {'CrossfadeMode': '1'})
+        self.coordinators['member'] = 'leader'
+        self.warm()
+        self.native.ignore_write = 'SetCrossfadeMode'
+        with self.assertRaisesRegex(BackendError, 'readback'):
+            self.action('AVTransport', 'SetCrossfadeMode', {'CrossfadeMode': '1'})
+        self.assertEqual(self.native.writes[0][0], BASE_B)
 
     def test_cache_only_getters_capabilities_and_copies(self):
         self.warm()

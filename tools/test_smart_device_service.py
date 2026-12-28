@@ -1117,6 +1117,70 @@ class SmartDevicesHTTP(unittest.TestCase):
         after_downgrade, _ = self.browse()
         self.assertFalse(any(row.startswith('SD:t:') for row in after_downgrade))
 
+    def test_cr100_retains_complete_climate_view_when_leaving_heat_cool(self):
+        self.assertEqual(self.prop('CR100_DevicesAvailable:climate'), '1')
+        entity = 'climate.lantern_thermostat'
+        folder = 'SD:t:' + entity
+        mode = folder + ':mode'
+        self._report_climate(entity, 'heat_cool', hvac_modes=[
+            'off', 'heat', 'cool', 'heat_cool', 'auto', 'fan_only', 'dry'])
+        rows, _ = self.browse(folder)
+        self.assertTrue(all(len(row['class'].encode()) <= 100 for row in rows.values()))
+        token = rows[mode]['class'][:100].rsplit('.', 1)[-1]
+        req = self.send('devices.climate.mode', {'id': mode, 'view': token, 'mode': 'cool'})
+        self.assertTrue(self.finished(req))
+        self.assertEqual(self.result(req)['status'], 'ok')
+        self.assertEqual(self.fake.service_requests[-1], ('climate', 'set_hvac_mode', [entity], {'hvac_mode': 'cool'}))
+        refreshed, _ = self.browse(folder)
+        self.assertNotEqual(refreshed[mode]['view'], token)
+        stale = self.send('devices.climate.mode', {'id': mode, 'view': token, 'mode': 'heat'})
+        self.assertEqual(self.result(stale)['code'], 'list_changed')
+
+    def test_fan_menu_must_fit_with_every_selection_and_a_full_view_id(self):
+        self.assertEqual(self.prop('CR100_DevicesAvailable:climate'), '1')
+        entity = 'climate.lantern_thermostat'
+        folder = 'SD:t:' + entity
+        fan = folder + ':fan'
+        long = ['auto', 'low', 'medium', 'high', 'circulate', 'continuous_high']
+        for modes in (long, [str(x) for x in range(13)]):
+            with self.subTest(modes=modes):
+                self._report_climate(entity, 'heat', fan_mode=modes[0], fan_modes=modes)
+                rows, _ = self.browse(folder)
+                self.assertIn('object.container.sdView.', rows[fan]['class'])
+                self.assertEqual(rows[fan]['title'], 'Fan Mode')
+                self.assertIn('.hvacMode.', rows[folder + ':mode']['class'])
+                choices, _ = self.browse(fan)
+                self.assertEqual(len(choices), len(modes))
+                for index in (-1, 0):
+                    choice = list(choices)[index]
+                    self.assertIn('.sdActivate.activate.none.', choices[choice]['class'])
+                    req = self.send('devices.activate', self.token(choices, choice))
+                    self.assertTrue(self.finished(req))
+                    self.assertEqual(self.result(req)['status'], 'ok')
+                    self.assertFalse(self.result(req)['message'])
+                    self.assertEqual(self.fake.service_requests[-1],
+                                     ('climate', 'set_fan_mode', [entity], {'fan_mode': modes[index]}))
+                    choices, _ = self.browse(fan)
+                    self.assertIn('Current', choices[choice]['title'])
+                before = len(self.fake.service_requests)
+                self._report_climate(entity, 'heat', fan_mode=modes[0], fan_modes=list(reversed(modes)))
+                req = self.send('devices.activate', self.token(choices, choice))
+                self.assertEqual(self.result(req)['code'], 'list_changed')
+                self.assertEqual(len(self.fake.service_requests), before)
+        self._report_climate(entity, 'heat', fan_mode='auto', fan_modes=long[:4])
+        rows, _ = self.browse(folder)
+        self.assertIn('.sdFan.fanMode.auto:', rows[fan]['class'])
+        self.assertNotIn('read only', rows[fan]['title'].lower())
+        # The last byte is usable. One more must never drop a view character.
+        modes = ['auto', 'low', 'medium', 'high', 'circulates', 'x' * 12]
+        self._report_climate(entity, 'heat', fan_mode=modes[-1], fan_modes=modes)
+        rows, _ = self.browse(folder)
+        self.assertEqual(len(rows[fan]['class'].encode()), 100)
+        modes[0] = 'auto1'
+        self._report_climate(entity, 'heat', fan_mode=modes[-1], fan_modes=modes)
+        rows, _ = self.browse(folder)
+        self.assertIn('object.container.sdView.', rows[fan]['class'])
+
     def test_climate_modes_setpoints_deadband_clamp_fan_and_new_view_token(self):
         self.assertEqual(self.prop('CR100_DevicesAvailable:climate'), '1')
         folder = 'SD:t:climate.lantern_thermostat'

@@ -136,6 +136,32 @@ class RouteSelection(unittest.TestCase):
                 self.assertEqual(speaker.calls, [('wake',)])
                 self.assertFalse(connect.plays)
 
+    def test_managed_sleep_timer_owns_the_selection_not_the_ha_song_id(self):
+        from alarm_runtime import HouseholdAlarmExecutor
+        connect, speaker = FakeConnect(), FakeSpeaker()
+        player = service(connect, FakeStreamer(), {'room': URL}).player('room', speaker)
+        room = SimpleNamespace(attributes={'media_content_id': ''},
+                               playing_bridge=lambda: player if player.active else None)
+        def source(): return HouseholdAlarmExecutor.source(room)
+        self.assertFalse(source())
+        player.replace_entries([track(1), track(2)])
+        speaker.state.update(state='playing', source='Spotify', title='Track 1')
+        first = source()
+        self.assertTrue(first)
+        speaker.state.update(title='Track 2')
+        self.assertEqual(source(), first)
+        self.assertEqual(player.queue.numbers(), (2, 2))
+        # Replaying the very same selection must supersede the first timer.
+        player.replace_entries([track(1), track(2)])
+        speaker.state.update(title='Track 1')
+        second = source()
+        self.assertTrue(second)
+        self.assertNotEqual(first, second)
+        speaker.state.update(source='Line in', title='Other')
+        self.assertFalse(source())
+        player.stop()
+        self.assertFalse(connect.commands)
+
     def test_connect_is_preferred_and_sends_the_whole_queue(self):
         connect, speaker = FakeConnect(), FakeSpeaker()
         player = service(connect, FakeStreamer(), {'room': URL}).player('room', speaker)
@@ -601,6 +627,18 @@ class ConnectControl(unittest.TestCase):
     def report(self, n=1, position=27):
         self.speaker.state.update(state='playing', source='SPOTIFY', title=track(n).title, position=position)
         self.assertTrue(self.player.active)
+
+    def test_clear_rejects_a_changed_queue_before_touching_the_receiver(self):
+        self.report()
+        _, version = self.player.queue_page()
+        self.player.enqueue_entries([track(4)], as_next=True)
+        snapshot, current = self.player.queue_page()
+        with mock.patch.object(self.player, '_stop_owned') as stop:
+            with self.assertRaises(BackendError): self.player.clear(revision=version)
+            stop.assert_not_called()
+        self.assertEqual(self.player.queue_page(), (snapshot, current))
+        self.player.clear(revision=current)
+        self.assertEqual(self.player.queue.snapshot(), [])
 
     def test_remove_rejects_old_page_before_sync_or_receiver_writes(self):
         self.report()

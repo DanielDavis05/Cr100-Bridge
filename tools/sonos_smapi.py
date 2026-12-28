@@ -166,6 +166,61 @@ def _next_revision(previous, response):
         raise BackendError('Invalid Sonos queue revision') from error
 
 
+def select_queue_row(transport, number, total, uri, revision=None):
+    """Seek only to the verified occurrence. The client owns the subsequent Play."""
+    base = transport.coordinator.base
+    sample = queue_page(base, number - 1, 1)
+    if (sample[0] != total or not sample[2] or not uri or sample[2][0][0] != uri or
+            revision is not None and str(sample[1]) != str(revision)):
+        raise BackendError('Queue changed. Select the track again.')
+    if transport('GetMediaInfo').get('CurrentURI') != transport.queue_uri:
+        transport('SetAVTransportURI', [('CurrentURI', transport.queue_uri), ('CurrentURIMetaData', '')])
+
+    def verify():
+        if (transport('GetMediaInfo').get('CurrentURI') != transport.queue_uri
+                or queue_page(base, number - 1, 1) != sample):
+            raise BackendError('Queue or source changed during track selection.')
+
+    verify()
+    transport('Seek', [('Unit', 'TRACK_NR'), ('Target', number)])
+    verify()
+
+
+def reorder_queue(transport, first, count, before, *, total, revision=None, uris=None):
+    """One revision-conditional write, followed by exact order verification."""
+    from controller_queue import move_order
+    base = transport.coordinator.base
+    original = _queue_snapshot(base)
+    if (len(original.rows) != total or not original.revision
+            or revision is not None and str(original.revision) != str(revision)
+            or uris is not None and tuple(row[0] for row in original.rows) != uris
+            or revision is None and uris is None):
+        raise BackendError('Cannot confirm the queue to move. Refresh and try again.')
+    order = move_order(total, first, count, before)
+    if first <= before <= first + count: return
+    transport('ReorderTracksInQueue', [('StartingIndex', first), ('NumberOfTracks', count),
+              ('InsertBefore', before), ('UpdateID', original.revision)])
+    after = _queue_snapshot(base)
+    transport.check()
+    if after.revision == original.revision or after.rows != tuple(original.rows[i] for i in order):
+        raise BackendError('Could not confirm the new queue order. Refresh before trying again.')
+
+
+def clear_verified(transport, total, *, revision=None, uris=None):
+    """Use conditional range removal, never an unconditional Clear after a popup."""
+    base = transport.coordinator.base
+    if uris is not None:
+        actual = _queue_snapshot(base)
+        if len(actual.rows) != total or tuple(row[0] for row in actual.rows) != uris:
+            raise BackendError('Cannot confirm the queue to clear.')
+        revision = actual.revision
+    if not total or not revision: raise BackendError('Cannot confirm the queue to clear.')
+    remove_queue_range(transport, 1, total, revision)
+    empty, current, _ = queue_page(base, 0, 1)
+    transport.check()
+    if empty or str(current) == str(revision): raise BackendError('Could not confirm an empty queue.')
+
+
 def remove_queue_range(call, first, count, update):
     # Zero disables the renderer's conditional write.
     try:
@@ -315,9 +370,20 @@ def enqueue_native_tracks(tracks, base, call, *, replace=False, queue_uri=None, 
     return _finish_queue(base, call, before, first, len(accepted), revision, accepted, replace, queue_uri)
 
 
-def enqueue_native_plan(plan, base, call, *, as_next=False, desired=0, replace=False, queue_uri=None):
+def enqueue_native_plan(plan, base, call, *, as_next=False, desired=0, replace=False, queue_uri=None,
+                        expected_queue=None):
     """Append first, then conditionally remove the verified prefix and play on the same target."""
     before = _queue_snapshot(base)
+    if expected_queue is not None and expected_queue != (len(before.rows), before.revision, before.rows[:1]):
+        raise BackendError('Queue changed. Select the music again.')
+    # R40 clears the queue in a separate action before adding the replacement
+    # as Play Next. Both HA and AVTransport may still report the old cursor.
+    # A verified empty queue has no predecessor. For a nonempty queue never
+    # guess a different occurrence if the cursor is already out of bounds.
+    if as_next and not before.rows:
+        desired = 0
+    elif as_next and not 0 <= desired <= len(before.rows) + 1:
+        raise BackendError('Sonos queue changed before insertion')
 
     def check_before():
         _check_stage(base, before, 1, before.revision, ())

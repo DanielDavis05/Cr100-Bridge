@@ -12,10 +12,9 @@ comes from the room's group coordinator; everything else from the room's own pla
 from __future__ import annotations
 
 import dataclasses
-from urllib.parse import quote
 
-from content import (BROADCAST_CLASS, PAGE_LIMIT, PLAIN_SCHEMES, RADIO_PREFIX, TRACK_CLASS, ContentError,
-                     ContentSource, Node)
+from content import (BROADCAST_CLASS, PAGE_LIMIT, PLAIN_SCHEMES, TRACK_CLASS, ContentError,
+                     ContentSource, Node, item_resource)
 from sonos_upnp import UPnPFault, parse_didl, soap
 
 QUEUE_TTL = 2.0           # the CR100 asks for Q:0 metadata many times in a row
@@ -57,6 +56,9 @@ class SonosContent(ContentSource):
             self.library_versions[key] = current, props
             self.invalidate(key, False)
             return True
+
+    def playlists_changed(self, key):
+        self.invalidate(key, False)
 
     def library_state(self, key):
         with self.lock: return self.library_versions.get(key, ({}, {}))
@@ -147,8 +149,7 @@ class SonosContent(ContentSource):
                          thumbnail=self.backend.picture_url(speaker.base, entry['art']),
                          child_count=entry['child_count'], res=res, res_md=entry['res_md'])
         if not container:
-            node.uri = res if upnp_class == TRACK_CLASS and res.startswith(PLAIN_SCHEMES) \
-                else RADIO_PREFIX + quote(object_id, safe='')
+            node.uri = item_resource(node, res)
         if object_id in TOP: node.title, node.parent_id = TOP[object_id]
         return node
 
@@ -162,6 +163,20 @@ class SonosContent(ContentSource):
         """(Nodes, TotalMatches) for children start.. of a container."""
         if object_id == 'AI:': return [], 0
         return self._browse(key, object_id, 'BrowseDirectChildren', start, min(count or PAGE_LIMIT, PAGE_LIMIT))[:2]
+
+    def find_prefix(self, key, object_id, prefix):
+        # Do not download an entire remote library for one letter jump.
+        speaker = self.player(key, object_id)
+        try:
+            result = soap(speaker.base, 'ContentDirectory', 'FindPrefix',
+                          [('ObjectID', object_id), ('Prefix', prefix)], BROWSE_TIMEOUT)
+            index = int(result['StartingIndex'])
+            if index < 0: raise ValueError
+            return index
+        except UPnPFault as error:
+            raise ContentError(error.code or 720, 'Speaker could not find the prefix') from error
+        except (KeyError, ValueError, TypeError) as error:
+            raise ContentError(720, 'Invalid speaker prefix result') from error
 
     # --- ContentSource --------------------------------------------------------------------
     def children(self, key, object_id):
@@ -180,7 +195,14 @@ class SonosContent(ContentSource):
             if error.code == 701 and object_id in TOP: return self.top(key, object_id)
             raise
         if not nodes: raise ContentError(701, 'No such object: %s' % object_id)
-        return nodes[0]
+        node = nodes[0]
+        # Some players omit the optional childCount in Q:0 metadata.
+        # The CR100 shows that omission as a literal -1 in nested menus.
+        if object_id == 'Q:0' and (node.child_count is None or node.child_count < 0):
+            _, total, _ = self.queue_page(key, 0, 1)
+            if total < 0: raise ContentError(720, 'Invalid queue length')
+            node = dataclasses.replace(node, child_count=total)
+        return node
 
     def browse(self, key, udn, object_id, flag, start=0, count=0):
         """(DIDL-Lite, NumberReturned, TotalMatches), paged by the player itself."""

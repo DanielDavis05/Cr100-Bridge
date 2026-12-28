@@ -26,6 +26,22 @@ class BridgeQueueTests(unittest.TestCase):
         self.assertEqual([e.title for e in queue.snapshot()], ['a', 'c', 'b'])
         self.assertEqual(queue.numbers(), (1, 3))
 
+    def test_move_preserves_the_playing_occurrence_and_shuffle_permutation(self):
+        q = BridgeQueue(random.Random(10))
+        q.add(entries('a', 'b', 'a', 'c', 'd'))
+        q.select(3)
+        q.set_mode(True, 'all')
+        old = q.snapshot()
+        permutation = [old[i] for i in q.order]
+        q.move(2, 2, 6)
+        self.assertEqual(q.snapshot(), [old[i] for i in (0, 3, 4, 1, 2)])
+        self.assertIs(q.current, old[2])
+        self.assertEqual(q.numbers(), (5, 5))
+        self.assertEqual([q.entries[i] for i in q.order], permutation)
+        q.move(4, 2, 2)
+        self.assertEqual(q.snapshot(), old)
+        self.assertEqual(q.numbers(), (3, 5))
+
     def test_insert_before_cursor_keeps_current_track(self):
         queue = BridgeQueue()
         queue.add(entries('a', 'b', 'c'))

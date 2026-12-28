@@ -28,7 +28,7 @@ PATHS['/DeviceProperties'] = 'DeviceProperties'
 PICTURE_PATH = '/getaa'
 FIXTURES = Path(__file__).resolve().parent / 'zp80' / 'fixtures' / 'xml'
 SETTINGS_SERVICES = ('RenderingControl', 'DeviceProperties', 'AVTransport', 'AudioIn')
-SETTINGS_ACTIONS = frozenset(('GetBass', 'SetBass', 'GetTreble', 'SetTreble',
+SETTINGS_ACTIONS = frozenset(('GetCrossfadeMode', 'SetCrossfadeMode', 'GetBass', 'SetBass', 'GetTreble', 'SetTreble',
     'GetLoudness', 'SetLoudness', 'GetSupportsOutputFixed', 'GetOutputFixed',
     'SetOutputFixed', 'GetLEDState', 'SetLEDState', 'GetRemainingSleepTimerDuration',
     'ConfigureSleepTimer', 'SetAudioInputAttributes', 'GetLineInLevel', 'SetLineInLevel',
@@ -85,6 +85,8 @@ class FakePlayer:
         self.household, self.uuid, self.name = household, uuid, name
         self.volume, self.mute = volume, False
         self.line_in_connected, self.line_in_name, self.line_in_icon = line_in_connected, line_in_name, line_in_icon
+        self.running_alarm = {}
+        self.crossfade = False
         self.transport, self.play_mode = 'STOPPED', 'NORMAL'
         self.uri, self.uri_metadata = '', ''
         self.queue, self.track_number, self.position = [], 0, '0:00:00'
@@ -212,8 +214,13 @@ class FakePlayer:
             .replace('</item>', extra + '</item>') + '</DIDL-Lite>'
         self.track_duration = duration
 
+    def track_uri(self):
+        if self.uri == 'x-rincon-queue:%s#0' % self.uuid and 0 < self.track_number <= len(self.queue):
+            return self.queue[self.track_number - 1][0]
+        return ''
+
     def avt_values(self):
-        return {'TransportState': self.transport, 'CurrentPlayMode': self.play_mode,
+        return {'CurrentTrackURI': self.track_uri(), 'TransportState': self.transport, 'CurrentPlayMode': self.play_mode,
                 'NumberOfTracks': str(len(self.queue) if self.uri.startswith('x-rincon-queue:') else 1 if self.uri else 0),
                 'CurrentTrack': str(self.track_number), 'CurrentTrackDuration': self.track_duration,
                 'CurrentTrackMetaData': self.track_metadata, 'AVTransportURI': self.uri,
@@ -305,7 +312,7 @@ class FakePlayer:
 
     def do_GetPositionInfo(self, args):
         return {'Track': self.track_number, 'TrackDuration': self.track_duration, 'TrackMetaData': self.track_metadata,
-                'TrackURI': '', 'RelTime': self.position, 'AbsTime': 'NOT_IMPLEMENTED'}
+                'TrackURI': self.track_uri(), 'RelTime': self.position, 'AbsTime': 'NOT_IMPLEMENTED'}
 
     def do_GetMediaInfo(self, args):
         values = self.avt_values()
@@ -417,7 +424,21 @@ class FakePlayer:
 
     def do_Play(self, args): self.need_coordinator(); self.transport = 'PLAYING'
     def do_Pause(self, args): self.need_coordinator(); self.transport = 'PAUSED_PLAYBACK'
-    def do_Stop(self, args): self.need_coordinator(); self.transport = 'STOPPED'
+    def do_Stop(self, args):
+        self.need_coordinator()
+        self.transport, self.running_alarm = 'STOPPED', {}
+
+    def do_RunAlarm(self, args):
+        self.need_coordinator()
+        target, _, key = args['ProgramURI'].partition('#')
+        if target != 'x-rincon-playlist:' + self.uuid or not self.household.library.get(key): raise UPnPError(701)
+        self.running_alarm = dict(args)
+        self.transport, self.uri = 'PLAYING', args['ProgramURI']
+        self.volume, self.play_mode = int(args['Volume']), args['PlayMode']
+
+    def do_GetRunningAlarmProperties(self, args):
+        return {'AlarmID': self.running_alarm.get('AlarmID', '0'), 'GroupID': self.uuid + ':1',
+                'LoggedStartTime': self.running_alarm.get('LoggedStartTime', '')}
     def do_Next(self, args): self.need_coordinator(); self.track_number += 1
     def do_Previous(self, args): self.need_coordinator(); self.track_number = max(1, self.track_number - 1)
 
@@ -425,6 +446,15 @@ class FakePlayer:
         self.need_coordinator()
         if args['Unit'] == 'TRACK_NR': self.track_number = int(args['Target'])
         else: self.position = args['Target']
+
+    def do_GetCrossfadeMode(self, args):
+        self.need_coordinator()
+        return {'CrossfadeMode': int(self.crossfade)}
+
+    def do_SetCrossfadeMode(self, args):
+        self.need_coordinator()
+        if args['CrossfadeMode'] not in ('0', '1'): raise UPnPError(402)
+        self.crossfade = args['CrossfadeMode'] == '1'
 
     def do_SetPlayMode(self, args): self.need_coordinator(); self.play_mode = args['NewPlayMode']
 
@@ -434,6 +464,26 @@ class FakePlayer:
             threading.Thread(target=self.household.regroup, args=(self.uuid, uri[len('x-rincon:'):]), daemon=True).start()
             return
         self.uri, self.uri_metadata = uri, args.get('CurrentURIMetaData', '')
+
+    def do_DelegateGroupCoordinationTo(self, args):
+        self.need_coordinator()
+        target = args['NewCoordinator']
+        mapping = self.household.coordinator
+        if target == self.uuid or mapping.get(target) != self.uuid or args['RejoinGroup'] != '0':
+            raise UPnPError(701)
+        successor = self.household.players[target]
+        for key in ('track_number', 'track_metadata', 'track_duration', 'transport', 'position',
+                    'uri_metadata', 'play_mode'):
+            setattr(successor, key, getattr(self, key))
+        successor.uri = self.uri.replace('x-rincon-queue:' + self.uuid, 'x-rincon-queue:' + target)
+        successor.queue, successor.queue_update = list(self.queue), successor.queue_update + 1
+        self.transport = 'STOPPED'
+        for member in list(mapping):
+            if member != self.uuid and mapping[member] == self.uuid: mapping[member] = target
+        def publish():
+            for player in self.household.players.values(): player.notify('ZoneGroupTopology')
+            for player in (self, successor): player.notify('AVTransport')
+        threading.Thread(target=publish, daemon=True).start()
 
     def do_BecomeCoordinatorOfStandaloneGroup(self, args):
         threading.Thread(target=self.household.regroup, args=(self.uuid, self.uuid), daemon=True).start()
@@ -446,6 +496,23 @@ class FakePlayer:
         self.queue.insert(first - 1, (args['EnqueuedURI'], args.get('EnqueuedURIMetaData', '')))
         self.queue_update += 1
         return {'FirstTrackNumberEnqueued': first, 'NumTracksAdded': 1, 'NewQueueLength': len(self.queue)}
+
+    def do_ReorderTracksInQueue(self, args):
+        self.need_coordinator()
+        start, count, before = (int(args[k]) for k in ('StartingIndex', 'NumberOfTracks', 'InsertBefore'))
+        if (int(args['UpdateID']) != self.queue_update or count <= 0 or start < 1
+                or start + count > len(self.queue) + 1 or not 1 <= before <= len(self.queue) + 1):
+            raise UPnPError(800)
+        if start <= before <= start + count: return
+        pairs = list(enumerate(self.queue, 1))
+        moved = pairs[start - 1:start - 1 + count]
+        del pairs[start - 1:start - 1 + count]
+        index = before - 1 if before < start else before - 1 - count
+        pairs[index:index] = moved
+        self.queue = [track for _, track in pairs]
+        if self.track_number:
+            self.track_number = next(i for i, (old, _) in enumerate(pairs, 1) if old == self.track_number)
+        self.queue_update += 1
 
     def do_RemoveTrackFromQueue(self, args):
         self.need_coordinator()
@@ -467,6 +534,38 @@ class FakePlayer:
         if not self.queue: raise UPnPError(804)
         self.queue = []; self.queue_update += 1
 
+    def do_SaveQueue(self, args):
+        self.need_coordinator()
+        if not self.queue: raise UPnPError(800)
+        root = self.household.library.setdefault('SQ:', [])
+        key = args['ObjectID']
+        if not key:
+            n = 1
+            while 'SQ:%d' % n in self.household.library: n += 1
+            key = 'SQ:%d' % n
+            root.append(entry(key, args['Title'], 'SQ:', 'object.container.playlistContainer', True,
+                              res='file:///jffs/settings/savedqueues.rsq#%d' % n))
+        elif key not in self.household.library: raise UPnPError(701)
+        self.household.library[key] = [entry('%s/%d' % (key, n), uri.split('/')[-1], key, res=uri)
+                                       for n, (uri, _) in enumerate(self.queue, 1)]
+        return {'AssignedObjectID': key}
+
+    def do_UpdateObject(self, args):
+        root = self.household.library.get('SQ:', [])
+        for index, value in enumerate(root):
+            if 'id="%s"' % args['ObjectID'] in value:
+                if args['CurrentTagValue'] not in value: raise UPnPError(706)
+                root[index] = value.replace(args['CurrentTagValue'], args['NewTagValue'])
+                return
+        raise UPnPError(701)
+
+    def do_DestroyObject(self, args):
+        key = args['ObjectID']
+        if key not in self.household.library: raise UPnPError(701)
+        root = self.household.library.get('SQ:', [])
+        root[:] = [value for value in root if 'id="%s"' % key not in value]
+        del self.household.library[key]
+
     def do_GetZoneGroupState(self, args):
         return {'ZoneGroupState': self.household.zone_group_state()}
 
@@ -478,8 +577,15 @@ class FakePlayer:
         elif object_id == 'Q:0':
             children = [entry('Q:0/%d' % n, uri.rsplit('/', 1)[-1], 'Q:0', res=uri, art=PICTURE_PATH + '?u=%d' % n)
                         for n, (uri, _) in enumerate(self.queue, 1)]
-        elif object_id in self.household.library:
-            children = self.household.library[object_id]
+        elif (object_id.startswith('Q:0/') and args['BrowseFlag'] == 'BrowseMetadata'
+              and object_id[4:].isdigit() and 1 <= int(object_id[4:]) <= len(self.queue)):
+            n = int(object_id[4:])
+            uri, _ = self.queue[n - 1]
+            row = entry(object_id, uri.rsplit('/', 1)[-1], 'Q:0', res=uri, art=PICTURE_PATH + '?u=%d' % n)
+            return {'Result': DIDL_OPEN + row + '</DIDL-Lite>', 'NumberReturned': 1,
+                    'TotalMatches': 1, 'UpdateID': self.queue_update}
+        elif object_id == 'SQ:' or object_id in self.household.library:
+            children = self.household.library.get(object_id, [])
         else:
             found = [e for items in self.household.library.values() for e in items if 'id="%s"' % object_id in e]
             if args['BrowseFlag'] == 'BrowseMetadata' and found:

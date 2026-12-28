@@ -8,16 +8,20 @@ SystemProperties R_RadioLocation. The SMAPI listener only supplies the directory
 from __future__ import annotations
 
 import copy
+import hashlib
 import html
 import re
+import threading
 from urllib.parse import parse_qs, quote, urlsplit
 import xml.etree.ElementTree as ET
 
 from content import ContentError
 from radio_catalog import (RADIO_SERVICE_ID as SERVICE_ID, RadioItem, native_identity,
                            radio_id, radio_uri as _radio_uri)
-from smapi_service import SmapiService, text
+from smapi_service import IssuedItems, SmapiService, text
 
+FOLDER_LIMIT = 4096
+FOLDER_PREFIX = 'radio:ref.'
 SERVICE_TYPE = 65031
 RADIO_UDN = 'SA_RINCON65031_'
 DIDL_OPEN = ('<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
@@ -80,6 +84,8 @@ class NativeRadioService(SmapiService):
         self.art_base_url = art_base_url
         self.on_change = on_change or (lambda services: None)
         self._location_wire = ''
+        self._folder_lock = threading.Lock()
+        self._folders = IssuedItems()
         self._picker_labels = {'r0': 'Location'}
         super().__init__(host, port, SERVICE_ID, 'TuneIn', log, capabilities='0')
 
@@ -114,8 +120,31 @@ class NativeRadioService(SmapiService):
                 return
         self.reply(request, 404, b'Not found', 'text/plain')
 
+    def _wire_id(self, identity, parent=''):
+        # R40 returns only the first 124 characters of long native Radio IDs.
+        # Provider URLs, section paths and continuation chains must round-trip
+        # intact. Keep station, show, favorite and location IDs unchanged.
+        wire = _native_id(identity, parent)
+        if not wire.startswith('radio:') or len(quote(wire, safe='')) <= 112:
+            return wire
+        ref = FOLDER_PREFIX + hashlib.sha256(wire.encode()).hexdigest()[:32]
+        with self._folder_lock:
+            self._folders.remember(ref, identity, FOLDER_LIMIT)
+        return ref
+
+    def _resolve_id(self, value):
+        identity = canonical_id(value)
+        if not identity.startswith(FOLDER_PREFIX):
+            return identity
+        with self._folder_lock:
+            original = self._folders.get(identity)
+            if original is None:
+                raise LookupError('Reopen the Radio directory')
+            self._folders.move_to_end(identity)
+            return original
+
     def node(self, identity):
-        identity = canonical_id(identity)
+        identity = self._resolve_id(identity)
         if re.fullmatch(r'z[0-9]{5}', identity):
             from types import SimpleNamespace
             location = self.catalog.zip_resolver(identity[1:])
@@ -139,7 +168,7 @@ class NativeRadioService(SmapiService):
 
     def get_metadata(self, args):
         index, count = self._paging(args)
-        identity = canonical_id(args.get('id') or '0')
+        identity = self._resolve_id(args.get('id') or '0')
         if identity == '0':
             # The native Radio provider injects Favorites Stations/Shows, Search
             # and Local Radio itself. The guarded SWF adapter groups them into
@@ -178,7 +207,7 @@ class NativeRadioService(SmapiService):
     def entry(self, item, wrap=True):
         kind, identity, metadata = _kind(item), _identity(item), _value(item, 'metadata', {}) or {}
         # CR100's native show-favorite writer splits SMAPI IDs at the first ':', so expose bare p<id> on SMAPI.
-        item_id = identity.split(':', 1)[1] if (kind == 'show' and re.fullmatch(r'show:p\d+', identity)) else _native_id(identity)
+        item_id = identity.split(':', 1)[1] if (kind == 'show' and re.fullmatch(r'show:p\d+', identity)) else self._wire_id(identity)
         title = _value(item, 'title')
         art = self.image_uri(item)
         art_field = '<albumArtURI>%s</albumArtURI>' % text(art) if art else ''
@@ -208,8 +237,11 @@ class NativeRadioService(SmapiService):
     def dispatch(self, method, args):
         if method == 'getLastUpdate':
             state = self.store.snapshot()
+            with self._folder_lock:
+                version = self._folders.revision(state.get('radio_directory_update_id', 0),
+                                                 state.get('radio_location_update_id', 0))
             return ('<getLastUpdateResult><catalog>%s</catalog><favorites>%s</favorites><pollInterval>60</pollInterval>'
-                    '</getLastUpdateResult>' % (text(state.get('radio_directory_update_id', 0) + state.get('radio_location_update_id', 0)),
+                    '</getLastUpdateResult>' % (text(version),
                                                text(state.get('radio_favorites_update_id', 1))))
         if method == 'getMediaURI':
             item = self.node(args.get('id'))
@@ -238,7 +270,7 @@ class NativeRadioService(SmapiService):
             identity, kind = _identity(item), _kind(item)
             is_fav_show = bool(favorite and kind == 'show')
             container = kind in ('folder', 'show', 'action', 'message')
-            object_id = _native_id(identity, parent if favorite else '')
+            object_id = self._wire_id(identity, parent if favorite else '')
             upnp_class = ('object.container.radioShow' if kind == 'show' else
                           'object.container.sonos-searchTypes' if identity == 'search' else
                           'object.container.sonos-localRadio' if identity == 'local' else
@@ -300,7 +332,10 @@ class NativeRadioService(SmapiService):
         if service == 'ContentDirectory':
             object_id = str(args.get('ObjectID', ''))
             if action == 'Browse' and object_id.startswith(('R:0', 'radio:', 'show:')):
-                identity = canonical_id(object_id)
+                try:
+                    identity = self._resolve_id(object_id)
+                except LookupError:
+                    raise ContentError(701, 'Reopen the Radio directory') from None
                 flag = args.get('BrowseFlag', 'BrowseDirectChildren')
                 index = max(0, int(args.get('StartingIndex', 0)))
                 count = min(max(1, int(args.get('RequestedCount', 100) or 100)), 100)
@@ -364,7 +399,7 @@ class NativeRadioService(SmapiService):
         if not isinstance(wire, str) or len(wire) > 16384:
             raise ValueError('Invalid native Radio location')
         raw_id, label = self._wire_parts(wire)
-        identity = canonical_id(raw_id)
+        identity = self._resolve_id(raw_id)
         if re.fullmatch(r'z[0-9]{5}', identity):
             location = self.catalog.zip_resolver(identity[1:])
         else:

@@ -215,6 +215,7 @@ class SpotifyUpNext:
             if not self.applies(room):
                 self.views.pop(view, None)
                 return None
+            previous_count = self.count(room)
             try:
                 receiver, state = self._read(room)
             except BackendError as error:
@@ -256,7 +257,50 @@ class SpotifyUpNext:
             self.views.move_to_end(view)
             while len(self.views) > 128:
                 self.views.popitem(last=False)
-            return (*result, observed.update) if with_update else result
+        # Before the first verified browse, AVTransport only knows the
+        # current item. Notify outside the lock, once the new count is usable.
+        if previous_count != len(rows):
+            for key in room.group_members():
+                room.backend.changed(key)
+        return (*result, observed.update) if with_update else result
+
+    def check(self, room, address, number):
+        with self.lock:
+            observed = self.views.get((room.key, address))
+            receiver, state = self._read(room, fresh=True)
+            if not self.applies(room) or observed != self._view(room, receiver, state) or not state.queue_revision:
+                raise BackendError(STALE)
+            observed.require(self._rows(state), [number - 1])
+            return number == 1
+
+    def editable(self, room, address):
+        """Report only manually queued occurrences actually seen by this client."""
+        with self.lock:
+            view = self.views.get((room.key, address))
+            if (not view or view.receiver_key != self._key(room) or view.source != room.track_reference()
+                    or view.revision != self.token(room) or not view.revision[4]):
+                return (), False
+            tracks = view.revision[-1]
+            if len(tracks) >= MAX_QUEUE and tracks[-1][2] == 'queue': return (), False
+            rows = [row for row in tracks if row[0] != 'spotify:delimiter']
+            manual = [n for n, row in enumerate(rows, 1) if row[2] == 'queue']
+            seen = tuple(n + 1 for n in manual if view.seen.get(n) == rows[n - 1])
+            return seen, bool(seen) and len(seen) == len(manual)
+
+    def edit_view(self, room, address, number=None):
+        with self.lock:
+            rows, clear = self.editable(room, address)
+            if not (clear if number is None else number in rows): raise BackendError(STALE)
+            return self.views[(room.key, address)]
+
+    def confirm_edit(self, room, address, source, observed, action, args):
+        with self.lock:
+            if source != 'spotify':
+                if self.applies(room): raise BackendError(STALE)
+                return None
+            if observed != self.views.get((room.key, address)): raise BackendError(STALE)
+            # Keep the original view pinned through the conditional write.
+            return self.action(room, address, 'AVTransport', action, args)
 
     def _set_queue(self, receiver, state, tracks):
         set_up_next(self.connect, receiver, state, tracks)

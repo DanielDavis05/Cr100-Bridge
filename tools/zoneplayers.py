@@ -47,6 +47,8 @@ from urllib.parse import urlsplit
 
 import backends
 import build_info
+from controller_queue import ControllerQueue, REPLACE_MIN
+from saved_playlists import SavedPlaylists
 import room_icons
 from alarms import AlarmError
 from backends import LINE_IN_PREFIX, BackendError
@@ -55,7 +57,7 @@ from content import ContentError, ContentSource, Node
 from controller_visibility import BRIDGE_COMPONENT, component_visible, room_component_key, visible_components
 from ha_backend import HomeAssistantDisconnected
 from online_updates import CONTROLLER_FLOOR
-from provider_playback import guard_writes
+from provider_playback import check_writes, guard_writes
 from spotify_controllers import ControllerNotices
 
 _HERE = Path(__file__).resolve().parent
@@ -155,8 +157,7 @@ def build_classes(zp):
             self.household = household
             self.backend = backend   # a backends.Room, or None for a simulated room
             self.http_source = threading.local()
-            self.queue_views = {}  # controller address -> rows actually served, never header metadata
-            self.remove_lock = threading.Lock()
+            self.controller_queue = ControllerQueue(backend)
             self.identity = identity
             self.informational, self.is_bridge = informational, bridge
 
@@ -284,11 +285,29 @@ def build_classes(zp):
                 values = self.backend_values()
                 zp.ET.SubElement(instance, 'TransportStatus', val='OK')
                 for key in AVT_EVENT_KEYS: zp.ET.SubElement(instance, key, val=values[key])
-                for key, value in (('CurrentCrossfadeMode', '0'), ('NextAVTransportURI', ''),
+                # A seek from another controller may be a paused track's only
+                # change. Include that confirmed clock in the event so GENA
+                # deduplication does not suppress it. Never stream a running
+                # clock or use a live source's NOT_IMPLEMENTED position.
+                if (values['TransportState'] == 'PAUSED_PLAYBACK'
+                        and values.get('CurrentTrack') not in (None, '', '0')
+                        and re.fullmatch(r'[0-9]{1,5}:[0-5][0-9]:[0-5][0-9]', values.get('RelTime', ''))):
+                    zp.ET.SubElement(instance, 'RelativeTimePosition', val=values['RelTime'])
+                settings = self.backend.settings_values() if self.backend else {}
+                for key, value in (('CurrentCrossfadeMode', settings.get('CrossfadeMode', '0')),
+                                   ('NextAVTransportURI', ''),
                                    ('NextAVTransportURIMetaData', ''), ('TransportPlaySpeed', '1'),
                                    ('CurrentValidPlayModes', values.get('CurrentValidPlayModes') or (self.backend.valid_play_modes() if self.backend else 'NORMAL'))):
                     zp.ET.SubElement(instance, key, val=value)
-                generation = self.backend.settings_values().get('CurrentSleepTimerGeneration') if self.backend else None
+                generation = settings.get('CurrentSleepTimerGeneration')
+                if generation is not None and 'RemainingSleepTimerDuration' in settings:
+                    # Like bridge timers, a native generation is a revision
+                    # for the getter, but an activity indicator on the CR100.
+                    # The speaker may retain a positive revision after Off.
+                    if settings['RemainingSleepTimerDuration'] in ('', '0:00:00', '00:00:00'):
+                        generation = '0'
+                    elif str(generation) == '0':
+                        generation = '1'
                 if self.household.alarms:
                     alarm_values = self.household.alarms.event_values('AVTransport', self.config.udn)
                     generation = alarm_values.pop('SleepTimerGeneration', generation)
@@ -384,7 +403,7 @@ def build_classes(zp):
             return {key: self.household.mask_component_uris(self.config.udn, address, value)
                     if isinstance(value, str) else value for key, value in values.items()}
 
-        def prepare_provider(self, action, args, address, target):
+        def prepare_provider(self, action, args, address, target, replacement=None):
             """Resolve once before policy callbacks. Recheck the grant and route on use."""
             house, stub = self.household, self.household.music_service
             uri = args.get('EnqueuedURI') or args.get('CurrentURI') or args.get('EnqueuedURIs') or ''
@@ -431,6 +450,8 @@ def build_classes(zp):
             def dispatch():
                 from sonos_smapi import NativeSmapiPlan
                 verify_selection()
+                if replacement is not None:
+                    return self.controller_queue.replace(replacement, provider=(provider_uri, kind))
                 as_next = args.get('EnqueueAsNext') in ('1', 'true')
                 # Native SOAP pins the original member as well as its leader.
                 # A single HA service call targets the verified group leader.
@@ -458,48 +479,30 @@ def build_classes(zp):
             ref = self.household.library or (self.backend.ref if self.backend else self.household.default_ref)
             backend = self.household.backends.get(ref[0]) if ref else None
             reader = getattr(getattr(backend, 'content', None), 'library_state', None)
-            return reader(ref[1]) if reader else ({}, {})
+            base = reader(ref[1]) if reader else ({}, {})
+            return self.household.saved_playlists.version(ref, base)
+
+        def find_prefix(self, args):
+            object_id = args['ObjectID']
+            ref = self.household.library or (self.backend.ref if self.backend else self.household.default_ref)
+            backend = self.household.backends.get(ref[0]) if ref else None
+            if not backend or not backend.content or not object_id.startswith(('A:', 'S:', 'SQ:')):
+                raise zp.UPnPError(701, 'No such library container')
+            for _ in range(2):
+                before = self.library_state()
+                try: index = backend.content.find_prefix(ref[1], object_id, args['Prefix'])
+                except ContentError as error: raise zp.UPnPError(error.code, str(error)) from error
+                if before == self.library_state():
+                    return {'StartingIndex': str(index), 'UpdateID': self.library_update(object_id, before)}
+            raise zp.UPnPError(720, 'Content changed during FindPrefix')
 
         @staticmethod
-        def row_identity(node):
-            return (getattr(node, 'res', ''), node.uri, node.title, node.artist, node.album)
-
-        def remember_queue(self, nodes, total, revision, update):
-            address = getattr(self.http_source, 'address', None)
-            with self.lock:
-                if address not in self.queue_views and len(self.queue_views) >= 32:
-                    self.queue_views.pop(next(iter(self.queue_views)))
-                rows = self.queue_views.setdefault(address, {})
-                for node in nodes:
-                    rows[node.object_id] = update, revision, total, self.row_identity(node)
-                while len(rows) > 2048: rows.pop(next(iter(rows)))
-
-        def remove_queue_row(self, address, args):
-            room = self.backend
-            room.require('queue_remove')
-            key = args.get('ObjectID', '')
-            with self.remove_lock:
-                with self.lock: seen = self.queue_views.get(address, {}).get(key)
-                update = room.queue_version()
-                if seen and seen[0] == update and args.get('UpdateID', '0') in ('0', str(update)):
-                    number = int(key.split('/')[-1])
-                    try:
-                        nodes, total, revision = room.content.queue_page(room.key, number - 1, 1, fresh=True)
-                    except ContentError as error:
-                        raise BackendError(str(error)) from error
-                    if (nodes and nodes[0].object_id == key and
-                            seen == (room.queue_version(), revision, total, self.row_identity(nodes[0]))):
-                        try:
-                            if revision is None: room.remove_track(number)
-                            else: room.remove_track(number, revision)
-                        finally:
-                            # A rejected conditional write also means the displayed queue may be stale.
-                            room.queue_edited()
-                            room.backend.changed(room.key)
-                        return {}
-                room.queue_edited()
-                room.backend.changed(room.key)
-                raise BackendError('Queue changed. Refresh the queue before removing a track.')
+        def library_update(object_id, state):
+            containers, fields = state
+            root = next((k for k in ('SQ:', 'FV:2', 'A:', 'S:') if object_id.startswith(k)), object_id)
+            field = {'SQ:': 'SavedQueuesUpdateID', 'FV:2': 'FavoritesUpdateID', 'S:': 'ShareListUpdateID'}
+            return str(containers.get(object_id, containers.get(root, fields.get(
+                field.get(root), fields.get('SystemUpdateID', 1)))))
 
         def browse(self, args, retry=True):
             """ContentDirectory Browse from the backend's content; a simulated room shows the
@@ -549,13 +552,13 @@ def build_classes(zp):
                 raise zp.UPnPError(720, 'Content changed during Browse')
             if queue:
                 update = after
-                if nodes is not None: self.remember_queue(nodes, total, revision, update)
+                if nodes is not None:
+                    self.controller_queue.remember(getattr(self.http_source, 'address', None), nodes,
+                                                   total, revision, update)
             else:
-                containers, fields = after
-                root = next((k for k in ('SQ:', 'FV:2', 'A:', 'S:') if object_id.startswith(k)), object_id)
-                field = {'SQ:': 'SavedQueuesUpdateID', 'FV:2': 'FavoritesUpdateID', 'S:': 'ShareListUpdateID'}
-                update = containers.get(object_id, containers.get(root, fields.get(
-                    field.get(root), fields.get('SystemUpdateID', 1))))
+                update = self.library_update(object_id, after)
+                if object_id == 'SQ:' and flag == 'BrowseDirectChildren':
+                    self.household.saved_playlists.remember(self, getattr(self.http_source, 'address', None), result)
             return {'Result': result, 'NumberReturned': str(returned), 'TotalMatches': str(total),
                     'UpdateID': str(update)}
 
@@ -572,7 +575,62 @@ def build_classes(zp):
             return zp.UPnPError(code if isinstance(code, int) else 501, prefix + str(error))
 
         def action(self, service, action, args):
+            with self.household.serving() as available:
+                if not available: raise zp.UPnPError(501, 'Bridge restarting')
+                return self._dispatch(service, action, args)
+
+        def _dispatch(self, service, action, args):
             address = getattr(self.http_source, 'address', None)
+            queue = action == 'Browse' and (
+                service == 'ContentDirectory' and args.get('ObjectID') == 'Q:0' or
+                service == 'Queue' and args.get('QueueID') == '0')
+            if address and service == 'AVTransport' and not action.startswith('Get'):
+                try:
+                    self.controller_queue.check_followup(address, action, args)
+                except BackendError as error:
+                    raise self.speaker_fault(service, action, error) from error
+            toggle = service == 'AVTransport' and action in ('Play', 'Pause')
+            sample = self.controller_queue.toggle_target(address) if toggle else None
+            try:
+                result = self._action(service, action, args, address)
+            except zp.UPnPError:
+                if address and queue: self.controller_queue.browse_result(address, False)
+                if address and service == 'AVTransport' and action == 'Seek' and args.get('Unit') == 'TRACK_NR':
+                    self.controller_queue.track_refused(address)
+                raise
+            if address and service == 'AVTransport' and action == 'BecomeCoordinatorOfStandaloneGroup':
+                self.controller_queue.left_group(address)
+            if toggle:
+                self.controller_queue.last_toggle = sample
+            elif service == 'AVTransport' and action == 'GetTransportInfo':
+                try:
+                    result[0].update(self.controller_queue.transport_readback(address))
+                except BackendError as error:
+                    raise self.speaker_fault(service, action, error) from error
+            if address and queue and args.get('BrowseFlag') != 'BrowseMetadata':
+                self.controller_queue.browse_result(address, True)
+            return result
+
+        def confirm_queue_edit(self, address, controller, ticket, row=None, before=None):
+            grant = self.controller_queue.take_edit(address, controller, ticket, self.queue_source(), row)
+            args = {'InstanceID': '0'}
+            if row is None:
+                action = 'RemoveAllTracksFromQueue'
+            elif before is None:
+                action = 'RemoveTrackFromQueue'
+                args.update(ObjectID='Q:0/' + row, UpdateID='0')
+            else:
+                action = 'ReorderTracksInQueue'
+                args.update(StartingIndex=row, NumberOfTracks='1', InsertBefore=before, UpdateID='0')
+            try:
+                _, changes = self._action('AVTransport', action, args, address, queue_view=grant)
+            except zp.UPnPError as error:
+                raise BackendError('Cannot confirm this queue change.') from error
+            for service in set(changes):
+                self.player.publish_changed(service)
+            return grant[0]
+
+        def _action(self, service, action, args, address, *, queue_view=None):
             self.household.check_component_action(self.config.udn, address, service, action, args)
             if service == 'SystemProperties' and (args.get('VariableName', '').startswith('CR100_UI')
                     or args.get('VariableName', '').startswith('CR100_DevicesFeedback:')
@@ -600,10 +658,30 @@ def build_classes(zp):
                 if handled is not None:
                     return handled
             if self.informational and not action.startswith(('Get', 'List', 'Browse', 'Check')):
+                # The native Pause All broadcast includes invisible components.
+                # A silent component already satisfies this idempotent request.
+                if service == 'AVTransport' and action == 'Pause' and args.get('InstanceID') == '0':
+                    return self.validate_action(service, action, args), []
                 raise zp.UPnPError(501, 'Informational component has no playback controls')
             # Check real routes before the simulated peer changes URI/EQ/clock
             # state. The compatibility persona is not a hardware capability.
             self.validate_action(service, action, args)
+            if ((service, action) == ('AVTransport', 'SaveQueue') or
+                    service == 'ContentDirectory' and action in ('UpdateObject', 'DestroyObject')
+                    and args.get('ObjectID', '').startswith('SQ:')):
+                try:
+                    playlist = self.household.saved_playlists.edit(self, address, action, args)
+                except BackendError as error:
+                    raise self.speaker_fault(service, action, error) from error
+                return playlist, ['ContentDirectory']
+            if service == 'AVTransport' and action == 'ConfigureSleepTimer':
+                # Stock CR100 choices arrive as 0:15:0 or 1:0:0. Both timer
+                # providers expect H:MM:SS. Keep the empty cancellation intact.
+                timer = re.fullmatch(r'([0-9]{1,2}):([0-5]?[0-9]):([0-5]?[0-9])',
+                                     args.get('NewSleepTimerDuration', ''))
+                if timer:
+                    args = dict(args, NewSleepTimerDuration='%s:%02d:%02d' %
+                                (timer[1], int(timer[2]), int(timer[3])))
             read_only = action.startswith(('Get', 'List', 'Browse', 'Check', 'Find'))
             output = self.config.udn
             if service == 'AudioIn' and action in ('StartTransmissionToGroup', 'StopTransmissionToGroup'):
@@ -613,7 +691,15 @@ def build_classes(zp):
                 if self.backend and not read_only and service in ('AVTransport', 'AudioIn', 'GroupRenderingControl'):
                     target = self.household.group_target(output)
                 source_coordinator = target[0] if target else self.household.coordinator.get(output, output)
-                supplied = self.household.source_action(self, service, action, args)
+                replacement = None
+                if service == 'AVTransport' and action == 'AddURIToQueue':
+                    index = int(args.get('DesiredFirstTrackNumberEnqueued') or '0')
+                    if index >= REPLACE_MIN:
+                        if self.queue_source() == 'spotify' or args.get('EnqueueAsNext') not in ('1', 'true'):
+                            raise BackendError('Cannot replace this queue.')
+                        replacement = self.controller_queue.take(
+                            address, self.household.controller_resolver(address), index)
+                supplied = None if replacement is not None else self.household.source_action(self, service, action, args)
             except Exception as error:
                 if isinstance(error, zp.UPnPError): raise
                 from alarms import AlarmError
@@ -626,6 +712,7 @@ def build_classes(zp):
                     policy_room = self.household.playback_room(self, service, action, args)
                     if policy_room is not None:
                         self.household.after_playback_action(policy_room, service, action, args, result=supplied)
+                    self.controller_queue.remember_add(address, supplied)
                 values = self.validate_action(service, action, args)
                 values.update({key: str(value) for key, value in supplied.items() if key in values})
                 values.update({key: value for key, value in self.household.source_values(self.config.udn, {}).items()
@@ -634,7 +721,7 @@ def build_classes(zp):
             policy_owner = dispatch = None
             if service == 'AVTransport' and not read_only and self.household.music_service:
                 try:
-                    policy_owner, dispatch = self.prepare_provider(action, args, address, target)
+                    policy_owner, dispatch = self.prepare_provider(action, args, address, target, replacement)
                 except (BackendError, ValueError) as error:
                     raise self.speaker_fault(service, action, error) from error
             if self.backend:
@@ -645,7 +732,10 @@ def build_classes(zp):
                 up_next = getattr(self.backend.backend, 'spotify_up_next', None)
                 if up_next:
                     try:
-                        queue_result = up_next.action(self.backend, address, service, action, args)
+                        if queue_view is not None:
+                            queue_result = up_next.confirm_edit(self.backend, address, *queue_view, action, args)
+                        else:
+                            queue_result = up_next.action(self.backend, address, service, action, args)
                     except (BackendError, ValueError) as error:
                         raise self.speaker_fault(service, action, error) from error
                     if queue_result is not None:
@@ -698,6 +788,8 @@ def build_classes(zp):
                         changed = list(changed) + ['ContentDirectory', 'Queue']
                 elif service == 'ContentDirectory' and action == 'Browse':
                     extra = self.browse(args)
+                elif service == 'ContentDirectory' and action == 'FindPrefix':
+                    extra = self.find_prefix(args)
                 elif service == 'ContentDirectory' and action == 'GetSystemUpdateID':
                     extra = {'Id': str(self.library_state()[1].get('SystemUpdateID', '1'))}
                 elif service == 'Queue' and action == 'Browse' and args.get('QueueID') == '0' and self.backend:
@@ -721,7 +813,7 @@ def build_classes(zp):
                     if self.household.join(udn, args['CurrentURI'][len('x-rincon:'):]):
                         changed = list(changed) + ['ZoneGroupTopology']
                 elif service == 'AVTransport' and action == 'BecomeCoordinatorOfStandaloneGroup':
-                    if self.household.leave(udn):
+                    if self.household.leave(udn, address):
                         changed = list(changed) + ['ZoneGroupTopology']
                 elif service == 'AVTransport' and action == 'SetAVTransportURI' \
                         and args.get('CurrentURI', '').startswith(LINE_IN_PREFIX):
@@ -750,8 +842,20 @@ def build_classes(zp):
                 elif self.backend and service == 'GroupRenderingControl':
                     self.household.group_action(udn, action, args, address)
                 elif self.backend:
-                    if service == 'AVTransport' and action == 'RemoveTrackFromQueue':
-                        extra = self.remove_queue_row(address, args)
+                    if queue_view is not None:
+                        if queue_view[0] == 'spotify' or self.queue_source() != queue_view[0]:
+                            raise BackendError('Queue source changed.')
+                        if action == 'RemoveAllTracksFromQueue':
+                            extra = self.controller_queue.clear(queue_view[1])
+                        else:
+                            extra = self.controller_queue.dispatch(address, action, args, pinned=queue_view[1])
+                    elif replacement is not None:
+                        node = self.backend.item(args['EnqueuedURI'], args.get('EnqueuedURIMetaData', ''))
+                        extra = self.controller_queue.replace(replacement, node=node)
+                    elif service == 'AVTransport' and (
+                            action in ('RemoveTrackFromQueue', 'ReorderTracksInQueue') or
+                            address and action == 'Seek' and args.get('Unit') == 'TRACK_NR'):
+                        extra = self.controller_queue.dispatch(address, action, args)
                     else:
                         extra = self.backend.action(service, action, args)
                     if service == 'AVTransport' and action in QUEUE_ACTIONS:
@@ -765,6 +869,8 @@ def build_classes(zp):
                 # policy that handled it. Other policies still see the mutation.
                 self.household.after_playback_action(policy_room, service, action, args, result=extra,
                                                      exclude=(policy_owner, intercepted_by))
+            if service == 'AVTransport' and action == 'AddURIToQueue':
+                self.controller_queue.remember_add(address, extra)
             if extra: values.update({key: value for key, value in extra.items() if key in values})
             if self.backend:
                 if service == 'RenderingControl' and action == 'GetSupportsOutputFixed':
@@ -835,6 +941,8 @@ def build_classes(zp):
                 if action == 'ReorderTracksInQueue':
                     up_next = getattr(room.backend, 'spotify_up_next', None)
                     if up_next and up_next.applies(room): return
+                    room.require('queue_move')
+                    return
                 if action == 'Next' and not room.supports('next'):
                     # A player omits Next on the last queue row; an armed
                     # continuation policy (Spotify Autoplay) still handles it.
@@ -887,6 +995,10 @@ def build_classes(zp):
 
     class ArtHandler(zp.PeerHandler):
         def component_request(self, method):
+            if self.peer.household.closed:
+                self.close_connection = True
+                self.reply(503, b'Bridge restarting', 'text/plain')
+                return
             if not self.peer.household.udn_allowed(self.peer.config.udn, self.client_address[0]):
                 self.close_connection = True
                 self.reply(404, b'Not found', 'text/plain')
@@ -897,8 +1009,14 @@ def build_classes(zp):
                 return method()
 
         def do_POST(self): return self.component_request(super().do_POST)
-        def do_SUBSCRIBE(self): return self.component_request(super().do_SUBSCRIBE)
-        def do_UNSUBSCRIBE(self): return self.component_request(super().do_UNSUBSCRIBE)
+        def subscription_request(self, method):
+            result = self.component_request(method)
+            leases = self.peer.household.event_leases
+            if leases: leases.capture(self.peer)
+            return result
+
+        def do_SUBSCRIBE(self): return self.subscription_request(super().do_SUBSCRIBE)
+        def do_UNSUBSCRIBE(self): return self.subscription_request(super().do_UNSUBSCRIBE)
 
         def do_GET(self):
             return self.component_request(self.component_get)
@@ -956,15 +1074,25 @@ def build_classes(zp):
                 return self.household.group_revision, self.household.discovery_generation
 
         def notify(self, sid, body_override=None, *, retry=None):
+            with self.household.serving() as available:
+                if available: return self._notify(sid, body_override, retry=retry)
+
+        def _notify(self, sid, body_override, *, retry):
             with self.state.lock:
                 sub = self.state.subscriptions.get(sid)
                 if not sub: return
                 source = sub.get('source') or urlsplit(sub.get('callback', '')).hostname
-                if not self.household.udn_allowed(self.config.udn, source):
+                if (not self.household.udn_allowed(self.config.udn, source)
+                        or sub.get('lease_owner') and self.household.controller_resolver(source) != sub['lease_owner']):
                     self.state.subscriptions.pop(sid, None)
                     return
-            if retry is not None: return super().notify(sid, retry=retry)
-            return super().notify(sid, body_override)
+            sequence = sub.get('sequence')
+            try:
+                if retry is not None: return super().notify(sid, retry=retry)
+                return super().notify(sid, body_override)
+            finally:
+                if self.household.event_leases and sequence != sub.get('sequence'):
+                    self.household.event_leases.capture(self)
 
         def publish(self, service):
             if service == 'ZoneGroupTopology':
@@ -997,6 +1125,7 @@ class Household:
         default guessed from its name."""
         self.zp, self.log, self.ssdp_port = zp, log, ssdp_port
         self.controller_config = controller_config or {}
+        self.event_leases = None
         self.updates = None
         self.controller_resolver = controller_resolver or (lambda _: None)
         self.controller_addresses = controller_addresses or getattr(controller_resolver, 'addresses', lambda: {})
@@ -1018,6 +1147,8 @@ class Household:
             # Keep one encoded value per household so unchanged topology events stay equal.
             self.music_service_accounts = encode_media_servers(music_service.media_servers(), household)
         self.lock = threading.RLock()
+        self.drained = threading.Condition(self.lock)
+        self.inflight = 0
         self.build = dict(build if build is not None else build_info.about())
         self.bridge_ip, self.fixed_bridge_ip = bridge_ip or '', bridge_ip is not None
         # The bridge must survive an empty speaker selection and keep the same
@@ -1044,6 +1175,7 @@ class Household:
             if ref and ref[0] not in self.backends: raise ValueError('Rooms of backend %r need it connected' % ref[0])
         self.default_ref = next((ref for ref in refs if ref), None)   # browses for simulated rooms
         self.library = library
+        self.saved_playlists = SavedPlaylists(self)
         self.last_library_state = ({}, {})
         slots = list(range(len(rooms))) if slots is None else slots
         icons = icons or [None] * len(rooms)
@@ -1374,6 +1506,7 @@ class Household:
             try:
                 now = time.monotonic()
                 self.refresh_identities(refresh_ip=now >= next_ip)
+                if self.event_leases: self.event_leases.restore()
                 if self.updates: self.updates.tick()
                 if self.radio_store:
                     revision = self.radio_store.snapshot()['revision']
@@ -1561,6 +1694,24 @@ class Household:
                 raise BackendError('Room grouping is changing. Try again.')
             return self.coordinator.get(udn, udn), self.group_reports.get(udn)
 
+    def group_targets(self, udn, address):
+        """Visible complete groups whose every member can join this coordinator."""
+        self.sync_groups()
+        def complete(group):
+            visible = self.members(group, address)
+            report = self.group_reports.get(group)
+            if not visible or group in self.unsettled_groups or not report: return False
+            return {p.state.backend.key for p in visible if p.state.backend} == report[1]
+        with self.lock:
+            own = self.coordinator.get(udn, udn)
+            if not complete(own): return []
+            coordinator = self.by_udn[own].state.backend
+            if coordinator is None: return []
+            return [group for group in dict.fromkeys(self.coordinator.values())
+                    if group != own and complete(group)
+                    and all(p.state.backend and coordinator.can_group_with(p.state.backend)
+                            for p in self.members(group, address))]
+
     def members(self, udn, source_ip=None):
         with self.lock:
             coordinator = self.coordinator.get(udn, udn)
@@ -1688,14 +1839,63 @@ class Household:
         self.log({'event': 'join', 'player': udn, 'coordinator': coordinator})
         return True
 
-    def leave(self, udn):
+    def _delegate_leader(self, room, members, address):
+        """Hand native coordination to a visible member, keeping the group's music."""
+        import sonos_upnp
+        from xml.etree.ElementTree import ParseError
+        error = 'Cannot verify the complete group for coordinator transfer.'
+        players = [self.by_ref.get((room.ref[0], key)) for key in members]
+        if any(not player or not self.udn_allowed(player.config.udn, address) for player in players):
+            raise BackendError(error)
+        rooms = [player.state.backend for player in players]
+        bindings = [member.binding for member in rooms]
+        if (not all(binding.native_sonos for binding in bindings)
+                or not all(room.can_group_with(member) for member in rooms[1:])):
+            raise BackendError(error)
+        leader, successor = bindings[:2]
+        expected = {binding.native_id for binding in bindings}
+        try:
+            groups, _ = sonos_upnp.topology(leader.native_url, timeout=2)
+            matching = [(key, group) for key, group in groups if expected.intersection(group)]
+            if (len(matching) != 1 or matching[0][0] != leader.native_id
+                    or set(matching[0][1]) != expected or len(matching[0][1]) != len(expected)
+                    or len(expected) != len(members) or [m.binding for m in rooms] != bindings
+                    or room.group_members() != members
+                    or not all(self.udn_allowed(p.config.udn, address) for p in players)):
+                raise BackendError(error)
+            check_writes()
+            # A normal SonosTransport call pins the coordinator after a write.
+            # Here the intended result is precisely a change of coordinator.
+            sonos_upnp.soap(leader.native_url, 'AVTransport', 'DelegateGroupCoordinationTo',
+                            [('InstanceID', 0), ('NewCoordinator', successor.native_id), ('RejoinGroup', 0)])
+        except (sonos_upnp.UPnPFault, OSError, ParseError, KeyError, ValueError) as exc:
+            raise BackendError('Could not transfer group coordination.') from exc
+        return rooms[1]
+
+    def leave(self, udn, address=None):
         player = self.by_udn.get(udn)
         if player is None: return False
-        if player and player.state.backend:
-            player.state.backend.require('group')
+        if player.state.backend:
             room = player.state.backend
-            if len(room.group_members()) > 1: room.unjoin()
-            return False
+            room.require('group')
+            members = room.read_group_members()
+            if members == [room.key]: return False
+            if room.key not in members or len(set(members)) != len(members):
+                raise BackendError('Cannot verify the group being split.')
+            successor = None
+            if members[0] == room.key and room.binding.native_sonos:
+                successor = self._delegate_leader(room, members, address)
+            else:
+                room.unjoin()
+            for delay in (0, .1, .25, .5):
+                if delay: time.sleep(delay)
+                if room.read_group_members() != [room.key]: continue
+                if successor:
+                    remaining = successor.group_members()
+                    if (not remaining or remaining[0] != successor.key or
+                            set(remaining) != set(members[1:])): continue
+                return False
+            raise BackendError('Could not confirm the new room grouping.')
         with self.lock:
             if self.coordinator.get(udn) == udn: return False
             self.coordinator[udn] = udn
@@ -1808,18 +2008,35 @@ class Household:
         if self.alarms: self.alarms.start()
         for player in self.devices(): player.start(ssdp=False, netstart=False)
         self.started = True
+        if self.event_leases: self.event_leases.restore()
         self.identity_thread = threading.Thread(target=self.identity_loop, name='about-identities', daemon=True)
         self.identity_thread.start()
         if ssdp:
             self.ssdp_thread = threading.Thread(target=self.ssdp_loop, args=(listen_ip, self.stop, iface), daemon=True)
             self.ssdp_thread.start()
 
-    def close(self):
+    @contextlib.contextmanager
+    def serving(self):
+        # Count work only after a complete request arrives. A half-open
+        # socket cannot hold a restart open or outlive the alarm database.
         with self.lock:
+            available = not self.closed
+            if available: self.inflight += 1
+        try:
+            yield available
+        finally:
+            if available:
+                with self.drained:
+                    self.inflight -= 1
+                    if not self.inflight: self.drained.notify_all()
+
+    def close(self):
+        with self.drained:
             if self.closed: return
             self.closed = True
             if self.flush_timer: self.flush_timer.cancel()
-        self.stop.set()
+            self.stop.set()
+            self.drained.wait_for(lambda: not self.inflight)
         if self.smart_devices: self.smart_devices.close()
         if self.updates: self.updates.close()
         for source in (self.alarms, self.cast_playback, self.radio_playback, self.radio_service, self.radio_transcoder):
@@ -2066,6 +2283,8 @@ def main():
     except (ValueError, OSError) as error:
         bridge_playback = None
         log({'event': 'bridge-playback-unavailable', 'error': str(error)})
+    from event_leases import EventLeases
+    house.event_leases = EventLeases(house, args.leases_file.with_name('event-leases.json'))
     if stub: stub.start()
     house.start(args.listen_ip, iface=args.iface)
     for player in house.players:

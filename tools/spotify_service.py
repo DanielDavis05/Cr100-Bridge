@@ -746,6 +746,10 @@ class SpotifyService(SmapiService):
             if self.menu_settings is not None:
                 revision = self.folder_provider.revision if self.folder_provider is not None else ''
                 context = (self.caller()[1], self._menu(), revision)
+            # One expired occurrence must not evict another controller's
+            # lists or interrupt a search. Ordinary reads remain stable.
+            refresh = self.ui_actions.cache_revision()
+            if refresh: context += ('track-lists', refresh)
             with self.lock:
                 version = self.issued_contexts.revision(self.catalog_version, self._grant, *context)
             return ('<getLastUpdateResult><catalog>%s</catalog><favorites>%s</favorites>'

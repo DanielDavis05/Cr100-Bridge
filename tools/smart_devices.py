@@ -5,7 +5,8 @@ registry/state snapshots only, so building or paging a menu can never call HA.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 import hashlib
 import math
 import re
@@ -41,6 +42,9 @@ CLIMATE_FAN_MODE = 8
 CLIMATE_TURN_OFF = 128
 CLIMATE_TURN_ON = 256
 TITLE_WIDTH = 34
+VIEW_TOKEN_BYTES = 8
+CR100_CLASS_BYTES = 100
+CR100_FAN_OPTIONS = 12
 _NATIVE_ID = re.compile(r'RINCON_[A-Za-z0-9_]{1,100}\Z')
 _ENTITY_ID = re.compile(r'[a-z0-9_]+\.[a-z0-9_]+\Z')
 _FAN_MODE = re.compile(r'[a-z0-9_-]{1,24}\Z')
@@ -199,6 +203,7 @@ class DeviceRow:
     state_token: str = ''
     level_spec: str = ''
     structure: tuple = ()
+    state_text: str = ''
 
     @property
     def upnp_class(self):
@@ -225,6 +230,40 @@ class DeviceRow:
 def unavailable_row():
     return DeviceRow('SD:unavailable', 'Home Assistant unavailable',
                      'Home Assistant unavailable', available=False)
+
+
+def _distinct_titles(rows):
+    """Disambiguate siblings before paging. Never change the action target or the view signature."""
+    counts = Counter(row.title.casefold() for row in rows)
+    if len(counts) == len(rows): return rows
+    used = {key for key, count in counts.items() if count == 1}
+    next_attempt = {}
+    result = []
+    for row in rows:
+        if counts[row.title.casefold()] == 1:
+            result.append(row)
+            continue
+        suffix = ' · ' + row.state_text if row.state_text else ''
+        # Keep the end of long names, where switches often differ by only
+        # a button number or function. Identical names need an ordinal too.
+        # The used set only grows. Identical rows can skip prior attempts.
+        key = (row.name, suffix)
+        attempt = next_attempt.get(key, 1)
+        while True:
+            marker = '' if attempt == 1 else '%d. ' % attempt
+            width = TITLE_WIDTH - _width(marker + suffix)
+            name = row.name
+            if _width(name) > width:
+                start = _fit(name, max(0, width // 4)).rstrip()
+                end = _fit(name[::-1], max(0, width - _width(start) - 3))[::-1].lstrip()
+                name = start + '...' + end
+            title = marker + name + suffix
+            if title.casefold() not in used: break
+            attempt += 1
+        next_attempt[key] = attempt + 1
+        used.add(title.casefold())
+        result.append(replace(row, title=title))
+    return tuple(result)
 
 
 class SmartCatalogue:
@@ -569,7 +608,7 @@ class SmartCatalogue:
         level_spec = f'{hvac_mode}:{",".join(hvac_modes)}' if hvac_modes else 'none'
         return DeviceRow('SD:t:' + entity_id, entity['name'], self._title(entity['name'], text),
                          (entity_id,), 'climate', available, available and hvac_mode != 'off',
-                         'climate', state_token=state_token, level_spec=level_spec)
+                         'climate', state_token=state_token, level_spec=level_spec, state_text=text)
 
     def _climate_folder_rows(self, entity_id):
         entity = self.entities[entity_id]
@@ -597,10 +636,23 @@ class SmartCatalogue:
         if entity['fan_modes']:
             fmode = entity['fan_mode']
             fan_text = 'Unavailable' if not available else fan_label(fmode)
-            rows.append(DeviceRow(f'SD:t:{entity_id}:fan', 'Fan', f'Fan: {fan_text}',
-                                  (entity_id,), 'climate', available, True, 'fanMode',
-                                  state_token='sdFan', level_spec=f'{fmode}:{",".join(entity["fan_modes"])}',
-                                  structure=(entity['fan_modes'],)))
+            modes = entity['fan_modes']
+            fan = DeviceRow(f'SD:t:{entity_id}:fan', 'Fan', f'Fan: {fan_text}',
+                            (entity_id,), 'climate', available, True, 'fanMode',
+                            state_token='sdFan', level_spec=f'{fmode}:{",".join(modes)}',
+                            structure=(modes,))
+            # The current value is repeated in the class. A longer choice
+            # must never strand the user with a truncated view ID on return.
+            # Mode values are ASCII, and the appended ID is hexadecimal.
+            worst = len(fan.upnp_class) - len(fmode) + max(map(len, modes)) + 1 + 2 * VIEW_TOKEN_BYTES
+            if len(modes) > CR100_FAN_OPTIONS or worst > CR100_CLASS_BYTES:
+                # Old controllers already understand folders and one-shot
+                # actions. Keep the full values on the server, one per row.
+                # The CR100 keeps a folder title until the user goes back.
+                # The Current marker on its children follows live changes.
+                fan = replace(fan, title='Fan Mode' if available else 'Fan: Unavailable',
+                              folder=True, level_kind='', level_spec='')
+            rows.append(fan)
         if not available:
             now_text = 'Unavailable'
         else:
@@ -637,7 +689,7 @@ class SmartCatalogue:
             text = '%d%%' % level if level is not None else ''
         return DeviceRow(entity_id, entity['name'], self._title(entity['name'], text),
             (entity_id,), domain, available, on, kind, level, members=entity['members'],
-            member_closure=self._member_closure(entity_id))
+            member_closure=self._member_closure(entity_id), state_text=text)
 
     def _all_lights(self, row_id, lights):
         entries = [self._entity_row(entity_id) for entity_id in lights]
@@ -650,7 +702,7 @@ class SmartCatalogue:
         text = 'Unavailable' if not available else ('%d%%' % level if on and reporting else '')
         return DeviceRow(row_id, 'All Lights', self._title('All Lights', text), tuple(lights),
                          'light', available, on, kind, level if kind else None,
-                         members=tuple(lights), member_closure=tuple(lights))
+                         members=tuple(lights), member_closure=tuple(lights), state_text=text)
 
     def _area_rows(self, area_id, *, climate=True):
         if area_id not in self.areas: raise KeyError(area_id)
@@ -697,6 +749,9 @@ class SmartCatalogue:
                      for area in sorted(areas, key=self._area_sort))
 
     def rows(self, container_id, rooms=(), *, climate=True):
+        return _distinct_titles(self._rows(container_id, rooms, climate=climate))
+
+    def _rows(self, container_id, rooms=(), *, climate=True):
         rooms = tuple(rooms)
         if container_id == 'SD:':
             if len(rooms) > 1:
@@ -746,11 +801,19 @@ class SmartCatalogue:
         if container_id.startswith('SD:t:'):
             if not climate:
                 raise KeyError(container_id)
-            entity_id = container_id[len('SD:t:'):]
+            entity_id, _, subfolder = container_id[len('SD:t:'):].partition(':')
             entity = self.entities.get(entity_id)
             if entity is None or entity['domain'] != 'climate':
                 raise KeyError(container_id)
-            return self._climate_folder_rows(entity_id)
+            rows = self._climate_folder_rows(entity_id)
+            if not subfolder: return rows
+            if subfolder != 'fan' or not any(r.folder and r.row_id == container_id for r in rows):
+                raise KeyError(container_id)
+            return tuple(DeviceRow(f'{container_id}:{i}', fan_label(mode),
+                                   self._title(fan_label(mode), 'Current' if mode == entity['fan_mode'] else ''),
+                                   (entity_id,), 'climate', entity['available'], level_kind='activate',
+                                   state_token='sdActivate', structure=(mode,))
+                         for i, mode in enumerate(entity['fan_modes']))
         raise KeyError(container_id)
 
     def containers(self, rooms=(), *, climate=True):
@@ -761,6 +824,8 @@ class SmartCatalogue:
             for row in self._area_rows(area, climate=climate):
                 if row.folder or (climate and row.level_kind == 'climate'):
                     ids.add(row.row_id)
+                    if row.level_kind == 'climate':
+                        ids.update(r.row_id for r in self._climate_folder_rows(row.targets[0]) if r.folder)
         if self._multiple_floors(climate=climate):
             ids.update('SD:floor:' + quote(floor or '', safe='')
                 for floor in {self._area_floor(area) for area in self._other_areas(rooms, climate=climate)})

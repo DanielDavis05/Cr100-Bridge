@@ -15,11 +15,11 @@ import threading
 import time
 import weakref
 from contextlib import contextmanager
-from urllib.parse import quote
+from urllib.parse import unquote
 
 from backends import track_revision
-from content import (BROADCAST_CLASS, CACHE_TTL, PAGE_LIMIT, PLAIN_SCHEMES, RADIO_PREFIX, TRACK_CLASS, ContentError,
-                     ContentSource, Node, derived_id)
+from content import (BROADCAST_CLASS, CACHE_TTL, PAGE_LIMIT, PLAIN_SCHEMES, TRACK_CLASS, ContentError,
+                     ContentSource, Node, derived_id, item_resource)
 from sonos_queue_art import SonosQueueArt, queue_target
 from room_capabilities import RoomBinding
 
@@ -180,6 +180,22 @@ class Content(ContentSource):
                 if leader != entity:
                     self.queue_changed(leader)
 
+    def added_revision(self, entity, observed):
+        """Pin an insertion after queue_version publishes our own new signature.
+
+        A first read of the newly added item can advance the signature and
+        invalidate the prior page cache. Only the two cache generations can
+        change here. Renderer, binding, connection and content must all match.
+        The actual seek still requires a completely fresh page.
+        """
+        if not isinstance(observed, HAQueueRevision): return observed
+        with self.lock:
+            source = self._queue_source(entity)
+            if (self.closed or observed.source[:-2] != source[:-2]
+                    or self.revisions.get(entity, 0) != observed.revision):
+                raise ContentError(720, 'The Home Assistant queue changed during insertion.')
+            return HAQueueRevision(source, observed.revision)
+
     def checked_queue_row(self, entity, number, expected, *, refresh=False):
         """Check the controller's snapshot again at the point of a positional write."""
         if refresh:
@@ -285,7 +301,13 @@ class Content(ContentSource):
         object_id = ha_id if native else derived_id(parent + ('@' + scope if scope else ''), ha_id, ha_type)
         media_class = child.get('media_class') or ''
         # Favourites play at once, whatever they are (Home Assistant replaces the queue for them).
-        container = bool(child.get('can_expand')) and not favourite
+        # HA can label the native "All" child of a genre as neither playable
+        # nor expandable. Its trailing slash is an actual browse level. Keep
+        # the supplied media type for the next request and never send this
+        # non-playable selector to the controller as a radio station.
+        genre_all = (native and parent.startswith('A:GENRE/') and ha_id == parent + '/'
+                     and ha_type == 'genre' and not child.get('can_play'))
+        container = (bool(child.get('can_expand')) or genre_all) and not favourite
         node_type = GenericNode if scope else Node
         node = node_type(object_id, parent, child.get('title') or '', ha_id, ha_type, container,
                     CONTAINER_CLASS.get(media_class, 'object.container') if container
@@ -293,8 +315,7 @@ class Content(ContentSource):
                     playable=bool(child.get('can_play')), thumbnail=child.get('thumbnail') or '')
         if scope: node.owner = scope
         if not container:
-            node.uri = ha_id if node.upnp_class == TRACK_CLASS and ha_id.startswith(PLAIN_SCHEMES) \
-                else RADIO_PREFIX + quote(object_id, safe='')
+            node.uri = item_resource(node, ha_id)
         return node
 
     def favourites(self, entity):
@@ -310,6 +331,16 @@ class Content(ContentSource):
             node = self.node_from('FV:2', child, favourite=True)
             if node.object_id not in seen: seen.add(node.object_id); nodes.append(node)
         return nodes
+
+    def playlists_changed(self, entity):
+        scope = self.library_scope(entity)
+        with self.lock:
+            for key in list(self.cache):
+                if key[0] == scope and key[1].startswith('SQ:'): del self.cache[key]
+            for key, node in list(self.nodes.items()):
+                if key[0] == scope and (key[1].startswith('SQ:') or node.parent_id.startswith('SQ:')):
+                    self._forget_uri(scope, node)
+                    del self.nodes[key]
 
     def library_scope(self, entity):
         """Sonos rooms in one HA config entry share a catalog. Other trees belong to one player."""
@@ -339,6 +370,15 @@ class Content(ContentSource):
     def _children(self, entity, object_id, start=0, count=0):
         if object_id == 'Q:0': return self.queue(entity)
         scope = self.library_scope(entity)
+        # The CR100 sends a Browse on A:TRACKS:<text> (and peer categories),
+        # not a UPnP Search. Sonos matches substrings and keeps the original
+        # parent and item IDs. Reuse the same HA snapshot for every query.
+        query = ''
+        if self.binding(entity).is_sonos and object_id.startswith('A:'):
+            category, separator, term = object_id[2:].partition(':')
+            if separator and category in LIBRARY_LEVELS:
+                object_id = 'A:' + category
+                query = unquote(term).casefold()
         key = scope, object_id
         with self.lock:
             lock = self.library_locks.setdefault(key, threading.Lock())
@@ -347,6 +387,7 @@ class Content(ContentSource):
             nodes = self.cached(key, CACHE_TTL)
             fresh = nodes is None
             if fresh: nodes = self._read_children(entity, object_id, scope)
+            matches = [node for node in nodes if query in node.title.casefold()] if query else nodes
             with self.lock:
                 if self.closed or self.library_scope(entity) != scope:
                     raise ContentError(720, 'Media source changed during Browse')
@@ -358,8 +399,8 @@ class Content(ContentSource):
                                 self._forget_uri(scope, old)
                                 del self.nodes[old_key]
                     self.store(key, nodes)
-                for node in nodes[start:start + count]: self.register(node, scope)
-            return nodes
+                for node in matches[start:start + count]: self.register(node, scope)
+            return matches
 
     def _read_children(self, entity, object_id, scope):
         if object_id == 'AI:': return []
@@ -391,6 +432,18 @@ class Content(ContentSource):
         if object_id in TOP:
             title, parent, _, _ = TOP[object_id]
             count = len(self._children(entity, object_id))
+            if object_id == 'A:TRACKS' and count:
+                # R40 jumps straight to BrowseMetadata, without browsing A:.
+                # HA advertises whether the entire list is playable on its
+                # parent row, not on the expanded container. Register that
+                # real row so "All Tracks" resolves to the same HA selection.
+                try: categories = self.children(entity, parent)
+                except ContentError: categories = ()
+                if self.library_scope(entity) != scope:
+                    raise ContentError(720, 'Media source changed during Browse')
+                for node in categories:
+                    if node.object_id == object_id and node.container and node.playable:
+                        return dataclasses.replace(node, title=title, child_count=count)
             return Node(object_id, parent, title, None, None, True, 'object.container', child_count=count)
         if object_id.startswith('Q:0/'):
             for node in self.queue(entity):

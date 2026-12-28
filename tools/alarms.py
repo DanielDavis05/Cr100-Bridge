@@ -174,7 +174,7 @@ class NativeAlarmProgram:
 
 
 class AlarmProviderRegistry:
-    """Providers: describe(ref), resolve(ref, context), optional sources/from_native."""
+    """Providers: describe(ref), resolve(ref, context), optional sources/from_native/native_uri."""
     def __init__(self, providers=None):
         self.providers = dict(providers or {})
 
@@ -220,6 +220,15 @@ class AlarmProviderRegistry:
             except Exception as error:
                 result.append({'provider': name, 'available': False, 'error': type(error).__name__})
         return result
+
+    def native_uri(self, reference):
+        if reference.provider == 'chime': return 'x-rincon-buzzer:0'
+        encode = getattr(self.providers.get(reference.provider), 'native_uri', None)
+        return encode(reference) if encode else reference.uri()
+
+    def native_metadata(self, reference, title):
+        encode = getattr(self.providers.get(reference.provider), 'native_metadata', None)
+        return encode(reference, title) if encode else None
 
     def from_native(self, uri, metadata=''):
         if uri.startswith('x-cr100-alarm:'):
@@ -796,6 +805,13 @@ class AlarmService:
         room = data.get('room')
         if not isinstance(room, str) or not room or len(room) > 256 or any(ord(c) < 32 for c in room):
             raise AlarmError('Choose an alarm room', 402)
+        # A provider may be available on only a subset of speakers. Keep
+        # disabling an existing alarm possible when a player goes offline.
+        provider = self.providers.providers.get(reference.provider)
+        check_room = getattr(provider, 'validate_room', None)
+        if callable(check_room) and (not unchanged or old.get('room') != room
+                                     or _boolean(data.get('enabled', True))):
+            check_room(reference, room)
         owner = data.get('execution_owner', 'bridge')
         if owner not in ('bridge', 'native', 'blocked'): raise AlarmError('Unknown alarm execution owner', 402)
         play_mode = data.get('play_mode', 'NORMAL')
@@ -1534,13 +1550,14 @@ class AlarmService:
                 self.log({'event': 'alarm-room-unavailable', 'alarm_id': alarm['id']})
                 continue
             reference = AlarmMediaRef.parse(alarm['media_ref'])
-            uri = 'x-rincon-buzzer:0' if reference.provider == 'chime' else reference.uri()
+            uri = self.providers.native_uri(reference)
+            metadata = self.providers.native_metadata(reference, alarm['title']) or self._title_metadata(alarm['title'])
             completed = alarm['recurrence'] == 'ONCE' and next_occurrence(alarm, now) is None
             SubElement(root, 'Alarm', {'ID': str(alarm['id']), 'StartTime': alarm['time'],
                 'Duration': '' if alarm['duration'] is None else hms(alarm['duration']),
                 'Recurrence': alarm['recurrence'], 'Enabled': '1' if alarm['enabled'] and not completed else '0',
                 'RoomUUID': room, 'ProgramURI': uri,
-                'ProgramMetaData': self._title_metadata(alarm['title']), 'PlayMode': alarm['play_mode'],
+                'ProgramMetaData': metadata, 'PlayMode': alarm['play_mode'],
                 'Volume': str(alarm['volume']), 'IncludeLinkedZones': '1' if alarm['include_linked'] else '0'})
         return {'CurrentAlarmList': tostring(root, encoding='unicode'),
                 'CurrentAlarmListVersion': str(self.store.version)}
@@ -1599,6 +1616,10 @@ class AlarmService:
                     # date in a complex timezone year. The controller echoes
                     # our current rule, so retain its actual household zone.
                     zone = _zone(self.timezone) if rule.lower() == self.native_time_rule() else native_rule_zone(rule, local)
+                elif rule == '':
+                    # With an empty field the CR100 has already converted the
+                    # selected wall clock to UTC, including the date rollover.
+                    zone = UTC
                 else: zone = _zone(rule or self.timezone)
                 desired = local.replace(tzinfo=zone).timestamp()
                 self.set_clock_offset(desired - self.system_clock(), time_server='')
@@ -1614,9 +1635,18 @@ class AlarmService:
                 self._notify('alarm-clock-changed'); return {}
             if action in ('GetTimeZone', 'GetTimeZoneAndRule'):
                 from alarm_timezones import native_timezone_index
-                result = {'Index': str(self.store.get_meta('timezone_index', native_timezone_index(self.timezone))),
+                index = self.store.get_meta('timezone_index')
+                result = {'Index': str(index if index is not None else native_timezone_index(self.timezone)),
                           'AutoAdjustDst': '1' if self.store.get_meta('timezone_dst', True) else '0'}
-                if action == 'GetTimeZoneAndRule': result['CurrentTimeZone'] = self.native_time_rule()
+                if action == 'GetTimeZoneAndRule':
+                    # R40 hides the DST switch for a zone with no transitions.
+                    # Return the selected zone's rule in the picker, leaving
+                    # clock reads, events and scheduling on the effective zone.
+                    if (result['AutoAdjustDst'] == '0' and index is not None and self.timezone_from_index
+                            and self.timezone == self.timezone_from_index(index, False)):
+                        rule = self.action('AlarmClock', 'GetTimeZoneRule', {'Index': str(index)})['TimeZone']
+                    else: rule = self.native_time_rule()
+                    result['CurrentTimeZone'] = rule
                 return result
             if action == 'SetTimeZone':
                 if not self.timezone_from_index: raise AlarmError('Native timezone index mapping is unavailable')
@@ -1703,7 +1733,12 @@ class AlarmService:
                       'AlarmIDRunning': str(run['alarm_id']) if run else '0',
                       'AlarmLoggedStartTime': datetime.fromtimestamp(run.get('started_at', run['created_at']), UTC).strftime('%Y-%m-%d %H:%M:%S') if run else ''}
             if self.handle_sleep and self.bridge_sleep(room_key):
-                values['SleepTimerGeneration'] = self.sleep_timer(room_key)['CurrentSleepTimerGeneration']
+                # R40 uses a nonzero event value to light its timer icon.
+                # Only the event goes to zero. Keep the revision in the
+                # store and getter monotonic across cancellations and expiry.
+                timer = self.sleep_timer(room_key)
+                values['SleepTimerGeneration'] = (timer['CurrentSleepTimerGeneration']
+                                                  if timer['RemainingSleepTimerDuration'] else '0')
             return values
         return {}
 
